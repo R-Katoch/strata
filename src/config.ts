@@ -1,0 +1,199 @@
+import { readFileSync, existsSync } from "node:fs";
+import { resolve, dirname, isAbsolute } from "node:path";
+import { parse } from "yaml";
+
+/**
+ * What the tool is told about an organisation, and nothing it assumes.
+ *
+ * Every heuristic that makes one company's graph good is an assumption about that company.
+ * `dev_v1` is a Pidge branch name; `<server>.<schema>.<table>` is one Debezium convention among
+ * several; `@pidge/*` is one workspace prefix. In a tool meant to run anywhere, each of those
+ * has to be STATED here rather than compiled in — otherwise the first organisation it meets
+ * that does things differently gets silently wrong answers, which is the failure this whole
+ * design exists to avoid.
+ *
+ * Credentials never appear in this file. They come from the environment, named here only by
+ * the variable that holds them, so a config can be committed to a repo without thought.
+ */
+
+export interface RepoConfig {
+  /** Directory name and the name used in queries. */
+  name: string;
+  /** Where the clone is. Relative paths resolve against `root`. */
+  path?: string;
+  /**
+   * The refs to index, most authoritative first.
+   *
+   * Order matters: the first ref is what "does this exist in production" is answered against
+   * when a query does not say. Listing only `master` reproduces exactly the gap that makes a
+   * single-ref index dangerous — code on a dev branch reads as absent rather than as elsewhere.
+   */
+  refs?: string[];
+  /** Skipped entirely. Vendored trees and generated output belong here. */
+  exclude?: string[];
+}
+
+export interface DatastoreConfig {
+  name: string;
+  /** postgres | mysql | clickhouse | mongodb | bigquery */
+  engine: string;
+  /**
+   * Environment this datastore IS, e.g. "dev" or "prod". Schemas drift between them, and a
+   * column that exists in one and not the other is exactly the kind of surprise worth catching.
+   */
+  env: string;
+  /** The env var holding the connection string. Never the value itself. */
+  urlEnv?: string;
+  /** Collections/tables to sample for shape, where the engine has no schema (Mongo). */
+  sample?: number;
+}
+
+export interface GraphConfig {
+  organisation: string;
+  /** Base for relative repo paths. Defaults to the config file's directory. */
+  root: string;
+  /** Default refs for a repo that names none. */
+  refs: string[];
+  repos: RepoConfig[];
+  datastores: DatastoreConfig[];
+  patterns: {
+    /**
+     * How this organisation's CDC topics are named, as a template.
+     * `{server}`, `{schema}`, `{table}` are substituted.
+     */
+    cdcTopic?: string;
+    /** Internal package prefixes, e.g. "@pidge/" — used to tell internal deps from third-party. */
+    internalPackages: string[];
+    /** File globs never parsed, on top of each repo's own excludes. */
+    exclude: string[];
+  };
+  /** Where the index is written. Relative to `root`. */
+  out: string;
+  /**
+   * Golden queries — facts about this organisation that are known to be true, checked against
+   * every rebuild by `orggraph check`.
+   *
+   * An index can degrade silently: a parser change, a repo that stopped being fetched, a
+   * renamed branch, and the answers get quieter rather than wrong-looking. Nothing complains,
+   * because "no usages found" is a valid-looking result. These are the canaries — each one is
+   * a question somebody already answered the hard way, so a build that stops answering it has
+   * regressed no matter what the totals say.
+   */
+  checks: Check[];
+}
+
+export interface Check {
+  /** What this proves, in one line — printed on failure. */
+  name: string;
+  /** `rider_attendances` or `rider_attendances.login_time_real`. */
+  subject: string;
+  /** Repos that MUST appear in the blast radius. */
+  expectRepos?: string[];
+  /** Repos that must NOT appear. */
+  rejectRepos?: string[];
+  /** The subject must not resolve to a table ANYWHERE — for names that are not tables at all. */
+  expectNowhere?: boolean;
+  /** The strongest edge expected, e.g. WRITES. */
+  expectKind?: string;
+  /** Minimum number of sites, to catch a parser that quietly stops matching. */
+  minSites?: number;
+}
+
+const DEFAULT_EXCLUDE = [
+  "node_modules/", "dist/", "build/", ".next/", "coverage/",
+  "vendor/", "__pycache__/", ".venv/", "target/",
+  // Minified and generated output parses slowly and tells you nothing.
+  ".min.js", ".bundle.js", ".d.ts", ".pb.go",
+];
+
+/** Read and normalise `graph.yml`. Throws with a usable message rather than a stack. */
+export function loadConfig(file: string): GraphConfig {
+  const path = resolve(file);
+  if (!existsSync(path)) throw new Error(`no config at ${path} — write a graph.yml, or pass --config`);
+
+  let raw: Record<string, unknown>;
+  try {
+    raw = (parse(readFileSync(path, "utf8")) ?? {}) as Record<string, unknown>;
+  } catch (err) {
+    throw new Error(`${path} is not valid YAML: ${String((err as Error).message).slice(0, 200)}`);
+  }
+
+  const root = typeof raw.root === "string"
+    ? (isAbsolute(raw.root) ? raw.root : resolve(dirname(path), raw.root))
+    : dirname(path);
+
+  const refs = asStrings(raw.refs);
+  if (!refs.length) {
+    throw new Error(
+      `${path} lists no \`refs\`. Name the branches to index — at least the production one and ` +
+      `each live integration branch. A single-ref index reports code on other branches as absent.`,
+    );
+  }
+
+  const repos = asArray(raw.repos).map((r, i) => {
+    const o = typeof r === "string" ? { name: r } : (r as Record<string, unknown>);
+    const name = typeof o.name === "string" ? o.name : "";
+    if (!name) throw new Error(`${path}: repos[${i}] has no name`);
+    const own = asStrings(o.refs);
+    return {
+      name,
+      ...(typeof o.path === "string" ? { path: o.path } : {}),
+      refs: own.length ? own : refs,
+      exclude: asStrings(o.exclude),
+    } satisfies RepoConfig;
+  });
+  if (!repos.length) throw new Error(`${path} lists no \`repos\``);
+
+  const datastores = asArray(raw.datastores).map((d, i) => {
+    const o = (d ?? {}) as Record<string, unknown>;
+    const name = typeof o.name === "string" ? o.name : "";
+    const engine = typeof o.engine === "string" ? o.engine : "";
+    if (!name || !engine) throw new Error(`${path}: datastores[${i}] needs a name and an engine`);
+    return {
+      name, engine,
+      env: typeof o.env === "string" ? o.env : "unknown",
+      ...(typeof o.urlEnv === "string" ? { urlEnv: o.urlEnv } : {}),
+      ...(typeof o.sample === "number" ? { sample: o.sample } : {}),
+    } satisfies DatastoreConfig;
+  });
+
+  const p = (raw.patterns ?? {}) as Record<string, unknown>;
+  return {
+    organisation: typeof raw.organisation === "string" ? raw.organisation : "unnamed",
+    root,
+    refs,
+    repos,
+    datastores,
+    patterns: {
+      ...(typeof p.cdcTopic === "string" ? { cdcTopic: p.cdcTopic } : {}),
+      internalPackages: asStrings(p.internalPackages),
+      exclude: [...DEFAULT_EXCLUDE, ...asStrings(p.exclude)],
+    },
+    out: typeof raw.out === "string" ? raw.out : ".orggraph",
+    checks: asArray(raw.checks).map((c) => {
+      const o = (c ?? {}) as Record<string, unknown>;
+      return {
+        name: String(o.name ?? o.subject ?? "unnamed"),
+        subject: String(o.subject ?? ""),
+        ...(o.expectRepos ? { expectRepos: asStrings(o.expectRepos) } : {}),
+        ...(o.rejectRepos ? { rejectRepos: asStrings(o.rejectRepos) } : {}),
+        ...(o.expectNowhere === true ? { expectNowhere: true } : {}),
+        ...(typeof o.expectKind === "string" ? { expectKind: o.expectKind } : {}),
+        ...(typeof o.minSites === "number" ? { minSites: o.minSites } : {}),
+      } satisfies Check;
+    }),
+  };
+}
+
+/** Absolute path to a repo's clone. */
+export function repoPath(cfg: GraphConfig, repo: RepoConfig): string {
+  const p = repo.path ?? repo.name;
+  return isAbsolute(p) ? p : resolve(cfg.root, p);
+}
+
+function asArray(v: unknown): unknown[] {
+  return Array.isArray(v) ? v : [];
+}
+function asStrings(v: unknown): string[] {
+  return asArray(v).filter((x): x is string => typeof x === "string" && x.trim() !== "");
+}

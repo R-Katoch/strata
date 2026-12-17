@@ -1,0 +1,104 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { extractSql } from "../src/extract.js";
+
+/**
+ * Every test here is a bug this extractor actually had against the Pidge estate, not a
+ * hypothetical. The comment on each says what went wrong, because a regression test whose
+ * purpose is forgotten gets deleted the first time it is inconvenient.
+ */
+
+/** Columns the extractor attributed to `table`, as a sorted list. */
+function cols(src: string, table: string): string[] {
+  return [...new Set(extractSql(src).hits.filter((h) => h.table === table).map((h) => h.column))].sort();
+}
+function tables(src: string): string[] {
+  return [...new Set(extractSql(src).hits.map((h) => h.table))].sort();
+}
+
+test("a nested template inside ${} does not swallow the JavaScript after it", () => {
+  // The regex scanner paired the INNER closing backtick with the opening of the NEXT literal
+  // and returned everything between as one SQL fragment, so `const`, `await` and `new` were
+  // reported as unresolved columns — 60k false gaps across the estate.
+  const src = [
+    "const a = `SELECT id FROM riders WHERE x = ${fn(`inner`)}`;",
+    "const unrelated = await thing.create({ raw: true });",
+    "const b = `SELECT name FROM orders o WHERE o.id = 1`;",
+  ].join("\n");
+  const t = tables(src);
+  assert.deepEqual(t, ["orders", "riders"]);
+  for (const bad of ["const", "await", "new", "raw"]) {
+    assert.ok(!extractSql(src).hits.some((h) => h.column === bad), `${bad} leaked in as a column`);
+  }
+});
+
+test("a quote inside a comment does not open a runaway string", () => {
+  const src = [
+    "// we don't do this any more",
+    "const q = `SELECT rider_id FROM rider_attendances ra WHERE ra.shift_id = 1`;",
+  ].join("\n");
+  assert.deepEqual(tables(src), ["rider_attendances"]);
+});
+
+test("a CTE name is not a table, and its columns are not invented", () => {
+  // `WITH ft AS (…) … FROM ft` produced a table called `ft` with columns nobody could find.
+  const src = "const s = `with ft as ( select trip_id from trips t ) select ft.trip_id from ft`;";
+  assert.ok(!tables(src).includes("ft"), "the CTE became a table");
+  assert.ok(tables(src).includes("trips"));
+});
+
+test("an undeclared qualifier is a gap, never an invented table", () => {
+  const src = "const s = `SELECT zz.something FROM riders r WHERE r.id = 1`;";
+  const out = extractSql(src);
+  assert.ok(!out.hits.some((h) => h.table === "zz"), "invented a table from an unknown alias");
+  assert.ok(out.unsure.some((u) => u.why.includes("zz")), "the unresolved qualifier was not recorded");
+});
+
+test("a function call is not a column", () => {
+  // `lpad(...)`, `floor(...)` — checked positionally, since every dialect adds its own.
+  const src = "const s = `SELECT lpad(r.code, 4) FROM riders r WHERE floor(r.score) > 1`;";
+  assert.deepEqual(cols(src, "riders"), ["code", "score"]);
+});
+
+test("a string literal inside the SQL is a value, not schema", () => {
+  // `to_char(t, 'YYYY-MM-DD HH24')` was read as the columns yyyy, mm, dd, hh24.
+  const src = "const s = `SELECT to_char(r.created_at, 'YYYY-MM-DD HH24') FROM riders r`;";
+  assert.deepEqual(cols(src, "riders"), ["created_at"]);
+});
+
+test("a bind parameter is not a column", () => {
+  const src = "const s = `SELECT r.id FROM riders r WHERE r.id = :riderId AND r.zone = $1`;";
+  assert.deepEqual(cols(src, "riders"), ["id", "zone"]);
+});
+
+test("the real getTotalLoginTime query resolves the columns that matter", () => {
+  // The query the PIDGE-15817 investigation turned on. EXTRACT(EPOCH FROM …) used to cut the
+  // SELECT clause short and lose both *_time_real columns — the only two that mattered.
+  const src = "const q = `SELECT SUM(EXTRACT(EPOCH FROM (ra.logout_time_real - ra.login_time_real)))" +
+    " FROM rider_attendances ra WHERE ra.rider_id = :riderId AND ra.shift_id = :shiftId" +
+    " AND ra.login_time_real IS NOT NULL`;";
+  const c = cols(src, "rider_attendances");
+  for (const want of ["login_time_real", "logout_time_real", "rider_id", "shift_id"]) {
+    assert.ok(c.includes(want), `missing ${want} (got ${c.join(", ")})`);
+  }
+});
+
+test("a CTE body and a subquery are read, not skipped", () => {
+  // Clause scanning used to take only the FIRST top-level `select`/`where`, so everything
+  // inside `WITH … AS ( … )` or a subquery contributed nothing. Most reporting SQL here is
+  // CTEs, so that was the majority of the estate's queries.
+  const src = "const s = `with ft as ( select t.trip_id from trips t where t.failed_reason is not null )" +
+    " select r.name from riders r where r.id in ( select o.rider_id from orders o where o.status = 2 )`;";
+  const got = extractSql(src).hits.map((h) => `${h.table}.${h.column}`);
+  for (const want of ["trips.trip_id", "trips.failed_reason", "riders.name", "riders.id",
+                      "orders.rider_id", "orders.status"]) {
+    assert.ok(got.includes(want), `missing ${want} (got ${[...new Set(got)].sort().join(", ")})`);
+  }
+});
+
+test("a subquery's WHERE does not leak into the outer query", () => {
+  const src = "const s = `select r.name from riders r where r.id in ( select o.rider_id from orders o where o.status = 2 )`;";
+  const o = extractSql(src);
+  assert.ok(!o.hits.some((h) => h.table === "riders" && h.column === "status"), "status leaked onto riders");
+  assert.ok(!o.hits.some((h) => h.table === "orders" && h.column === "name"), "name leaked onto orders");
+});

@@ -1,0 +1,533 @@
+/**
+ * Finding where code touches a table or a column — and HOW it touches it.
+ *
+ * The distinction this file exists for: referencing a column is not depending on it. A
+ * `SELECT *` that returns `created_at` and discards it should not appear beside an
+ * `UPDATE ... SET created_at`. Measured on a real estate: `login_time_real` touches 62 files
+ * and `created_at` touches 453, and treating those two the same makes the second answer
+ * useless and the first one harder to find.
+ *
+ * So every hit carries a KIND, and the ranking falls out of it:
+ *
+ *   WRITES    an INSERT/UPDATE target — a change definitely alters behaviour
+ *   FILTERS   WHERE / JOIN ON / ORDER BY / GROUP BY — the query's RESULT depends on the value
+ *   PROJECTS  named in a SELECT list — the value is returned, and may or may not be used
+ *   STAR      SELECT * — the column is returned without anyone naming it
+ *   DEFINES   a migration or model declaring the column
+ *
+ * Deliberately NOT a SQL parser. The input is source files containing SQL fragments in template
+ * literals, often with `${}` interpolation that no dialect parses. A parser would reject those
+ * outright and silently lose the file; scanning clause by clause degrades instead — it finds
+ * less in a messy query rather than nothing. Where it cannot tell, it says so (see `unsure`),
+ * because an extractor that quietly under-reports produces exactly the "no callers" answer that
+ * this whole design exists to prevent.
+ */
+
+export type Kind = "WRITES" | "FILTERS" | "PROJECTS" | "STAR" | "DEFINES";
+
+export interface Hit {
+  table: string;
+  /** "" when the statement names a table but not this column (e.g. SELECT *). */
+  column: string;
+  kind: Kind;
+  line: number;
+  /** The source text that produced the hit, trimmed — evidence a human can check. */
+  evidence: string;
+}
+
+export interface Extraction {
+  hits: Hit[];
+  /**
+   * Places the extractor knows it could not read: SQL built by concatenation, a dynamic table
+   * name, a raw query assembled at runtime. Reported, never dropped — "incomplete here" is a
+   * finding, and its absence is what makes an empty result look like proof.
+   */
+  unsure: Array<{ line: number; why: string; evidence: string }>;
+}
+
+const IDENT = "[A-Za-z_][A-Za-z0-9_]*";
+const QUOTED = `(?:"[^"]+"|\`[^\`]+\`|\\[[^\\]]+\\]|${IDENT})`;
+
+/** `schema.table` → `table`; strips quoting. Comparison is lowercase everywhere. */
+function bare(name: string): string {
+  const last = name.split(".").pop() ?? name;
+  return last.replace(/^["`\[]|["`\]]$/g, "").toLowerCase();
+}
+
+/** A table name that is not really one — SQL keywords caught by a FROM/JOIN pattern. */
+const NOT_A_TABLE = new Set([
+  "select", "where", "from", "join", "on", "and", "or", "as", "set", "values", "into",
+  "lateral", "unnest", "dual", "only", "table",
+]);
+
+function known(t: string): boolean {
+  return !!t && !NOT_A_TABLE.has(t) && t.length > 1;
+}
+
+/**
+ * Every string literal in a source file, with its line.
+ *
+ * This is a real scanner rather than a regex, and the reason is a bug the regex version
+ * actually had. `` /`([^`]{12,})`/g `` cannot see nesting, so given
+ *
+ *     const q = `SELECT ... ${sub(`inner`)} ...`;
+ *
+ * it pairs the INNER closing backtick with the opening of the NEXT literal in the file and
+ * returns everything between them — hundreds of lines of JavaScript — as one "SQL fragment".
+ * That is where `const`, `await` and `new` came from when they were reported as unresolved
+ * column names. The false positives were the visible half; the invisible half is worse, since
+ * every real query swallowed inside such a span is never seen at all.
+ *
+ * Comments are skipped because SQL keywords are common in them, and a quote or apostrophe
+ * inside one ("don't") would otherwise open a string that runs away.
+ *
+ * Known limit: a regex literal containing a quote (`/don't/`) can still be mistaken for the
+ * start of a string. The damage is bounded — an unterminated single-quoted string is abandoned
+ * at the newline rather than allowed to swallow the file — and it is the reason `'` and `"`
+ * literals are not permitted to span lines.
+ */
+function stringLiterals(src: string): Array<{ text: string; line: number }> {
+  const out: Array<{ text: string; line: number }> = [];
+  let line = 1;
+  const n = src.length;
+  let i = 0;
+
+  while (i < n) {
+    const c = src[i];
+
+    if (c === "\n") { line++; i++; continue; }
+
+    if (c === "/" && src[i + 1] === "/") {
+      while (i < n && src[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "*") {
+      i += 2;
+      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) { if (src[i] === "\n") line++; i++; }
+      i += 2;
+      continue;
+    }
+
+    if (c === "'" || c === '"') {
+      const quote = c, startLine = line, start = i + 1;
+      let j = start;
+      while (j < n && src[j] !== quote && src[j] !== "\n") j += src[j] === "\\" ? 2 : 1;
+      if (j < n && src[j] === quote) {
+        out.push({ text: src.slice(start, j), line: startLine });
+        i = j + 1;
+        continue;
+      }
+      // Unterminated on this line — not a string (most likely a regex or an apostrophe in
+      // text). Step over the opening character only, so the scan cannot run away.
+      i++;
+      continue;
+    }
+
+    if (c === "`") {
+      const startLine = line;
+      const start = ++i;
+      // `depth` tracks `${ ... }` nesting so an inner template's backticks are consumed by the
+      // recursion rather than ending the outer literal.
+      let depth = 0;
+      while (i < n) {
+        const ch = src[i];
+        if (ch === "\\") { i += 2; continue; }
+        if (ch === "\n") { line++; i++; continue; }
+        if (ch === "$" && src[i + 1] === "{") { depth++; i += 2; continue; }
+        if (depth > 0) {
+          if (ch === "}") depth--;
+          else if (ch === "`") {
+            // A nested template inside the interpolation: consume it whole.
+            let k = i + 1, d2 = 0;
+            while (k < n) {
+              if (src[k] === "\\") { k += 2; continue; }
+              if (src[k] === "\n") line++;
+              if (src[k] === "$" && src[k + 1] === "{") { d2++; k += 2; continue; }
+              if (d2 > 0 && src[k] === "}") d2--;
+              else if (d2 === 0 && src[k] === "`") break;
+              k++;
+            }
+            i = k + 1;
+            continue;
+          }
+          i++;
+          continue;
+        }
+        if (ch === "`") break;
+        i++;
+      }
+      out.push({ text: src.slice(start, i), line: startLine });
+      i++;
+      continue;
+    }
+
+    i++;
+  }
+  return out;
+}
+
+/**
+ * The string literals that are actually SQL.
+ *
+ * The test is the content, not the quoting: a fragment needs a SQL verb AND a clause that
+ * names a table. False positives are cheap — a hit carries its evidence and a human dismisses
+ * it in a second. False negatives are not, because nothing points at what was missed.
+ */
+function sqlFragments(src: string): Array<{ text: string; line: number }> {
+  return stringLiterals(src).filter(({ text }) =>
+    text.length >= 12 &&
+    /\b(select|insert|update|delete|from|join|into)\b/i.test(text) &&
+    /\b(from|into|update|join|set)\b/i.test(text));
+}
+
+/**
+ * Names introduced by `WITH <name> AS (…)` — CTEs.
+ *
+ * A CTE is referenced exactly like a table (`FROM eligible_businesses`), so without this it
+ * enters the index as one. That is worse than a missing fact: it invents a table nobody can
+ * find, and `where-used` on the real table loses every column the CTE was standing in for.
+ */
+function cteNames(sql: string): Set<string> {
+  const out = new Set<string>();
+  // The `<name> AS (` shape, with no requirement that the fragment contain the keyword WITH.
+  // Requiring it missed the common case where the CTE BODIES live in one exported constant
+  // (`export const TERMINAL_DETAIL_CTES_BQ = \`ft AS ( … )\``) and the WITH that consumes them
+  // sits in another — the fragment declaring `ft` has no `with` in it at all.
+  //
+  // Nothing else uses this shape: an output alias is `expr AS name` with no parenthesis, and a
+  // cast is `AS type`. A window alias (`w AS (PARTITION BY …)`) does match, and that is right —
+  // a window name is not a table either.
+  for (const m of sql.matchAll(new RegExp(`\\b(${IDENT})\\s+as\\s*\\(`, "gi"))) {
+    const n = (m[1] ?? "").toLowerCase();
+    if (n && !SQL_WORDS.has(n)) out.add(n);
+  }
+  return out;
+}
+
+/**
+ * Aliases given to a DERIVED TABLE — `FROM ( SELECT … ) ro`.
+ *
+ * `tablesIn` looks for an identifier after FROM/JOIN, so a parenthesised subquery registers no
+ * table and its alias stays unknown. Every `ro.x` in the statement then looked like a column of
+ * a table called `ro` — 232 sites in `pidge_backend` alone. Like a CTE, the alias names a
+ * QUERY, not a table: the honest answer is that the column belongs to whatever the subquery
+ * selected, which this index does not resolve.
+ *
+ * Matched by walking from the `(` to its own closing paren, so the alias read is the one that
+ * belongs to that group and not a later one.
+ */
+function derivedAliases(sql: string): Set<string> {
+  const out = new Set<string>();
+  const re = /\b(?:from|join)\s*\(/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(sql))) {
+    let i = m.index + m[0].length - 1;   // at the "("
+    let depth = 0;
+    for (; i < sql.length; i++) {
+      if (sql[i] === "(") depth++;
+      else if (sql[i] === ")") { depth--; if (depth === 0) break; }
+    }
+    if (i >= sql.length) continue;
+    const after = sql.slice(i + 1, i + 80);
+    const a = new RegExp(`^\\s*(?:as\\s+)?(${IDENT})`, "i").exec(after);
+    const name = (a?.[1] ?? "").toLowerCase();
+    if (name && !SQL_WORDS.has(name)) out.add(name);
+  }
+  return out;
+}
+
+/** Tables named by a statement, with the alias each was given. */
+function tablesIn(sql: string, extraCtes?: Set<string>): Array<{ table: string; alias: string }> {
+  const ctes = cteNames(sql);
+  // A query is often assembled from several template literals, so the `WITH ft AS (…)` that
+  // names a CTE and the `FROM ft` that uses it land in different fragments. Names collected
+  // across the whole FILE cover that; a CTE name is not reused as a real table in practice.
+  if (extraCtes) for (const n of extraCtes) ctes.add(n);
+  const out: Array<{ table: string; alias: string }> = [];
+  const re = new RegExp(
+    `\\b(?:from|join|into|update)\\s+(${QUOTED}(?:\\.${QUOTED})?)(?:\\s+(?:as\\s+)?(${IDENT}))?`,
+    "gi",
+  );
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(sql))) {
+    const table = bare(m[1] ?? "");
+    if (!known(table) || ctes.has(table)) continue;
+    const alias = (m[2] ?? "").toLowerCase();
+    out.push({ table, alias: NOT_A_TABLE.has(alias) ? "" : alias });
+  }
+  return out;
+}
+
+/**
+ * Which table a column belongs to.
+ *
+ * `ra.created_at` resolves through the alias. A bare `created_at` cannot be resolved when the
+ * statement names more than one table — and that is reported as unsure rather than guessed,
+ * because attributing a column to the wrong table is worse than admitting the ambiguity.
+ */
+function owner(
+  qualifier: string, tables: Array<{ table: string; alias: string }>,
+): { table: string; sure: boolean } {
+  if (qualifier) {
+    const q = qualifier.toLowerCase();
+    const byAlias = tables.find((t) => t.alias === q);
+    if (byAlias) return { table: byAlias.table, sure: true };
+    const byName = tables.find((t) => t.table === bare(q));
+    if (byName) return { table: byName.table, sure: true };
+    return { table: bare(q), sure: false };
+  }
+  if (tables.length === 1 && tables[0]) return { table: tables[0].table, sure: true };
+  return { table: "", sure: false };
+}
+
+/** Columns in one clause, tagged with a kind. */
+function scanClause(
+  clause: string, kind: Kind, tables: Array<{ table: string; alias: string }>,
+  line: number, hits: Hit[], unsure: Extraction["unsure"], ctes?: Set<string>,
+): void {
+  const re = new RegExp(`(?:(${IDENT})\\.)?(${IDENT})`, "g");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(clause))) {
+    const col = (m[2] ?? "").toLowerCase();
+    if (!col || NOT_A_TABLE.has(col) || SQL_WORDS.has(col) || col.length < 2) continue;
+    // `lpad(x, 2)` is a function call, not a column. Checked positionally rather than against
+    // a list of function names, because every dialect adds its own and a list is never done.
+    if (clause[re.lastIndex] === "(") continue;
+    // A bare identifier that is itself a table name is the table, not a column.
+    if (!m[1] && tables.some((t) => t.table === col)) continue;
+    const o = owner(m[1] ?? "", tables);
+    if (!o.table) {
+      unsure.push({
+        line, why: `\`${col}\` is not qualified and the statement names ${tables.length} tables`,
+        evidence: clause.trim().slice(0, 120),
+      });
+      continue;
+    }
+    // `sure: false` means the qualifier was not declared by this statement — a CTE, or a join
+    // assembled in another fragment. Recording it anyway INVENTS a table: `ft.trip_id` became
+    // a table called `ft` with a column `trip_id`, which no schema has and no search finds.
+    // An unresolved qualifier is a gap, and a gap is a first-class fact here.
+    if (!o.sure) {
+      const q = (m[1] ?? "").toLowerCase();
+      unsure.push({
+        line,
+        why: ctes?.has(q)
+          ? `\`${q}\` names a subquery (CTE or derived table), so \`${col}\` belongs to whatever it selected`
+          : `qualifier \`${q}\` is not declared in this statement`,
+        evidence: clause.trim().slice(0, 120),
+      });
+      continue;
+    }
+    hits.push({ table: o.table, column: col, kind, line, evidence: clause.trim().slice(0, 160) });
+  }
+}
+
+const SQL_WORDS = new Set([
+  "interval", "using", "within", "over", "partition",
+  "select", "distinct", "from", "where", "and", "or", "not", "in", "is", "null", "as", "on",
+  "join", "left", "right", "inner", "outer", "full", "cross", "lateral", "group", "by", "order",
+  "asc", "desc", "limit", "offset", "having", "union", "all", "insert", "into", "values",
+  "update", "set", "delete", "returning", "case", "when", "then", "else", "end", "exists",
+  "between", "like", "ilike", "count", "sum", "avg", "min", "max", "coalesce", "greatest",
+  "least", "extract", "epoch", "interval", "cast", "with", "over", "partition", "row_number",
+  "true", "false", "using", "natural", "fetch", "only",
+  // Functions. A name here is computing a value, not naming a field.
+  "floor", "ceil", "round", "abs", "nullif", "concat", "substring", "trim", "lower", "upper",
+  "length", "now", "date", "date_trunc", "to_char", "to_date", "timestamp", "age", "json",
+  "jsonb", "array", "any", "string_agg", "array_agg", "json_agg", "row", "rows", "first",
+  "last", "lag", "lead", "rank", "dense_rank", "ntile", "if", "ifnull", "isnull", "int",
+  "integer", "bigint", "numeric", "decimal", "text", "varchar", "boolean", "float", "double",
+]);
+
+/**
+ * Positions of a top-level keyword — one that is NOT inside parentheses.
+ *
+ * `EXTRACT(EPOCH FROM (a - b))` and `SUBSTRING(x FROM 2)` both put FROM inside a function call.
+ * Splitting a SELECT list on the first FROM therefore cuts the expression in half and loses
+ * every column after it: on the real `getTotalLoginTime` query that silently dropped BOTH
+ * `logout_time_real` and `login_time_real`, which are the only columns that matter there.
+ * Depth-aware scanning is the difference between finding the dependency and reporting none.
+ */
+/** Paren depth at every character, in one pass. */
+function depths(sql: string): Int32Array {
+  const d = new Int32Array(sql.length + 1);
+  let cur = 0;
+  for (let i = 0; i < sql.length; i++) {
+    const c = sql[i];
+    if (c === "(") cur++;
+    else if (c === ")") cur--;
+    d[i] = cur;
+  }
+  d[sql.length] = cur;
+  return d;
+}
+
+/** Every `\bword\b` position, with the paren depth it sits at. */
+function wordsAt(sql: string, d: Int32Array, word: string): Array<{ at: number; depth: number }> {
+  const re = new RegExp(`\\b${word}\\b`, "gi");
+  const out: Array<{ at: number; depth: number }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(sql))) out.push({ at: m.index, depth: d[m.index] ?? 0 });
+  return out;
+}
+
+/**
+ * EVERY region that starts at `start` and runs to the next `ends` keyword — at any nesting.
+ *
+ * The previous version took only the FIRST top-level occurrence, which meant a CTE body or a
+ * subquery was never read at all: `WITH ft AS (SELECT trip_id FROM trips) …` contributed
+ * nothing, because its SELECT sits at depth 1. In an estate whose reporting queries are almost
+ * all CTEs, that is most of the SQL.
+ *
+ * A region ends at whichever comes first: the next terminating keyword at the SAME depth, or
+ * the close of the parenthesis the region lives in — so a subquery's WHERE cannot run on past
+ * its own closing bracket and swallow the outer query's columns.
+ */
+function segments(sql: string, start: string, ends: string[]): string[] {
+  const d = depths(sql);
+  const starts = wordsAt(sql, d, start);
+  if (!starts.length) return [];
+  const terminators = ends.flatMap((e) => wordsAt(sql, d, e));
+  const out: string[] = [];
+
+  for (const s0 of starts) {
+    const from = s0.at + start.length;
+    let stop = sql.length;
+    // The enclosing group closes here.
+    for (let i = from; i < sql.length; i++) {
+      if ((d[i] ?? 0) < s0.depth) { stop = i; break; }
+    }
+    for (const t of terminators) {
+      if (t.at > s0.at && t.at < stop && t.depth === s0.depth) stop = t.at;
+    }
+    out.push(sql.slice(from, stop));
+  }
+  return out;
+}
+
+function clauses(sql: string): Array<{ kind: Kind; text: string }> {
+  const out: Array<{ kind: Kind; text: string }> = [];
+  const push = (kind: Kind, text?: string) => { if (text && text.trim()) out.push({ kind, text }); };
+  const all = (kind: Kind, start: string, ends: string[]) => {
+    for (const t of segments(sql, start, ends)) push(kind, t);
+  };
+
+  // `expr AS name` names an OUTPUT column, not a stored one. Dropping the alias keeps invented
+  // columns out: `… AS total_login_minutes` labels a computed value no table has.
+  for (const t of segments(sql, "select", ["from"])) {
+    push("PROJECTS", t.replace(/\bas\s+[A-Za-z_][A-Za-z0-9_]*/gi, " "));
+  }
+  all("FILTERS", "where", ["group", "order", "limit", "returning"]);
+  all("FILTERS", "group", ["order", "limit", "having"]);
+  all("FILTERS", "order", ["limit"]);
+  for (const m of sql.matchAll(/\bon\b([\s\S]*?)(?=\b(?:join|where|group|order|limit)\b|$)/gi)) push("FILTERS", m[1]);
+  all("WRITES", "set", ["where", "returning"]);
+  // INSERT … (cols) — the parenthesised list right after the table.
+  for (const m of sql.matchAll(/\binsert\s+into\s+\S+\s*\(([^)]*)\)/gi)) push("WRITES", m[1] ?? "");
+  return out;
+}
+
+/** Every table and column this source file touches, with how. */
+export function extractSql(src: string): Extraction {
+  const hits: Hit[] = [];
+  const unsure: Extraction["unsure"] = [];
+
+  // Every CTE named anywhere in this file, so a `FROM <cte>` in another fragment is not
+  // mistaken for a table.
+  const fileCtes = new Set<string>();
+  for (const frag of sqlFragments(src)) {
+    for (const n of cteNames(frag.text)) fileCtes.add(n);
+    for (const n of derivedAliases(frag.text)) fileCtes.add(n);
+  }
+
+  for (const frag of sqlFragments(src)) {
+    // `${...}` holds JAVASCRIPT, not SQL. Left in, its contents are scanned as column names
+    // and every `const`, `await` and `new` in an interpolated expression becomes an
+    // unresolvable "column" — 80k false gaps on this estate, which buries the real ones.
+    // Replaced rather than deleted, so `WHERE x = ${v}` still reads as a comparison.
+    //
+    // A template whose TABLE name is interpolated is a genuine blind spot and is reported
+    // separately below; this only stops the interpolated expression from being mistaken for
+    // schema.
+    const sql = frag.text
+      .replace(/\$\{[^}]*\}/g, " ? ")
+      // A quoted literal INSIDE the SQL is a value, not schema. Without this the format string
+      // in `to_char(t, 'YYYY-MM-DD HH24')` is read as the columns `yyyy`, `mm`, `dd`, `hh24`.
+      .replace(/'(?:[^']|'')*'/g, " ? ")
+      // `AT TIME ZONE` is an operator spelled as three bare identifiers. Stripped as a PHRASE
+      // rather than by blacklisting the words: `zone` and `time` are perfectly good column
+      // names in a logistics schema, and blacklisting them loses real columns.
+      .replace(/\bat\s+time\s+zone\b/gi, " ")
+      // Bind parameters are not columns either. `:riderId`, `$1`, `@name` are placeholders the
+      // driver fills — reporting them as columns invents fields no table has.
+      .replace(/[:@][A-Za-z_][A-Za-z0-9_]*|\$\d+/g, " ? ");
+    const tables = tablesIn(sql, fileCtes);
+    if (!tables.length) continue;
+
+    // SQL this extractor cannot be trusted on. Said plainly rather than half-read.
+    if (/\b(from|join|into|update)\s+\$\{/i.test(frag.text)) {
+      unsure.push({ line: frag.line, why: "the table name is interpolated at runtime", evidence: frag.text.trim().slice(0, 140) });
+    }
+
+    if (/\bselect\s+(?:distinct\s+)?\*/i.test(sql)) {
+      for (const t of tables) {
+        hits.push({ table: t.table, column: "", kind: "STAR", line: frag.line, evidence: sql.trim().slice(0, 160) });
+      }
+    }
+    for (const c of clauses(sql)) scanClause(c.text, c.kind, tables, frag.line, hits, unsure, fileCtes);
+  }
+  return { hits: dedupe(hits), unsure };
+}
+
+/**
+ * Columns a migration or an ORM model DECLARES.
+ *
+ * These are the only hits that establish a column exists from code alone, which matters when
+ * no database credential is available: without catalog access, migrations are the nearest
+ * thing to a schema, and `tableName` on a model is the nearest thing to a mapping.
+ */
+export function extractDefinitions(src: string, path: string): Hit[] {
+  const hits: Hit[] = [];
+  const line = (i: number) => src.slice(0, i).split("\n").length;
+
+  // CREATE TABLE x ( a type, b type, ... )
+  for (const m of src.matchAll(new RegExp(`create\\s+table(?:\\s+if\\s+not\\s+exists)?\\s+(${QUOTED}(?:\\.${QUOTED})?)\\s*\\(([\\s\\S]*?)\\n\\s*\\)`, "gi"))) {
+    const table = bare(m[1] ?? "");
+    if (!known(table)) continue;
+    for (const col of (m[2] ?? "").split("\n")) {
+      const c = new RegExp(`^\\s*(${IDENT})\\s+\\S`).exec(col);
+      const name = (c?.[1] ?? "").toLowerCase();
+      if (!name || SQL_WORDS.has(name) || /^(primary|foreign|unique|constraint|check|index|key)$/i.test(name)) continue;
+      hits.push({ table, column: name, kind: "DEFINES", line: line(m.index ?? 0), evidence: col.trim().slice(0, 120) });
+    }
+  }
+  // ALTER TABLE x ADD COLUMN y
+  for (const m of src.matchAll(new RegExp(`alter\\s+table\\s+(${QUOTED}(?:\\.${QUOTED})?)[\\s\\S]{0,80}?add\\s+(?:column\\s+)?(${IDENT})`, "gi"))) {
+    const table = bare(m[1] ?? "");
+    if (!known(table)) continue;
+    hits.push({ table, column: (m[2] ?? "").toLowerCase(), kind: "DEFINES", line: line(m.index ?? 0), evidence: (m[0] ?? "").trim().slice(0, 120) });
+  }
+  // Sequelize / TypeORM: tableName: 'x' — maps a model file to a table even with no SQL in it.
+  for (const m of src.matchAll(/tableName\s*:\s*["'`]([A-Za-z0-9_]+)["'`]/g)) {
+    hits.push({ table: (m[1] ?? "").toLowerCase(), column: "", kind: "DEFINES", line: line(m.index ?? 0), evidence: `tableName: '${m[1]}' (${path})` });
+  }
+  return dedupe(hits);
+}
+
+/** One hit per (table, column, kind, line) — a clause scanned twice must not count twice. */
+function dedupe(hits: Hit[]): Hit[] {
+  const seen = new Set<string>();
+  const out: Hit[] = [];
+  for (const h of hits) {
+    const k = `${h.table}|${h.column}|${h.kind}|${h.line}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(h);
+  }
+  return out;
+}
+
+/** Rank order for presenting hits: a write before a filter before a projection. */
+export const KIND_RANK: Record<Kind, number> = {
+  WRITES: 0, DEFINES: 1, FILTERS: 2, PROJECTS: 3, STAR: 4,
+};

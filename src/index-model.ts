@@ -1,0 +1,119 @@
+import type { Kind } from "./extract.js";
+
+/**
+ * The index: one file, no service, no credentials.
+ *
+ * Kept as plain JSON rather than a graph database for v1, because the thing that makes this
+ * useful is the data model, not the storage. A file can be committed, diffed, copied to a
+ * laptop, and read by a tool with no server running — and swapping the storage later changes
+ * nothing about what is stored.
+ *
+ * Two properties are load-bearing and easy to lose:
+ *
+ *   - Every fact names the REF it is true on. An answer that cannot say which branch it
+ *     describes is the failure this whole tool exists to prevent.
+ *   - Every fact carries its evidence (`repo:file:line`) so a person can check it and an agent
+ *     can cite it. A graph nobody can verify is a graph nobody should trust.
+ */
+
+export const INDEX_VERSION = 1;
+
+/** Where a fact came from, so it can be checked. */
+export interface Evidence {
+  repo: string;
+  path: string;
+  line: number;
+  /** The source text, trimmed. */
+  text: string;
+}
+
+/** One way a repo touches a column, on one ref. */
+export interface Usage {
+  repo: string;
+  ref: string;
+  table: string;
+  /** "" for a SELECT * or a model mapping that names no column. */
+  column: string;
+  kind: Kind;
+  evidence: Evidence;
+}
+
+/** What the indexer could not read, kept as a first-class fact. */
+export interface Gap {
+  repo: string;
+  ref: string;
+  why: string;
+  evidence: Evidence;
+}
+
+/** What was indexed, and how current it is. */
+export interface RefState {
+  repo: string;
+  ref: string;
+  /** The commit indexed. */
+  sha: string;
+  /** Where the remote was when last checked; "" if it was not asked. */
+  remoteSha: string;
+  /** Commits the remote is ahead; -1 when it could not be worked out. */
+  behind: number;
+  files: number;
+  indexedAt: string;
+}
+
+export interface Index {
+  version: number;
+  organisation: string;
+  builtAt: string;
+  refs: RefState[];
+  usages: Usage[];
+  gaps: Gap[];
+  /** Refs that were configured but are not in the clone — a finding, not a silent skip. */
+  missing: Array<{ repo: string; ref: string }>;
+}
+
+export function emptyIndex(organisation: string): Index {
+  return {
+    version: INDEX_VERSION,
+    organisation,
+    builtAt: new Date().toISOString(),
+    refs: [],
+    usages: [],
+    gaps: [],
+    missing: [],
+  };
+}
+
+/**
+ * Was this (repo, ref) indexed at all?
+ *
+ * The question exists because "no usages" and "never looked" must be different answers. An
+ * index that cannot tell them apart reports an unindexed branch as an empty one, which is
+ * precisely how a search returning nothing gets read as "there are no callers".
+ */
+export function wasIndexed(ix: Index, repo: string, ref: string): boolean {
+  return ix.refs.some((r) => r.repo === repo && r.ref === ref);
+}
+
+/** Refs indexed for a repo, in the order they were configured. */
+export function refsOf(ix: Index, repo: string): string[] {
+  return ix.refs.filter((r) => r.repo === repo).map((r) => r.ref);
+}
+
+/** How stale an answer about this (repo, ref) is — to be attached to every result. */
+export function staleness(ix: Index, repo: string, ref: string): string {
+  const st = ix.refs.find((r) => r.repo === repo && r.ref === ref);
+  if (!st) return `${repo}@${ref} is NOT indexed`;
+  const at = st.sha.slice(0, 9);
+  if (st.behind > 0) return `${repo}@${ref} indexed at ${at}, ${st.behind} commit(s) behind the remote`;
+  if (!st.remoteSha) return `${repo}@${ref} indexed at ${at} — the remote was not reachable, so currency is unverified`;
+  // The remote moved to a commit this clone has never fetched. "Unknown distance" would read
+  // as "we could not check"; the truth is the opposite — we checked, and it IS behind. The
+  // number is unavailable only because the commits are not local. Saying so tells the reader
+  // to fetch, which is the action that fixes it.
+  if (st.remoteSha !== st.sha) {
+    return `${repo}@${ref} indexed at ${at}, but the remote is at ${st.remoteSha.slice(0, 9)} ` +
+      `which this clone has not fetched — run \`orggraph build --fetch\``;
+  }
+  return `${repo}@${ref} is current at ${at}`;
+}
+

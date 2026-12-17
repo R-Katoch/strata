@@ -1,0 +1,218 @@
+import { createInterface } from "node:readline";
+import type { GraphConfig } from "./config.js";
+import { loadIndex } from "./build.js";
+import { existsOn, whereUsed, blastRadius, refDiff, type Answer } from "./query.js";
+import { staleness } from "./index-model.js";
+
+/**
+ * The MCP server — how an agent uses this the way it already uses a code-graph tool.
+ *
+ * Three decisions shape it, and all three are about what an agent does with an answer rather
+ * than what the answer contains.
+ *
+ * ONE. The tools are questions, not a query language. An agent handed nodes and edges spends
+ * its first few turns learning the schema, and a wrong guess looks exactly like a real result.
+ * `orggraph_blast_radius` cannot be asked wrong.
+ *
+ * TWO. Freshness and blind spots are in the TEXT of every answer, never in a field the caller
+ * has to think to read. An agent that sees "no usages found" will say "it is unused" unless
+ * the same sentence says the index is 60 commits behind and could not read 9 call sites.
+ * This is the specific failure the tool exists to prevent, so it is not optional output.
+ *
+ * THREE. Every fact carries `repo/path:line`. The agent's next move is to open the file, and a
+ * claim it cannot check is a claim it should not repeat.
+ *
+ * Read-only by construction: it serves a JSON file built earlier. There are no credentials in
+ * the process and nothing it can write.
+ */
+
+interface Req { jsonrpc: string; id?: number | string; method: string; params?: Record<string, unknown> }
+
+const TOOLS = [
+  {
+    name: "orggraph_exists_on",
+    description:
+      "Which repos and branches touch a table or column, across the whole organisation. " +
+      "Use this before concluding something is unused — it answers per BRANCH, so a symbol " +
+      "absent from master may still be live on dev.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        table: { type: "string", description: "Table name, e.g. rider_attendances" },
+        column: { type: "string", description: "Optional column, e.g. login_time_real" },
+      },
+      required: ["table"],
+    },
+  },
+  {
+    name: "orggraph_where_used",
+    description:
+      "Every site that uses a table or column, strongest first (WRITES > DEFINES > FILTERS > " +
+      "JOINS > PROJECTS), each with repo/path:line and the SQL. Use it to read the actual call " +
+      "sites before changing a column.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        table: { type: "string" },
+        column: { type: "string" },
+        ref: { type: "string", description: "Restrict to one branch, e.g. master" },
+        limit: { type: "number", description: "Default 40" },
+      },
+      required: ["table"],
+    },
+  },
+  {
+    name: "orggraph_blast_radius",
+    description:
+      "Which services would feel a change to this table or column, and how strongly. Ask this " +
+      "FIRST when planning a schema change or deprecating a column — it is the question a " +
+      "single-repo code graph cannot answer.",
+    inputSchema: {
+      type: "object",
+      properties: { table: { type: "string" }, column: { type: "string" }, ref: { type: "string" } },
+      required: ["table"],
+    },
+  },
+  {
+    name: "orggraph_ref_diff",
+    description:
+      "What one branch has that another does not, for one repo — 'what does dev touch that " +
+      "master does not'. Use it before assuming master's code is the whole story.",
+    inputSchema: {
+      type: "object",
+      properties: { repo: { type: "string" }, refA: { type: "string" }, refB: { type: "string" } },
+      required: ["repo", "refA", "refB"],
+    },
+  },
+  {
+    name: "orggraph_status",
+    description:
+      "What is indexed and how far behind each branch is. Check this when an answer looks " +
+      "wrong, or before relying on an empty result.",
+    inputSchema: { type: "object", properties: {} },
+  },
+];
+
+/** Freshness and blind spots, appended to every answer so they cannot be skipped. */
+function footer<T>(a: Answer<T>): string {
+  const out: string[] = [];
+  if (a.truncated) {
+    out.push(`\n[${a.truncated.total - a.truncated.shown} further site(s) not shown, of ${a.truncated.total}. ` +
+      `Raise "limit" to see them.]`);
+  }
+  if (a.blindSpots.length) {
+    out.push(`\n[The index could NOT read these, so the answer above may be incomplete:`);
+    for (const b of a.blindSpots) out.push(`  - ${b}`);
+    out.push(`]`);
+  }
+  const stale = [...new Set(a.freshness.filter((f) => !f.includes("is current")))];
+  if (stale.length) {
+    out.push(`\n[Currency — an answer is only as current as the branch it came from:`);
+    for (const f of stale.slice(0, 10)) out.push(`  - ${f}`);
+    out.push(`]`);
+  }
+  return out.join("\n");
+}
+
+function text(s: string) { return { content: [{ type: "text", text: s }] }; }
+
+function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
+  const ix = loadIndex(cfg);
+  const table = String(args.table ?? "");
+  const column = args.column ? String(args.column) : undefined;
+  const ref = args.ref ? String(args.ref) : undefined;
+  const label = column ? `${table}.${column}` : table;
+
+  if (name === "orggraph_exists_on") {
+    const a = existsOn(ix, table, column);
+    const body = a.result.length
+      ? [`${label} is touched by:`,
+         ...a.result.map((r) => `  ${r.repo} @ ${r.ref} — ${r.kinds.join(", ")} (${r.count} site(s))`)].join("\n")
+      : `${label}: no usage found on any indexed branch.\n` +
+        `This is NOT proof it is unused. Read the blind spots and currency below before saying so.`;
+    return text(body + footer(a));
+  }
+
+  if (name === "orggraph_where_used") {
+    const a = whereUsed(ix, table, column, {
+      ...(ref ? { ref } : {}),
+      limit: Number(args.limit ?? 40),
+    });
+    const body = a.result.length
+      ? [`${label} — ${a.truncated?.total ?? a.result.length} site(s), strongest first:`,
+         ...a.result.map((s) => `  [${s.kind}] ${s.repo}@${s.ref} ${s.where}\n      ${s.column}  ${s.text}`)].join("\n")
+      : `${label}: no site found${ref ? ` on ${ref}` : ""}.`;
+    return text(body + footer(a));
+  }
+
+  if (name === "orggraph_blast_radius") {
+    const a = blastRadius(ix, table, column, ref ? { ref } : {});
+    const body = a.result.length
+      ? [`Changing ${label} would be felt by ${a.result.length} service(s):`,
+         ...a.result.map((r) => `  ${r.repo} — strongest ${r.strongest}, ${r.sites} site(s), on ${r.refs.join(", ")}`)].join("\n")
+      : `${label}: no service found touching it on any indexed branch.`;
+    return text(body + footer(a));
+  }
+
+  if (name === "orggraph_ref_diff") {
+    const repo = String(args.repo ?? ""), A = String(args.refA ?? ""), B = String(args.refB ?? "");
+    const a = refDiff(ix, repo, A, B);
+    const body = [
+      `${repo}: only on ${A} (${a.result.onlyOnA.length}):`,
+      ...a.result.onlyOnA.slice(0, 60).map((x) => `  ${x}`),
+      ``,
+      `${repo}: only on ${B} (${a.result.onlyOnB.length}):`,
+      ...a.result.onlyOnB.slice(0, 60).map((x) => `  ${x}`),
+    ].join("\n");
+    return text(body + footer(a));
+  }
+
+  if (name === "orggraph_status") {
+    const lines = [`${ix.organisation} — index built ${ix.builtAt}`,
+      `${ix.usages.length} usages, ${ix.gaps.length} known gaps, ${ix.refs.length} branch(es)`, ``];
+    for (const r of ix.refs) lines.push(`  ${staleness(ix, r.repo, r.ref)} (${r.files} files)`);
+    if (ix.missing.length) {
+      lines.push(``, `Configured but absent from the clone — NOT indexed, so never reported on:`);
+      for (const m of ix.missing) lines.push(`  ${m.repo}@${m.ref}`);
+    }
+    return text(lines.join("\n"));
+  }
+
+  throw new Error(`unknown tool ${name}`);
+}
+
+export function serve(cfg: GraphConfig): void {
+  const send = (msg: unknown) => process.stdout.write(JSON.stringify(msg) + "\n");
+  const rl = createInterface({ input: process.stdin });
+
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    let req: Req;
+    try { req = JSON.parse(line) as Req; } catch { return; }
+    // A notification has no id and takes no reply.
+    const reply = (result: unknown) => { if (req.id !== undefined) send({ jsonrpc: "2.0", id: req.id, result }); };
+
+    try {
+      if (req.method === "initialize") {
+        reply({
+          protocolVersion: "2024-11-05",
+          capabilities: { tools: {} },
+          serverInfo: { name: "orggraph", version: "0.1.0" },
+        });
+      } else if (req.method === "tools/list") {
+        reply({ tools: TOOLS });
+      } else if (req.method === "tools/call") {
+        const p = (req.params ?? {}) as { name?: string; arguments?: Record<string, unknown> };
+        reply(call(cfg, String(p.name), p.arguments ?? {}));
+      } else if (req.id !== undefined) {
+        send({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: `unknown method ${req.method}` } });
+      }
+    } catch (err) {
+      // Reported as a tool RESULT rather than a protocol error: the agent should see "the
+      // index is missing, run a build" as an answer it can act on, not a transport failure.
+      if (req.id !== undefined) {
+        send({ jsonrpc: "2.0", id: req.id, result: { ...text(`orggraph error: ${(err as Error).message}`), isError: true } });
+      }
+    }
+  });
+}
