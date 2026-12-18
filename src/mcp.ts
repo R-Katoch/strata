@@ -96,6 +96,7 @@ const TOOLS = [
         symbol: { type: "string", description: "Function or method name, e.g. getTotalLoginTime or Foo.bar" },
         ref: { type: "string", description: "Restrict to one branch" },
         depth: { type: "number", description: "Hops to follow. Default 2." },
+        cap: { type: "number", description: "Stop after this many callers. Default 500; the cap is reported when hit." },
       },
       required: ["symbol"],
     },
@@ -202,6 +203,7 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
       const a = callers(g, String(args.symbol ?? ""), {
         ...(ref ? { ref } : {}),
         ...(args.depth !== undefined ? { maxDepth: Number(args.depth) } : {}),
+        ...(args.cap !== undefined ? { cap: Number(args.cap) } : {}),
       });
       const body = a.result.length
         ? [`${a.result.length} caller(s) of ${args.symbol}, nearest first:`,

@@ -405,6 +405,7 @@ async function main(): Promise<number> {
     if (cmd === "callers") {
       const a = callers(g, argv[1] ?? "", {
         ...(ref ? { ref } : {}), maxDepth: Number(arg(argv, "depth") ?? 2),
+        ...(arg(argv, "cap") ? { cap: Number(arg(argv, "cap")) } : {}),
       });
       show(a, a.result.length
         ? [`${a.result.length} caller(s) of ${argv[1]}:`,

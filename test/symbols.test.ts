@@ -137,3 +137,22 @@ test("python gets declarations with real end lines, and says it has no call grap
     `line 3 is outside fetch()'s range ${fetch.line}-${fetch.endLine}`);
   assert.ok(out.nodes.some((n) => n.name === "main" && n.kind === "function"));
 });
+
+test("a capped caller search says it was capped", () => {
+  // A blast radius that quietly stopped at the cap reads as "only N things depend on this".
+  const files = Array.from({ length: 40 }, (_, i) =>
+    extractSymbols("svc", "main", "/root", `c${i}.ts`, `export function c${i}() { return target(); }\n`));
+  const t = extractSymbols("svc", "main", "/root", "t.ts", "export function target() {}\n");
+  const nodes = [...files.flatMap((f) => f.nodes), ...t.nodes];
+  const edges = [...files.flatMap((f) => f.edges), ...t.edges];
+  const g = graph(nodes, edges);
+
+  const capped = callers(g, "target", { cap: 5 });
+  assert.ok(capped.truncated, "hitting the cap was not reported");
+  assert.ok(capped.blindSpots.some((b) => b.includes("MORE than this")),
+    `the cap was applied silently: ${capped.blindSpots.join(" | ")}`);
+
+  const full = callers(g, "target", { cap: 1000 });
+  assert.equal(full.truncated, undefined, "reported a cap it never hit");
+  assert.equal(full.result.length, 40);
+});

@@ -208,9 +208,13 @@ export interface CallerRow {
  * everything, and an answer naming four hundred functions is the same as no answer.
  */
 export function callers(
-  g: SymbolGraph, target: string, opts: { ref?: string; maxDepth?: number } = {},
+  g: SymbolGraph, target: string, opts: { ref?: string; maxDepth?: number; cap?: number } = {},
 ): Answer<CallerRow[]> {
   const maxDepth = opts.maxDepth ?? 2;
+  // Bounded, and the bound is REPORTED rather than silently applied. A blast radius that
+  // quietly stopped at 500 reads as "only 500 things depend on this", when the honest answer
+  // is "at least 500, and the question you are asking is probably the wrong shape".
+  const cap = opts.cap ?? 500;
   // Keyed by REF and id, never id alone. A symbol id is `repo:path:name` with no branch in it,
   // so one Map keyed by id keeps whichever branch was parsed last and silently answers about
   // that one. It also merges the two branches' call edges into a single graph, so "who calls
@@ -237,14 +241,17 @@ export function callers(
   const seen = new Map<string, number>();
   let frontier = seeds.map((s) => key(s.ref, s.id));
   for (const s of frontier) seen.set(s, 0);
-  for (let depth = 1; depth <= maxDepth && frontier.length; depth++) {
+  let hitCap = false;
+  for (let depth = 1; depth <= maxDepth && frontier.length && !hitCap; depth++) {
     const next: string[] = [];
     for (const id of frontier) {
       for (const from of inbound.get(id) ?? []) {
         if (seen.has(from)) continue;
         seen.set(from, depth);
         next.push(from);
+        if (seen.size > cap) { hitCap = true; break; }
       }
+      if (hitCap) break;
     }
     frontier = next;
   }
@@ -268,7 +275,16 @@ export function callers(
     if (c.files && !c.calls) blindSpots.push(`${ext}: ${c.files} file(s) parsed for declarations only — no call edges`);
   }
 
-  return { result, freshness: [`symbol layer built ${g.builtAt}`], blindSpots };
+  const answer: Answer<CallerRow[]> = {
+    result, freshness: [`symbol layer built ${g.builtAt}`], blindSpots,
+  };
+  if (hitCap) {
+    answer.truncated = { shown: result.length, total: result.length };
+    blindSpots.unshift(
+      `the search stopped at ${cap} callers before reaching depth ${maxDepth} — there are MORE ` +
+      `than this, so treat the list as a sample and narrow the question`);
+  }
+  return answer;
 }
 
 /** The functions that touch a column — the join between the two layers. */
