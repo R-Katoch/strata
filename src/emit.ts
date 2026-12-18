@@ -79,7 +79,7 @@ export function emitSkills(cfg: GraphConfig, ix: Index, root: string, configPath
     const a = blastRadius(ix, ex.table);
     worked = [
       "```",
-      `$ orggraph blast ${ex.table}`,
+      `$ strata blast ${ex.table}`,
       "",
       `changing ${ex.table} would be felt by:`,
       ...a.result.slice(0, 5).map((r) =>
@@ -89,11 +89,40 @@ export function emitSkills(cfg: GraphConfig, ix: Index, root: string, configPath
   }
 
   const refExample = multiRefRepos[0]
-    ? `orggraph diff ${multiRefRepos[0]} ${ix.refs.filter((r) => r.repo === multiRefRepos[0])
+    ? `strata diff ${multiRefRepos[0]} ${ix.refs.filter((r) => r.repo === multiRefRepos[0])
         .slice(0, 2).map((r) => r.ref).join(" ")}`
-    : "orggraph diff <repo> <branchA> <branchB>";
+    : "strata diff <repo> <branchA> <branchB>";
 
   const skills = [
+    skill(
+      "symbol-impact",
+      `Find who calls a function or method across all of ${org}'s repositories and branches. ` +
+      `Use BEFORE changing a function signature, deleting a function, or concluding that code ` +
+      `is dead.`,
+      `
+# Before you change or delete a function
+
+\`\`\`
+strata callers <name>                # who calls it, transitively
+strata callers <name> --depth 3      # follow further
+strata callers <name> --ref <branch> # on one branch only
+\`\`\`
+
+Call edges come from the real TypeScript compiler AST, not a regex, so a name inside a string
+is not mistaken for a call.
+
+## Two things the answer will tell you, and you must repeat
+
+1. **Ambiguous call sites are not resolved.** A name defined in several places resolves to
+   none of them, deliberately — guessing one produces a blast radius that is wrong in a way
+   nobody can see. The count is printed with every answer; it is a hole, not a total.
+2. **Some languages are declaration-only.** Python and SQL files contribute symbols but no
+   call edges. "Nothing calls it" never means "it is dead" where those are in the picture.
+
+So: never delete code because this returned nothing. Say what was searched, on which branches,
+and what the index could not see.
+      `,
+    ),
     skill(
       "data-impact",
       `Check which services a database table or column change would affect, across all of ${org}'s repositories. ` +
@@ -108,10 +137,12 @@ these datastores, and a column one service renames is a column another service r
 ## Ask first
 
 \`\`\`
-orggraph blast <table>              # which services would feel it
-orggraph blast <table>.<column>     # narrower, same question
-orggraph where-used <table>.<column>  # the actual call sites, strongest first
+strata blast <table>              # which services would feel it
+strata touches <table>.<column>   # which FUNCTIONS touch it, with file and line
+strata where-used <table>.<column>  # the actual call sites, strongest first
 \`\`\`
+
+Work in that order. \`blast\` tells you who to talk to; \`touches\` tells them where to look.
 
 ${worked}
 
@@ -133,7 +164,7 @@ breaks quietly, in a report somebody reads on Monday.
 
 ## When it is stale
 
-\`orggraph status\` says how far behind each branch is. \`orggraph build --fetch\` refreshes it
+\`strata status\` says how far behind each branch is. \`strata build --fetch\` refreshes it
 — safe to run against a clone you are working in; it touches no working tree.
       `,
     ),
@@ -151,10 +182,10 @@ Overlay it on the organisation's graph and every cross-repo answer reflects your
 including work you have not committed yet.
 
 \`\`\`
-orggraph ticket <TICKET-ID>                  # finds the worktrees for you
-orggraph ticket <TICKET-ID> --worktree <path> [--worktree <path>]
-orggraph impact <TICKET-ID>                  # what this change adds or removes
-orggraph blast <table> --ticket <TICKET-ID>  # any query, against your branch's version
+strata ticket <TICKET-ID>                  # finds the worktrees for you
+strata ticket <TICKET-ID> --worktree <path> [--worktree <path>]
+strata impact <TICKET-ID>                  # what this change adds or removes
+strata blast <table> --ticket <TICKET-ID>  # any query, against your branch's version
 \`\`\`
 
 ## What to look for
@@ -187,13 +218,13 @@ it.
 # Looking across ${repos.length} repositories at once
 
 \`\`\`
-orggraph exists-on <table>            # which repos and branches touch it at all
-orggraph exists-on <table>.<column>
-orggraph where-used <table>.<column> --ref <branch> --limit 100
-orggraph status                       # what is indexed, and how stale
+strata exists-on <table>            # which repos and branches touch it at all
+strata exists-on <table>.<column>
+strata where-used <table>.<column> --ref <branch> --limit 100
+strata status                       # what is indexed, and how stale
 \`\`\`
 
-${exCol ? `Worked example: \`orggraph where-used ${exCol}\`` : ""}
+${exCol ? `Worked example: \`strata where-used ${exCol}\`` : ""}
 
 ## The failure this prevents
 
@@ -221,7 +252,7 @@ last built. "Not found on master as of yesterday" is a fact; "it does not exist"
     written.push(path);
   }
 
-  // Where orggraph ITSELF lives, which is not where the config lives. `root` is the project
+  // Where strata ITSELF lives, which is not where the config lives. `root` is the project
   // the skills are written into — pointing the MCP command at it produces a command that
   // references a `src/cli.ts` in somebody else's repo, and fails the first time it is run.
   const self = resolve(fileURLToPath(new URL(".", import.meta.url)), "..");
@@ -239,13 +270,13 @@ last built. "Not found on master as of yesterday" is a fact; "it does not exist"
     : {};
   const merged = {
     ...existing,
-    mcpServers: { ...(existing.mcpServers ?? {}), orggraph: { command: "node", args } },
+    mcpServers: { ...(existing.mcpServers ?? {}), strata: { command: "node", args } },
   };
   writeFileSync(mcpPath, JSON.stringify(merged, null, 2) + "\n");
 
   return {
     skills: written,
     mcpConfig: mcpPath,
-    registerCommand: `claude mcp add orggraph -- node ${args.join(" ")}`,
+    registerCommand: `claude mcp add strata -- node ${args.join(" ")}`,
   };
 }

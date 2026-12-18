@@ -1,10 +1,14 @@
 {
-  "name": "orggraph",
+  "name": "strata",
   "version": "0.1.0",
   "description": "One index of every repo, database and runtime flow in an organisation — per ref, with evidence.",
   "type": "module",
-  "bin": { "orggraph": "./dist/cli.js" },
-  "engines": { "node": ">=20" },
+  "bin": {
+    "strata": "./dist/cli.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -14,10 +18,10 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
-    "tsx": "^4.19.2",
-    "typescript": "^5.7.2"
+    "tsx": "^4.19.2"
   },
   "dependencies": {
+    "typescript": "^5.7.2",
     "yaml": "^2.6.1"
   }
 }

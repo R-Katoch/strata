@@ -5,6 +5,7 @@ import { repoPath } from "./config.js";
 import { isRepo, resolveRefs, listTree, readBlobs, remoteSha, behindBy, fetchRemote } from "./git.js";
 import { extractSql, extractDefinitions } from "./extract.js";
 import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
+import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
 
 /**
  * Building the index.
@@ -33,11 +34,38 @@ export interface BuildOptions {
    * somebody is working in. Without it the index is only as current as their last fetch.
    */
   fetch?: boolean;
+  /**
+   * Also build the symbol layer (functions, calls, imports). On by default. It is the slower
+   * half — a real TypeScript AST per file rather than a regex — so it can be turned off when
+   * only data facts are wanted.
+   */
+  symbols?: boolean;
   onProgress?: (line: string) => void;
 }
 
+export interface BuildOutput { index: Index; graph: SymbolGraph }
+
+export interface SymbolGraph {
+  version: 1;
+  builtAt: string;
+  nodes: SymbolNode[];
+  edges: Edge[];
+  /** Per-language file counts, so a repo that parsed nothing says so instead of looking fine. */
+  coverage: Record<string, { files: number; parsed: number; calls: number }>;
+  /** Call sites by how they resolved. Never guessed — see `resolveEdges`. */
+  calls: { resolved: number; ambiguous: number; external: number };
+}
+
 export async function build(cfg: GraphConfig, opts: BuildOptions = {}): Promise<Index> {
+  return (await buildAll(cfg, opts)).index;
+}
+
+export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promise<BuildOutput> {
   const ix = emptyIndex(cfg.organisation);
+  const wantSymbols = opts.symbols !== false;
+  const nodes: SymbolNode[] = [];
+  let edges: Edge[] = [];
+  const coverage: SymbolGraph["coverage"] = {};
   const say = opts.onProgress ?? (() => {});
   const wanted = opts.only?.length ? new Set(opts.only) : null;
 
@@ -89,6 +117,20 @@ export async function build(cfg: GraphConfig, opts: BuildOptions = {}): Promise<
         ? extractDefinitions(src, path)
         : [];
 
+      if (wantSymbols) {
+        const ext = extname(path);
+        for (const ref of refs) {
+          const sym = extractSymbols(repo.name, ref, dir, path, src);
+          const c = coverage[ext] ?? { files: 0, parsed: 0, calls: 0 };
+          c.files++;
+          if (sym.parsed) c.parsed++;
+          if (sym.calls) c.calls++;
+          coverage[ext] = c;
+          nodes.push(...sym.nodes);
+          edges.push(...sym.edges);
+        }
+      }
+
       for (const h of [...sql.hits, ...defs]) {
         for (const ref of refs) {
           ix.usages.push({
@@ -121,7 +163,46 @@ export async function build(cfg: GraphConfig, opts: BuildOptions = {}): Promise<
     say(`  ${repo.name}: ${found.length} ref(s), ${blobs.length} unique file(s), ${usages} usage(s)` +
         (missing.length ? ` — missing ref(s): ${missing.join(", ")}` : ""));
   }
-  return ix;
+
+  let calls = { resolved: 0, ambiguous: 0, external: 0 };
+  if (wantSymbols) {
+    const r = resolveEdges(nodes, edges);
+    edges = r.edges;
+    calls = { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external };
+    linkUsages(ix, nodes);
+  }
+
+  return {
+    index: ix,
+    graph: { version: 1, builtAt: ix.builtAt, nodes, edges, coverage, calls },
+  };
+}
+
+/**
+ * Attach each data fact to the function containing it.
+ *
+ * Done by line range rather than by re-parsing: the symbol layer already knows where every
+ * declaration starts and ends, and a SQL fact already knows its line. The innermost enclosing
+ * symbol wins, so a query inside a method is attributed to the method and not to its class.
+ */
+function linkUsages(ix: Index, nodes: SymbolNode[]): void {
+  const byFile = new Map<string, SymbolNode[]>();
+  for (const n of nodes) {
+    const k = `${n.repo}|${n.ref}|${n.path}`;
+    const list = byFile.get(k);
+    if (list) list.push(n); else byFile.set(k, [n]);
+  }
+  for (const u of ix.usages) {
+    const here = byFile.get(`${u.repo}|${u.ref}|${u.evidence.path}`);
+    if (!here) continue;
+    let best: SymbolNode | undefined;
+    for (const n of here) {
+      if (u.evidence.line < n.line || u.evidence.line > n.endLine) continue;
+      // Innermost: the shortest range that still contains the line.
+      if (!best || (n.endLine - n.line) < (best.endLine - best.line)) best = n;
+    }
+    if (best) u.symbol = best.id;
+  }
 }
 
 /** Is this file worth parsing? */
@@ -137,6 +218,29 @@ export function indexFile(cfg: GraphConfig): string {
   return resolve(cfg.root, cfg.out, "index.json");
 }
 
+/**
+ * The symbol layer lives in its own file.
+ *
+ * It is an order of magnitude larger than the data layer and most questions never need it, so
+ * keeping them together would make every `blast` pay for a graph it does not read.
+ */
+export function graphFile(cfg: GraphConfig): string {
+  return resolve(cfg.root, cfg.out, "symbols.json");
+}
+
+export function saveGraph(cfg: GraphConfig, g: SymbolGraph): string {
+  const file = graphFile(cfg);
+  mkdirSync(join(file, ".."), { recursive: true });
+  writeFileSync(file, JSON.stringify(g));
+  return file;
+}
+
+export function loadGraph(cfg: GraphConfig): SymbolGraph | null {
+  const file = graphFile(cfg);
+  if (!existsSync(file)) return null;
+  return JSON.parse(readFileSync(file, "utf8")) as SymbolGraph;
+}
+
 export function saveIndex(cfg: GraphConfig, ix: Index): string {
   const file = indexFile(cfg);
   mkdirSync(join(file, ".."), { recursive: true });
@@ -147,7 +251,7 @@ export function saveIndex(cfg: GraphConfig, ix: Index): string {
 export function loadIndex(cfg: GraphConfig): Index {
   const file = indexFile(cfg);
   if (!existsSync(file)) {
-    throw new Error(`no index at ${file} — run \`orggraph build\` first`);
+    throw new Error(`no index at ${file} — run \`strata build\` first`);
   }
   return JSON.parse(readFileSync(file, "utf8")) as Index;
 }

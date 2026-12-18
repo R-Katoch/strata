@@ -14,7 +14,7 @@ function sh(dir: string, ...args: string[]): string {
 
 /** A clone whose LOCAL `dev` is deliberately behind `origin/dev` — the real-world trap. */
 function fixture(): { dir: string; clean: () => void } {
-  const base = mkdtempSync(join(tmpdir(), "orggraph-"));
+  const base = mkdtempSync(join(tmpdir(), "strata-"));
   const up = join(base, "up"), down = join(base, "down");
   execFileSync("git", ["init", "-q", "-b", "master", up]);
   writeFileSync(join(up, "a.sql"), "SELECT old_col FROM riders;\n");

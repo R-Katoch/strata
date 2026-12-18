@@ -4,6 +4,8 @@ import { join, resolve, basename, dirname, extname } from "node:path";
 import type { GraphConfig } from "./config.js";
 import { keep } from "./build.js";
 import { extractSql, extractDefinitions, KIND_RANK, type Kind } from "./extract.js";
+import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
+import type { SymbolGraph } from "./build.js";
 import type { Index, Usage, Gap } from "./index-model.js";
 
 /**
@@ -66,6 +68,9 @@ export interface TicketGraph {
   /** New facts, already tagged with the base ref they replace. */
   added: Usage[];
   gaps: Gap[];
+  /** Symbols from the changed files, tagged with the base ref they replace. */
+  symbols: SymbolNode[];
+  symbolEdges: Edge[];
   /** `repo ref path` whose base facts this overlay supersedes. */
   supersedes: string[];
 }
@@ -184,7 +189,7 @@ export async function buildTicket(
 ): Promise<TicketGraph> {
   const tg: TicketGraph = {
     version: 1, ticket, builtAt: new Date().toISOString(), baseBuiltAt: base.builtAt,
-    worktrees: [], added: [], gaps: [], supersedes: [],
+    worktrees: [], added: [], gaps: [], symbols: [], symbolEdges: [], supersedes: [],
   };
 
   for (const wt of worktrees) {
@@ -195,7 +200,7 @@ export async function buildTicket(
     const refs = repoCfg?.refs?.length ? repoCfg.refs : cfg.refs;
     const indexed = refs.filter((r) => base.refs.some((b) => b.repo === wt.repo && b.ref === r));
     if (!indexed.length) {
-      onProgress(`  ${wt.repo}: no indexed branch to base on — run \`orggraph build\` first`);
+      onProgress(`  ${wt.repo}: no indexed branch to base on — run \`strata build\` first`);
       continue;
     }
 
@@ -228,6 +233,12 @@ export async function buildTicket(
       let src: string;
       try { src = readFileSync(full, "utf8"); } catch { skipped++; continue; }
 
+      // The symbol layer is rebuilt for changed files too, so `callers --ticket` describes the
+      // branch rather than quietly falling back to the base's version of the same function.
+      const sym = extractSymbols(wt.repo, bse.ref, dir, path, src);
+      tg.symbols.push(...sym.nodes);
+      tg.symbolEdges.push(...sym.edges);
+
       const sql = extractSql(src);
       const defs = extname(path) === ".sql" || /migration|model|entit/i.test(path)
         ? extractDefinitions(src, path) : [];
@@ -249,6 +260,8 @@ export async function buildTicket(
       // The facts are discarded rather than merged: a wrong overlay is worse than no overlay,
       // because it answers confidently.
       tg.added = tg.added.filter((u) => u.repo !== wt.repo || u.ref !== bse.ref);
+      tg.symbols = tg.symbols.filter((n) => n.repo !== wt.repo || n.ref !== bse.ref);
+      tg.symbolEdges = tg.symbolEdges.filter((e) => e.repo !== wt.repo || e.ref !== bse.ref);
       tg.supersedes = tg.supersedes.filter((x) => !x.startsWith(`${wt.repo} ${bse.ref} `));
     }
     tg.worktrees.push({
@@ -280,6 +293,34 @@ export function applyTicket(base: Index, tg: TicketGraph): Index {
     !touched.has(`${g.repo} ${g.ref}`) || !dead.has(`${g.repo} ${g.ref} ${g.evidence.path}`));
 
   return { ...base, usages: [...usages, ...tg.added], gaps: [...gaps, ...tg.gaps] };
+}
+
+/**
+ * The symbol graph as this ticket would leave it.
+ *
+ * Call edges are re-resolved across the merged node set rather than carried over: a function
+ * the branch ADDS has to become a resolvable target for calls that already existed, and one it
+ * removes has to stop being one. Keeping the base's resolution would answer "who calls this"
+ * with the shape of the code before the change.
+ */
+export function applyTicketGraph(base: SymbolGraph, tg: TicketGraph): SymbolGraph {
+  const dead = new Set(tg.supersedes);
+  const touched = new Set(tg.worktrees.filter((w) => !w.warning).map((w) => `${w.repo} ${w.baseRef}`));
+  const live = (repo: string, ref: string, path: string) =>
+    !touched.has(`${repo} ${ref}`) || !dead.has(`${repo} ${ref} ${path}`);
+
+  const nodes = [...base.nodes.filter((n) => live(n.repo, n.ref, n.path)), ...tg.symbols];
+  // An edge belongs to the file its SOURCE is in, which is encoded in the node id.
+  const pathOf = (id: string) => { const i = id.indexOf(":"); const j = id.indexOf(":", i + 1); return id.slice(i + 1, j); };
+  const kept = base.edges.filter((e) => live(e.repo, e.ref, pathOf(e.from)));
+  const r = resolveEdges(nodes, [...kept, ...tg.symbolEdges]);
+
+  return {
+    ...base,
+    nodes,
+    edges: r.edges,
+    calls: { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external },
+  };
 }
 
 export interface ImpactRow {
@@ -372,7 +413,7 @@ export function saveTicket(cfg: GraphConfig, tg: TicketGraph): string {
 
 export function loadTicket(cfg: GraphConfig, ticket: string): TicketGraph {
   const p = ticketPath(cfg, ticket);
-  if (!existsSync(p)) throw new Error(`no graph for ${ticket} — run \`orggraph ticket ${ticket}\` first`);
+  if (!existsSync(p)) throw new Error(`no graph for ${ticket} — run \`strata ticket ${ticket}\` first`);
   return JSON.parse(readFileSync(p, "utf8")) as TicketGraph;
 }
 

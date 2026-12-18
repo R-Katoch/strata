@@ -1,4 +1,4 @@
-# orggraph
+# strata
 
 One index of an organisation's code and data — **across every repo, per branch, with evidence.**
 
@@ -6,13 +6,13 @@ A single-repo code graph answers "what calls this function". It cannot answer th
 actually costs time: *if I change this column, what breaks, and is that true on `master` or only
 on `dev`?* Four services can read one table and none of their graphs know about the other three.
 
-orggraph answers that. It is a parser and some git plumbing — no model, no tokens, no server,
+strata answers that. It is a parser and some git plumbing — no model, no tokens, no server,
 and it knows nothing about any particular organisation until you run `init`.
 
 ## Start
 
 ```bash
-orggraph init
+strata init
 ```
 
 It asks where your repositories are (Bitbucket, GitHub, GitLab, or a directory of clones),
@@ -26,10 +26,10 @@ It stops when it needs you — a token, a database credential — and **resumes 
 Wrote ./.env
 Fill in BITBUCKET_TOKEN, then run:
 
-    orggraph init
+    strata init
 ```
 
-Run `orggraph init` again and it carries on. The gaps between steps are long in practice (a
+Run `strata init` again and it carries on. The gaps between steps are long in practice (a
 token takes minutes, read-only database credentials take days), so the state is on disk rather
 than in a terminal somebody has to leave open.
 
@@ -39,8 +39,8 @@ registers the MCP server.
 Non-interactive, for CI or a second machine:
 
 ```bash
-orggraph init --forge github --workspace acme --all --skip-credentials
-orggraph init --forge local --root ~/code --since-months 12
+strata init --forge github --workspace acme --all --skip-credentials
+strata init --forge local --root ~/code --since-months 12
 ```
 
 ## What makes an answer trustworthy
@@ -55,14 +55,31 @@ Three things, and the third is the one usually missing.
    "nothing found — and here is why that may be wrong", never as proof of absence. That specific
    mistake is why this exists.
 
+## Two layers
+
+**Data** — which tables and columns each repo reads and writes, parsed from SQL and ORM calls.
+**Symbols** — functions, methods, classes, calls and imports, from the real TypeScript compiler
+AST rather than a regex, so a name inside a string is not mistaken for a call.
+
+They are joined: every data fact is attributed to the function containing it. That is the
+difference between an answer you can act on and one you have to go and investigate —
+"payout-service reads this column" starts a conversation, "payout-service's
+`RiderAttributeExecutor.compute` reads it at line 212" ends one.
+
+Both layers are per-branch, for the same reason. A function live on an integration branch and
+absent from the default one is a real difference, and a graph that cannot express it is wrong
+half the time.
+
 ## Ask it things
 
 ```bash
-orggraph blast rider_attendances.login_time_real   # which services would feel a change
-orggraph where-used orders.status --ref master     # the real call sites, strongest first
-orggraph exists-on demand_orderentities            # which repos and branches touch it at all
-orggraph diff pidge_backend master dev_v16         # what dev has that master does not
-orggraph status                                    # what is indexed, and how stale
+strata blast rider_attendances.login_time_real   # which services would feel a change
+strata where-used orders.status --ref master     # the real call sites, strongest first
+strata exists-on demand_orderentities            # which repos and branches touch it at all
+strata diff pidge_backend master dev_v16         # what dev has that master does not
+strata callers getTotalLoginTime                   # who calls it, transitively
+strata touches orders.status                       # which FUNCTIONS touch it, with file and line
+strata status                                      # what is indexed, and how stale
 ```
 
 Edges are ranked by how much a change hurts: **WRITES** > **DEFINES** > **FILTERS** > **JOINS**
@@ -80,9 +97,9 @@ an overlay: the organisation's index with your branch's files replaced, recomput
 cross-repo answer then reflects the estate **as your ticket would leave it**.
 
 ```bash
-orggraph ticket PIDGE-14358          # finds the worktrees by branch name
-orggraph impact PIDGE-14358          # what this change adds to or removes from the estate
-orggraph blast orders.status --ticket PIDGE-14358
+strata ticket PIDGE-14358          # finds the worktrees by branch name
+strata impact PIDGE-14358          # what this change adds to or removes from the estate
+strata blast orders.status --ticket PIDGE-14358
 ```
 
 Uncommitted work counts — the files are read from the working tree, because the point is to
@@ -113,29 +130,31 @@ index** so every repo and table named in them exists and every command can be ru
 | Skill | Fires when |
 |---|---|
 | `data-impact` | before editing, renaming or dropping a table or column |
+| `symbol-impact` | before changing a function signature or deleting a function |
 | `ticket-graph` | working on a branch that touches database access |
 | `cross-repo-search` | a search in one repository came up empty |
 
-The MCP server exposes five tools shaped as questions rather than a query language — an agent
+The MCP server exposes seven tools shaped as questions rather than a query language — an agent
 handed nodes and edges spends its first turns learning the schema, and a wrong guess looks
 exactly like a real result. Freshness and blind spots are in the **text** of every reply, not in
 a field a caller has to think to read.
 
 ```bash
-orggraph skills       # regenerate after a rebuild
+strata skills       # regenerate after a rebuild
 ```
 
 ## Keeping it current
 
 ```bash
-orggraph build --fetch
+strata build --fetch
 ```
 
 That is the whole sync story — idempotent, so run it from a cron, a post-merge hook, or by hand.
 `--fetch` only updates remote-tracking refs: it never touches a working tree, a local branch, or
 anything uncommitted, so it is safe against a clone somebody is working in.
 
-A full build over 24 repos and 33 branches takes about **3 seconds** offline, or ~3 minutes with
+A full build over 24 repos and 33 branches — 41k data facts, 145k symbols, 269k edges — takes
+about **10 seconds** offline (3 seconds with `--no-symbols`), or ~3 minutes with
 `--fetch` (almost all network). It is cheap because blobs are content-addressed: a file identical
 on `master` and `dev_v2` is read and parsed **once** and tagged with both, so three branches cost
 barely more than one.
@@ -151,7 +170,22 @@ assumes it covers the system.
 
 `checks:` holds golden queries — facts you already know. An index degrades quietly (a parser
 change, a repo that stopped being fetched) and the symptom is emptier answers, not obviously
-wrong ones. `orggraph check` exits non-zero when one stops holding.
+wrong ones. `strata check` exits non-zero when one stops holding.
+
+### Call resolution is reported honestly
+
+A call site resolves three ways and they are counted separately, because lumping them together
+makes an expected number look like a broken index:
+
+- **resolved** — exactly one definition in scope.
+- **ambiguous** — the name is defined in several places, so it resolves to **none** of them.
+  Guessing one produces a blast radius that is wrong in a way nobody can see. This is the real
+  blind spot, and it is printed with every answer.
+- **external** — no definition in the repo at all: a library, a builtin, a runtime method.
+  Expected, and not a gap.
+
+Python and SQL files contribute symbols but no call edges, and say so through `coverage`. A
+half-right call graph is worse than none.
 
 ## What it does not do yet
 

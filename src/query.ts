@@ -1,4 +1,6 @@
 import { KIND_RANK, type Kind } from "./extract.js";
+import type { SymbolGraph } from "./build.js";
+import type { SymbolNode } from "./symbols.js";
 import { refsOf, staleness, wasIndexed, type Index, type Usage } from "./index-model.js";
 
 /**
@@ -59,6 +61,8 @@ export interface UseSite {
   kind: Kind;
   where: string;  // repo/path:line
   text: string;
+  /** The enclosing function, when the symbol layer identified one. */
+  symbol?: string;
 }
 
 /**
@@ -160,6 +164,7 @@ function toSite(u: Usage): UseSite {
     repo: u.repo, ref: u.ref, column: u.column || "*", kind: u.kind,
     where: `${u.evidence.repo}/${u.evidence.path}:${u.evidence.line}`,
     text: u.evidence.text,
+    ...(u.symbol ? { symbol: u.symbol } : {}),
   };
 }
 
@@ -180,4 +185,125 @@ function gapsFor(ix: Index, repos: string[]): string[] {
     .sort((x, y) => y[1] - x[1])
     .slice(0, 6)
     .map(([k, n]) => `${k} (${n} place${n === 1 ? "" : "s"})`);
+}
+
+// ───────────────────────────────────────────────────────────────────────────────────────────
+// The symbol layer
+// ───────────────────────────────────────────────────────────────────────────────────────────
+
+export interface CallerRow {
+  symbol: SymbolNode;
+  /** How it reaches the target: 1 = direct caller, 2 = caller of a caller. */
+  depth: number;
+}
+
+/**
+ * Who calls this — transitively, with the depth that got there.
+ *
+ * Transitive because the useful question is almost never "who calls this function" but "what
+ * breaks if it changes", and the thing that breaks is usually two hops away, in a route handler
+ * whose author has never read this file.
+ *
+ * Bounded by depth rather than run to exhaustion: in a monolith everything eventually reaches
+ * everything, and an answer naming four hundred functions is the same as no answer.
+ */
+export function callers(
+  g: SymbolGraph, target: string, opts: { ref?: string; maxDepth?: number } = {},
+): Answer<CallerRow[]> {
+  const maxDepth = opts.maxDepth ?? 2;
+  // Keyed by REF and id, never id alone. A symbol id is `repo:path:name` with no branch in it,
+  // so one Map keyed by id keeps whichever branch was parsed last and silently answers about
+  // that one. It also merges the two branches' call edges into a single graph, so "who calls
+  // this on master" can come back with a function that only exists on an integration branch.
+  const key = (ref: string, id: string) => `${ref}\u0000${id}`;
+  const byKey = new Map(g.nodes.map((n) => [key(n.ref, n.id), n]));
+
+  // Match on id, on `Class.method`, or on a bare name — a person types the name they can see.
+  const wanted = target.toLowerCase();
+  const seeds = g.nodes.filter((n) =>
+    (!opts.ref || n.ref === opts.ref) &&
+    (n.id.toLowerCase() === wanted || n.name.toLowerCase() === wanted ||
+     n.name.toLowerCase().endsWith(`.${wanted}`)));
+
+  const inbound = new Map<string, string[]>();
+  for (const e of g.edges) {
+    if (e.kind !== "calls" || !e.to) continue;
+    if (opts.ref && e.ref !== opts.ref) continue;
+    const k = key(e.ref, e.to);
+    const list = inbound.get(k);
+    if (list) list.push(key(e.ref, e.from)); else inbound.set(k, [key(e.ref, e.from)]);
+  }
+
+  const seen = new Map<string, number>();
+  let frontier = seeds.map((s) => key(s.ref, s.id));
+  for (const s of frontier) seen.set(s, 0);
+  for (let depth = 1; depth <= maxDepth && frontier.length; depth++) {
+    const next: string[] = [];
+    for (const id of frontier) {
+      for (const from of inbound.get(id) ?? []) {
+        if (seen.has(from)) continue;
+        seen.set(from, depth);
+        next.push(from);
+      }
+    }
+    frontier = next;
+  }
+
+  const result: CallerRow[] = [];
+  for (const [k, depth] of seen) {
+    if (depth === 0) continue;
+    const symbol = byKey.get(k);
+    if (symbol) result.push({ symbol, depth });
+  }
+  result.sort((a, b) => a.depth - b.depth || a.symbol.repo.localeCompare(b.symbol.repo) ||
+    a.symbol.name.localeCompare(b.symbol.name));
+
+  const blindSpots: string[] = [];
+  if (!seeds.length) blindSpots.push(`no symbol named "${target}" is indexed — check the spelling, or the branch`);
+  if (g.calls.ambiguous) {
+    blindSpots.push(`${g.calls.ambiguous} call site(s) name a function defined in more than one ` +
+      `place and were NOT resolved to any of them — callers of those are missing from this answer`);
+  }
+  for (const [ext, c] of Object.entries(g.coverage)) {
+    if (c.files && !c.calls) blindSpots.push(`${ext}: ${c.files} file(s) parsed for declarations only — no call edges`);
+  }
+
+  return { result, freshness: [`symbol layer built ${g.builtAt}`], blindSpots };
+}
+
+/** The functions that touch a column — the join between the two layers. */
+export function symbolsTouching(
+  ix: Index, g: SymbolGraph, table: string, column?: string, opts: { ref?: string } = {},
+): Answer<Array<{ symbol: SymbolNode; kinds: Kind[]; sites: number }>> {
+  const t = table.toLowerCase();
+  const c = column?.toLowerCase();
+  // Same reason as in `callers`: an id carries no branch, so it must be paired with one.
+  const key = (ref: string, id: string) => `${ref}\u0000${id}`;
+  const byKey = new Map(g.nodes.map((n) => [key(n.ref, n.id), n]));
+  const acc = new Map<string, { symbol: SymbolNode; kinds: Set<Kind>; sites: number }>();
+  let unlinked = 0;
+
+  for (const u of ix.usages) {
+    if (u.table !== t || (c && u.column !== c)) continue;
+    if (opts.ref && u.ref !== opts.ref) continue;
+    if (!u.symbol) { unlinked++; continue; }
+    const k = key(u.ref, u.symbol);
+    const symbol = byKey.get(k);
+    if (!symbol) { unlinked++; continue; }
+    const e = acc.get(k) ?? { symbol, kinds: new Set<Kind>(), sites: 0 };
+    e.kinds.add(u.kind);
+    e.sites++;
+    acc.set(k, e);
+  }
+
+  const result = [...acc.values()]
+    .map((e) => ({ symbol: e.symbol, kinds: [...e.kinds].sort(byKind), sites: e.sites }))
+    .sort((a, b) => byKind(a.kinds[0]!, b.kinds[0]!) || b.sites - a.sites);
+
+  const blindSpots: string[] = [];
+  if (unlinked) {
+    blindSpots.push(`${unlinked} use(s) of this column sit outside any function the symbol layer ` +
+      `could identify — module-level code, or a language with no parser`);
+  }
+  return { result, freshness: [`symbol layer built ${g.builtAt}`], blindSpots };
 }

@@ -1,0 +1,139 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { extractSymbols, resolveEdges } from "../src/symbols.js";
+import { callers, symbolsTouching } from "../src/query.js";
+import type { SymbolGraph } from "../src/build.js";
+import type { Index } from "../src/index-model.js";
+
+const TS = `
+import { helper } from "./util";
+
+export class RiderService {
+  async compute(id: string) {
+    const rows = await this.load(id);
+    return helper(rows);
+  }
+  load(id: string) { return db.query(\`SELECT r.name FROM riders r WHERE r.id = :id\`); }
+}
+
+export function entry(id: string) {
+  const svc = new RiderService();
+  return svc.compute(id);
+}
+`;
+
+function graph(nodes: ReturnType<typeof extractSymbols>["nodes"], edges: ReturnType<typeof extractSymbols>["edges"]): SymbolGraph {
+  const r = resolveEdges(nodes, edges);
+  return {
+    version: 1, builtAt: "now", nodes, edges: r.edges, coverage: {},
+    calls: { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external },
+  };
+}
+
+test("classes, methods and arrow consts all become symbols", () => {
+  const out = extractSymbols("svc", "main", "/root", "src/rider.ts", TS);
+  const names = out.nodes.map((n) => n.name).sort();
+  for (const want of ["RiderService", "RiderService.compute", "RiderService.load", "entry"]) {
+    assert.ok(names.includes(want), `missing ${want} (got ${names.join(", ")})`);
+  }
+  assert.ok(out.calls, "call edges were not produced for TypeScript");
+});
+
+test("a method's line range contains its body, so data facts can be attributed to it", () => {
+  const out = extractSymbols("svc", "main", "/root", "src/rider.ts", TS);
+  const load = out.nodes.find((n) => n.name === "RiderService.load");
+  assert.ok(load);
+  assert.ok(load.endLine >= load.line, "end line precedes start line");
+  const sqlLine = TS.split("\n").findIndex((l) => l.includes("SELECT r.name")) + 1;
+  assert.ok(sqlLine >= load.line && sqlLine <= load.endLine,
+    `the SQL at line ${sqlLine} is outside load()'s range ${load.line}-${load.endLine}`);
+});
+
+test("a call is attributed to the function it sits in, not the file", () => {
+  const out = extractSymbols("svc", "main", "/root", "src/rider.ts", TS);
+  const g = graph(out.nodes, out.edges);
+  const rows = callers(g, "compute");
+  assert.ok(rows.result.some((r) => r.symbol.name === "entry"),
+    `entry() should call compute() (got ${rows.result.map((r) => r.symbol.name).join(", ") || "nothing"})`);
+});
+
+test("a name defined twice resolves to neither, and is counted as ambiguous", () => {
+  // Guessing one would produce a blast radius wrong in a way nobody can see.
+  const a = extractSymbols("svc", "main", "/root", "a.ts", "export function dup() {}\n");
+  const b = extractSymbols("svc", "main", "/root", "b.ts", "export function dup() {}\n");
+  const c = extractSymbols("svc", "main", "/root", "c.ts", "export function go() { return dup(); }\n");
+  const r = resolveEdges([...a.nodes, ...b.nodes, ...c.nodes], [...a.edges, ...b.edges, ...c.edges]);
+  assert.equal(r.ambiguous, 1, "the duplicate name was not reported as ambiguous");
+  assert.ok(!r.edges.some((e) => e.kind === "calls" && e.to), "it guessed a target anyway");
+});
+
+test("an external call is not counted as a blind spot", () => {
+  // `console.log` has no target in the repo and never will. Counting it as unresolved makes an
+  // expected 85% look like a broken index.
+  const out = extractSymbols("svc", "main", "/root", "a.ts", "export function go() { console.log(1); }\n");
+  const r = resolveEdges(out.nodes, out.edges);
+  assert.equal(r.ambiguous, 0);
+  assert.ok(r.external >= 1);
+});
+
+test("two branches are never merged into one call graph", () => {
+  // A symbol id is `repo:path:name` with no branch in it. Keyed by id alone, one branch
+  // overwrites the other and `--ref master` answers with the integration branch's code.
+  const main = extractSymbols("svc", "main", "/root", "a.ts",
+    "export function target() {}\nexport function onMain() { return target(); }\n");
+  const dev = extractSymbols("svc", "dev", "/root", "a.ts",
+    "export function target() {}\nexport function onDev() { return target(); }\n");
+  const g = graph([...main.nodes, ...dev.nodes], [...main.edges, ...dev.edges]);
+
+  const onMain = callers(g, "target", { ref: "main" }).result.map((r) => r.symbol.name);
+  assert.deepEqual(onMain, ["onMain"], `main's callers leaked across branches: ${onMain.join(", ")}`);
+
+  const onDev = callers(g, "target", { ref: "dev" }).result.map((r) => r.symbol.name);
+  assert.deepEqual(onDev, ["onDev"], `dev's callers leaked across branches: ${onDev.join(", ")}`);
+
+  // Both branches are reported when no branch is named, each attributed to its own.
+  const both = callers(g, "target").result;
+  assert.equal(both.length, 2);
+  assert.deepEqual([...new Set(both.map((r) => r.symbol.ref))].sort(), ["dev", "main"]);
+});
+
+test("symbolsTouching reports the branch asked for, not whichever parsed last", () => {
+  const main = extractSymbols("svc", "main", "/root", "a.ts", "export function q() { return 1; }\n");
+  const dev = extractSymbols("svc", "dev", "/root", "a.ts", "export function q() { return 1; }\n");
+  const g = graph([...main.nodes, ...dev.nodes], []);
+  const ix = {
+    version: 1, organisation: "t", builtAt: "now", refs: [], gaps: [], missing: [],
+    usages: [
+      { repo: "svc", ref: "main", table: "riders", column: "name", kind: "PROJECTS" as const,
+        evidence: { repo: "svc", path: "a.ts", line: 1, text: "" }, symbol: "svc:a.ts:q" },
+      { repo: "svc", ref: "dev", table: "riders", column: "name", kind: "PROJECTS" as const,
+        evidence: { repo: "svc", path: "a.ts", line: 1, text: "" }, symbol: "svc:a.ts:q" },
+    ],
+  } satisfies Index;
+
+  const got = symbolsTouching(ix, g, "riders", "name", { ref: "main" });
+  assert.equal(got.result.length, 1);
+  assert.equal(got.result[0]!.symbol.ref, "main", "returned the wrong branch's symbol");
+});
+
+test("python gets declarations with real end lines, and says it has no call graph", () => {
+  const py = [
+    "class Loader:",
+    "    def fetch(self):",
+    "        q = 'SELECT a FROM t'",
+    "        return q",
+    "",
+    "def main():",
+    "    return 1",
+  ].join("\n");
+  const out = extractSymbols("svc", "main", "/root", "load.py", py);
+  assert.ok(out.parsed);
+  assert.equal(out.calls, false, "python must not claim a call graph it does not have");
+
+  const fetch = out.nodes.find((n) => n.name === "Loader.fetch");
+  assert.ok(fetch, `method not found (got ${out.nodes.map((n) => n.name).join(", ")})`);
+  // The SQL on line 3 has to fall inside fetch(), or no Python data fact is ever attributed.
+  assert.ok(fetch.line <= 3 && fetch.endLine >= 3,
+    `line 3 is outside fetch()'s range ${fetch.line}-${fetch.endLine}`);
+  assert.ok(out.nodes.some((n) => n.name === "main" && n.kind === "function"));
+});

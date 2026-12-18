@@ -9,7 +9,7 @@ import {
 import { discoverEnv, renderEnv, parseEnv, type DiscoveredVar, type DiscoverTarget } from "./discover.js";
 
 /**
- * `orggraph init` — from nothing to a working index, in a terminal, resumably.
+ * `strata init` — from nothing to a working index, in a terminal, resumably.
  *
  * The shape is a state machine with HUMAN steps in it, because two of the steps genuinely
  * cannot be automated: pasting a token, and choosing which repositories matter. Everything
@@ -18,7 +18,7 @@ import { discoverEnv, renderEnv, parseEnv, type DiscoveredVar, type DiscoverTarg
  * Why resumable rather than one interactive run: the gaps are long. Finding a token takes
  * minutes, getting read-only database credentials takes days. A single run would have to be
  * held open across that, and a terminal left open overnight is a terminal that gets closed.
- * State lives in `.orggraph/init.json`, so `orggraph init` picked up tomorrow carries on from
+ * State lives in `.strata/init.json`, so `strata init` picked up tomorrow carries on from
  * where it stopped.
  *
  * Nothing here knows an organisation or a person. The forge, the workspace, the repositories,
@@ -67,7 +67,7 @@ export interface InitOptions {
 const say = (s = "") => console.log(s);
 
 function statePath(configPath: string): string {
-  return join(dirname(resolve(configPath)), ".orggraph", "init.json");
+  return join(dirname(resolve(configPath)), ".strata", "init.json");
 }
 
 export function loadState(configPath: string): InitState | null {
@@ -188,7 +188,7 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
       say(`Wrote ${envPath}`);
       say(`Fill in ${st.tokenEnv}${st.userEnv ? ` (and ${st.userEnv} if you are using an app password)` : ""}, then run:`);
       say();
-      say(`    orggraph init`);
+      say(`    strata init`);
       say();
       return st;
     }
@@ -299,11 +299,11 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
       say(`Fill in the ones you want schema-aware answers for (read-only is enough — only the`);
       say(`catalog is read, never row data), then run:`);
       say();
-      say(`    orggraph init          # continues from here`);
+      say(`    strata init          # continues from here`);
       say();
       say(`Or skip them entirely and index code alone:`);
       say();
-      say(`    orggraph init --skip-credentials`);
+      say(`    strata init --skip-credentials`);
       say();
       return st;
     }
@@ -325,11 +325,11 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
 function writeGraphYml(cfgPath: string, st: InitState, repos: InitState["repos"]): void {
   const rel = resolve(st.root) === dirname(resolve(cfgPath)) ? "." : st.root;
   const lines = [
-    `# Written by \`orggraph init\` on ${new Date().toISOString().slice(0, 10)}. Safe to edit by hand.`,
+    `# Written by \`strata init\` on ${new Date().toISOString().slice(0, 10)}. Safe to edit by hand.`,
     ``,
     `organisation: ${st.organisation}`,
     `root: ${rel}                     # the directory holding the clones`,
-    `out: .orggraph                   # where the index is written, relative to root`,
+    `out: .strata                   # where the index is written, relative to root`,
     ``,
     `# Branches to index when a repo names none of its own.`,
     `refs: [${repos[0]?.refs[0] ?? "master"}]`,
@@ -360,7 +360,7 @@ function writeGraphYml(cfgPath: string, st: InitState, repos: InitState["repos"]
     `#`,
     `# An index degrades quietly. A parser change or a repo that stopped being fetched makes`,
     `# answers emptier, not obviously wrong, and "nothing found" always looks like a valid`,
-    `# result. Add a few things you know to be true and \`orggraph check\` will tell you when`,
+    `# result. Add a few things you know to be true and \`strata check\` will tell you when`,
     `# the index stops knowing them.`,
     `checks: []`,
     ``,

@@ -174,7 +174,7 @@ export function renderEnv(vars: DiscoveredVar[], existing = "", required: string
   }
 
   const out: string[] = [
-    "# Written by `orggraph init`. Names were read from your own code and deployment manifests;",
+    "# Written by `strata init`. Names were read from your own code and deployment manifests;",
     "# the file and line beside each one is where it is used.",
     "#",
     "# Nothing here is sent anywhere. The index stores NO credentials — the builder uses these",

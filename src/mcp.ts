@@ -1,7 +1,7 @@
 import { createInterface } from "node:readline";
 import type { GraphConfig } from "./config.js";
-import { loadIndex } from "./build.js";
-import { existsOn, whereUsed, blastRadius, refDiff, type Answer } from "./query.js";
+import { loadIndex, loadGraph } from "./build.js";
+import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
 import { staleness } from "./index-model.js";
 
 /**
@@ -12,7 +12,7 @@ import { staleness } from "./index-model.js";
  *
  * ONE. The tools are questions, not a query language. An agent handed nodes and edges spends
  * its first few turns learning the schema, and a wrong guess looks exactly like a real result.
- * `orggraph_blast_radius` cannot be asked wrong.
+ * `strata_blast_radius` cannot be asked wrong.
  *
  * TWO. Freshness and blind spots are in the TEXT of every answer, never in a field the caller
  * has to think to read. An agent that sees "no usages found" will say "it is unused" unless
@@ -30,7 +30,7 @@ interface Req { jsonrpc: string; id?: number | string; method: string; params?: 
 
 const TOOLS = [
   {
-    name: "orggraph_exists_on",
+    name: "strata_exists_on",
     description:
       "Which repos and branches touch a table or column, across the whole organisation. " +
       "Use this before concluding something is unused — it answers per BRANCH, so a symbol " +
@@ -45,7 +45,7 @@ const TOOLS = [
     },
   },
   {
-    name: "orggraph_where_used",
+    name: "strata_where_used",
     description:
       "Every site that uses a table or column, strongest first (WRITES > DEFINES > FILTERS > " +
       "JOINS > PROJECTS), each with repo/path:line and the SQL. Use it to read the actual call " +
@@ -62,7 +62,7 @@ const TOOLS = [
     },
   },
   {
-    name: "orggraph_blast_radius",
+    name: "strata_blast_radius",
     description:
       "Which services would feel a change to this table or column, and how strongly. Ask this " +
       "FIRST when planning a schema change or deprecating a column — it is the question a " +
@@ -74,7 +74,7 @@ const TOOLS = [
     },
   },
   {
-    name: "orggraph_ref_diff",
+    name: "strata_ref_diff",
     description:
       "What one branch has that another does not, for one repo — 'what does dev touch that " +
       "master does not'. Use it before assuming master's code is the whole story.",
@@ -85,7 +85,34 @@ const TOOLS = [
     },
   },
   {
-    name: "orggraph_status",
+    name: "strata_callers",
+    description:
+      "Who calls a function or method, transitively, across every repository and branch. Use " +
+      "before changing or deleting a function, and when a search for callers in one repository " +
+      "found none.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        symbol: { type: "string", description: "Function or method name, e.g. getTotalLoginTime or Foo.bar" },
+        ref: { type: "string", description: "Restrict to one branch" },
+        depth: { type: "number", description: "Hops to follow. Default 2." },
+      },
+      required: ["symbol"],
+    },
+  },
+  {
+    name: "strata_touches",
+    description:
+      "Which FUNCTIONS read or write a table or column, not just which services. Use after " +
+      "strata_blast_radius to turn 'this service is affected' into the exact places to look.",
+    inputSchema: {
+      type: "object",
+      properties: { table: { type: "string" }, column: { type: "string" }, ref: { type: "string" } },
+      required: ["table"],
+    },
+  },
+  {
+    name: "strata_status",
     description:
       "What is indexed and how far behind each branch is. Check this when an answer looks " +
       "wrong, or before relying on an empty result.",
@@ -123,7 +150,7 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
   const ref = args.ref ? String(args.ref) : undefined;
   const label = column ? `${table}.${column}` : table;
 
-  if (name === "orggraph_exists_on") {
+  if (name === "strata_exists_on") {
     const a = existsOn(ix, table, column);
     const body = a.result.length
       ? [`${label} is touched by:`,
@@ -133,7 +160,7 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
     return text(body + footer(a));
   }
 
-  if (name === "orggraph_where_used") {
+  if (name === "strata_where_used") {
     const a = whereUsed(ix, table, column, {
       ...(ref ? { ref } : {}),
       limit: Number(args.limit ?? 40),
@@ -145,7 +172,7 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
     return text(body + footer(a));
   }
 
-  if (name === "orggraph_blast_radius") {
+  if (name === "strata_blast_radius") {
     const a = blastRadius(ix, table, column, ref ? { ref } : {});
     const body = a.result.length
       ? [`Changing ${label} would be felt by ${a.result.length} service(s):`,
@@ -154,7 +181,7 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
     return text(body + footer(a));
   }
 
-  if (name === "orggraph_ref_diff") {
+  if (name === "strata_ref_diff") {
     const repo = String(args.repo ?? ""), A = String(args.refA ?? ""), B = String(args.refB ?? "");
     const a = refDiff(ix, repo, A, B);
     const body = [
@@ -167,7 +194,36 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
     return text(body + footer(a));
   }
 
-  if (name === "orggraph_status") {
+  if (name === "strata_callers" || name === "strata_touches") {
+    const g = loadGraph(cfg);
+    if (!g) return text(`No symbol layer in this index. Run \`strata build\` without --no-symbols.`);
+
+    if (name === "strata_callers") {
+      const a = callers(g, String(args.symbol ?? ""), {
+        ...(ref ? { ref } : {}),
+        ...(args.depth !== undefined ? { maxDepth: Number(args.depth) } : {}),
+      });
+      const body = a.result.length
+        ? [`${a.result.length} caller(s) of ${args.symbol}, nearest first:`,
+           ...a.result.slice(0, 60).map((r) =>
+             `  ${r.depth === 1 ? "direct" : `${r.depth} hops`}: ${r.symbol.name} ` +
+             `(${r.symbol.kind}) ${r.symbol.repo}/${r.symbol.path}:${r.symbol.line} @${r.symbol.ref}`)].join("\n")
+        : `${args.symbol}: nothing in any indexed branch calls it.\n` +
+          `This is NOT proof it is dead. Read the blind spots below before removing anything.`;
+      return text(body + footer(a));
+    }
+
+    const a = symbolsTouching(ix, g, table, column, ref ? { ref } : {});
+    const body = a.result.length
+      ? [`${label} is touched by ${a.result.length} function(s):`,
+         ...a.result.slice(0, 60).map((r) =>
+           `  [${r.kinds.join(",")}] ${r.symbol.name} — ${r.symbol.repo}/${r.symbol.path}:${r.symbol.line} ` +
+           `(${r.sites} site(s)) @${r.symbol.ref}`)].join("\n")
+      : `${label}: no function found touching it.`;
+    return text(body + footer(a));
+  }
+
+  if (name === "strata_status") {
     const lines = [`${ix.organisation} — index built ${ix.builtAt}`,
       `${ix.usages.length} usages, ${ix.gaps.length} known gaps, ${ix.refs.length} branch(es)`, ``];
     for (const r of ix.refs) lines.push(`  ${staleness(ix, r.repo, r.ref)} (${r.files} files)`);
@@ -197,7 +253,7 @@ export function serve(cfg: GraphConfig): void {
         reply({
           protocolVersion: "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "orggraph", version: "0.1.0" },
+          serverInfo: { name: "strata", version: "0.1.0" },
         });
       } else if (req.method === "tools/list") {
         reply({ tools: TOOLS });
@@ -211,7 +267,7 @@ export function serve(cfg: GraphConfig): void {
       // Reported as a tool RESULT rather than a protocol error: the agent should see "the
       // index is missing, run a build" as an answer it can act on, not a transport failure.
       if (req.id !== undefined) {
-        send({ jsonrpc: "2.0", id: req.id, result: { ...text(`orggraph error: ${(err as Error).message}`), isError: true } });
+        send({ jsonrpc: "2.0", id: req.id, result: { ...text(`strata error: ${(err as Error).message}`), isError: true } });
       }
     }
   });

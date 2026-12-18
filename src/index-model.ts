@@ -36,6 +36,14 @@ export interface Usage {
   column: string;
   kind: Kind;
   evidence: Evidence;
+  /**
+   * The function or method this fact sits inside, when the symbol layer resolved one.
+   *
+   * This is the join between the two layers, and it is what turns a service name into
+   * something somebody can act on: "payout-service reads this column" starts a conversation,
+   * "payout-service's RiderAttributeExecutor.compute reads it at line 212" ends one.
+   */
+  symbol?: string;
 }
 
 /** What the indexer could not read, kept as a first-class fact. */
@@ -112,7 +120,7 @@ export function staleness(ix: Index, repo: string, ref: string): string {
   // to fetch, which is the action that fixes it.
   if (st.remoteSha !== st.sha) {
     return `${repo}@${ref} indexed at ${at}, but the remote is at ${st.remoteSha.slice(0, 9)} ` +
-      `which this clone has not fetched — run \`orggraph build --fetch\``;
+      `which this clone has not fetched — run \`strata build --fetch\``;
   }
   return `${repo}@${ref} is current at ${at}`;
 }

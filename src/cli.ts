@@ -2,14 +2,14 @@
 import { resolve, dirname, join } from "node:path";
 import { existsSync, realpathSync } from "node:fs";
 import { loadConfig, type GraphConfig } from "./config.js";
-import { build, saveIndex, loadIndex } from "./build.js";
-import { existsOn, whereUsed, blastRadius, refDiff, type Answer } from "./query.js";
+import { buildAll, saveIndex, saveGraph, loadIndex, loadGraph } from "./build.js";
+import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
 import { staleness, type Index } from "./index-model.js";
 import { serve } from "./mcp.js";
 import { runInit, loadState } from "./init.js";
 import {
   findWorktrees, buildTicket, applyTicket, ticketImpact,
-  saveTicket, loadTicket, listTickets,
+  saveTicket, loadTicket, listTickets, applyTicketGraph,
 } from "./overlay.js";
 import { emitSkills } from "./emit.js";
 
@@ -17,35 +17,37 @@ import { emitSkills } from "./emit.js";
  * The command line.
  *
  * Verbs are the questions people ask out loud, not the data model. Someone who has never read
- * this file should be able to guess `orggraph blast <table>` and be right; nobody guesses
- * `orggraph query --node table --edge writes`.
+ * this file should be able to guess `strata blast <table>` and be right; nobody guesses
+ * `strata query --node table --edge writes`.
  */
 
-const HELP = `orggraph — one index of an organisation's code and data, per branch, with evidence
+const HELP = `strata — one index of an organisation's code and data, per branch, with evidence
 
   Getting started
-    orggraph init                     set up from scratch; resumable — run it again to continue
+    strata init                     set up from scratch; resumable — run it again to continue
 
   Keeping it current
-    orggraph build [--fetch]          index the repos in graph.yml
-    orggraph status                   what is indexed, and how far behind each branch is
-    orggraph check                    re-run the golden queries in graph.yml
+    strata build [--fetch]          index the repos in graph.yml
+    strata status                   what is indexed, and how far behind each branch is
+    strata check                    re-run the golden queries in graph.yml
 
   Asking
-    orggraph blast <table[.col]>      which services would feel a change
-    orggraph where-used <table[.col]> every site, ranked by how much a change matters
-    orggraph exists-on <table[.col]>  which repos and branches touch it at all
-    orggraph diff <repo> <refA> <refB>  what one branch has that the other does not
+    strata blast <table[.col]>      which services would feel a change
+    strata where-used <table[.col]> every site, ranked by how much a change matters
+    strata exists-on <table[.col]>  which repos and branches touch it at all
+    strata diff <repo> <refA> <refB>  what one branch has that the other does not
+    strata callers <symbol>           who calls a function, transitively
+    strata touches <table[.col]>      which FUNCTIONS touch a column, not just which services
 
   In-flight work
-    orggraph ticket <id> [--worktree <path>]   build this ticket's version of the graph
-    orggraph impact <id>              what the ticket adds to or removes from the estate
-    orggraph tickets                  ticket graphs that exist
+    strata ticket <id> [--worktree <path>]   build this ticket's version of the graph
+    strata impact <id>              what the ticket adds to or removes from the estate
+    strata tickets                  ticket graphs that exist
     (every question above also takes --ticket <id>)
 
   For agents
-    orggraph mcp                      serve the index over MCP stdio
-    orggraph skills                   regenerate the Claude skill files and .mcp.json
+    strata mcp                      serve the index over MCP stdio
+    strata skills                   regenerate the Claude skill files and .mcp.json
 
   Options
     --config <path>   default ./graph.yml
@@ -54,6 +56,7 @@ const HELP = `orggraph — one index of an organisation's code and data, per bra
     --limit <n>       cap a list (default 40)
     --fetch           update remote-tracking refs first (build only)
     --offline         do not ask the remote where refs point (build only)
+    --no-symbols      skip the symbol layer (faster; data facts only)
     --json            machine-readable output
 `;
 
@@ -115,7 +118,7 @@ function indexFor(cfg: GraphConfig, ticket: string | undefined, json: boolean): 
       `${tg.worktrees.some((w) => w.dirty) ? ", including uncommitted work" : ""}]\n`);
     if (tg.baseBuiltAt !== base.builtAt) {
       console.log(`[the base index was rebuilt after this ticket graph was made — ` +
-        `re-run \`orggraph ticket ${ticket}\`]\n`);
+        `re-run \`strata ticket ${ticket}\`]\n`);
     }
   }
   return applyTicket(base, tg);
@@ -152,8 +155,11 @@ async function main(): Promise<number> {
     const cfg = loadConfig(configPath);
     console.log(`\nIndexing…`);
     const t0 = Date.now();
-    const ix = await build(cfg, { checkRemote: true, fetch: true, onProgress: (l) => console.log(l) });
+    const { index: ix, graph } = await buildAll(cfg, {
+      checkRemote: true, fetch: true, onProgress: (l) => console.log(l),
+    });
     saveIndex(cfg, ix);
+    saveGraph(cfg, graph);
     console.log(`\n${ix.refs.length} branch(es) across ${new Set(ix.refs.map((r) => r.repo)).size} repo(s) · ` +
       `${ix.usages.length} usages · ${ix.gaps.length} gaps · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 
@@ -163,7 +169,7 @@ async function main(): Promise<number> {
     for (const s of out.skills) console.log(`  ${s}`);
     console.log(`\nWrote ${out.mcpConfig}`);
     console.log(`\nTo use it from Claude Code anywhere:\n\n    ${out.registerCommand}\n`);
-    console.log(`Try it:\n\n    orggraph status\n    orggraph blast <table>\n`);
+    console.log(`Try it:\n\n    strata status\n    strata blast <table>\n`);
     return 0;
   }
 
@@ -171,8 +177,8 @@ async function main(): Promise<number> {
   if (!existsSync(configPath)) {
     const st = loadState(configPath);
     console.error(st
-      ? `Setup is unfinished (stopped at: ${st.phase}). Run \`orggraph init\` to continue.`
-      : `No ${configPath}. Run \`orggraph init\` to create one.`);
+      ? `Setup is unfinished (stopped at: ${st.phase}). Run \`strata init\` to continue.`
+      : `No ${configPath}. Run \`strata init\` to create one.`);
     return 2;
   }
   const cfg = loadConfig(configPath);
@@ -182,11 +188,22 @@ async function main(): Promise<number> {
     const only = args(argv, "repo");
     console.error(`building ${cfg.organisation}…`);
     const t0 = Date.now();
-    const ix = await build(cfg, {
+    const { index: ix, graph } = await buildAll(cfg, {
       only, checkRemote: !flag(argv, "offline"), fetch: flag(argv, "fetch"),
+      symbols: !flag(argv, "no-symbols"),
       onProgress: (l) => console.error(l),
     });
     const file = saveIndex(cfg, ix);
+    if (!flag(argv, "no-symbols")) {
+      saveGraph(cfg, graph);
+      const cov = Object.entries(graph.coverage)
+        .sort((a, b) => b[1].files - a[1].files).slice(0, 4)
+        .map(([ext, c]) => `${ext} ${c.parsed}/${c.files}`).join(", ");
+      const c = graph.calls;
+      console.error(`${graph.nodes.length} symbols · ${graph.edges.length} edges · parsed ${cov}`);
+      console.error(`calls: ${c.resolved} resolved, ${c.ambiguous} ambiguous (a real blind spot), ` +
+        `${c.external} external (libraries and builtins — expected)`);
+    }
     console.error(
       `\n${ix.refs.length} ref(s) across ${new Set(ix.refs.map((r) => r.repo)).size} repo(s) · ` +
       `${ix.usages.length} usages · ${ix.gaps.length} gaps · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
@@ -232,7 +249,7 @@ async function main(): Promise<number> {
   // ----------------------------------------------------------------- ticket
   if (cmd === "ticket") {
     const id = argv[1];
-    if (!id || id.startsWith("--")) { console.error("usage: orggraph ticket <id> [--worktree <path>]"); return 2; }
+    if (!id || id.startsWith("--")) { console.error("usage: strata ticket <id> [--worktree <path>]"); return 2; }
     const base = loadIndex(cfg);
     const all = await findWorktrees(cfg);
 
@@ -259,7 +276,7 @@ async function main(): Promise<number> {
         if (all.length) {
           console.error(`\nWorktrees found:`);
           for (const w of all) console.error(`  ${w.repo.padEnd(22)} ${w.branch.padEnd(38)} ${w.path}`);
-          console.error(`\nName one explicitly:  orggraph ticket ${id} --worktree <path>`);
+          console.error(`\nName one explicitly:  strata ticket ${id} --worktree <path>`);
         } else {
           console.error(`No worktrees exist under the repos in ${configPath}.`);
         }
@@ -272,13 +289,13 @@ async function main(): Promise<number> {
     if (!tg.worktrees.length) { console.error(`nothing to overlay`); return 1; }
     const p = saveTicket(cfg, tg);
     console.error(`\n${tg.added.length} fact(s) from ${tg.worktrees.length} worktree(s) · ${p}`);
-    console.error(`\n    orggraph impact ${id}`);
+    console.error(`\n    strata impact ${id}`);
     return 0;
   }
 
   if (cmd === "impact") {
     const id = argv[1];
-    if (!id) { console.error("usage: orggraph impact <id>"); return 2; }
+    if (!id) { console.error("usage: strata impact <id>"); return 2; }
     const base = loadIndex(cfg);
     const tg = loadTicket(cfg, id);
     const merged = applyTicket(base, tg);
@@ -317,7 +334,7 @@ async function main(): Promise<number> {
 
   if (cmd === "tickets") {
     const t = listTickets(cfg);
-    if (!t.length) { console.log(`no ticket graphs — make one with \`orggraph ticket <id>\``); return 0; }
+    if (!t.length) { console.log(`no ticket graphs — make one with \`strata ticket <id>\``); return 0; }
     for (const id of t) {
       const tg = loadTicket(cfg, id);
       console.log(`  ${id.padEnd(24)} ${tg.worktrees.map((w) => `${w.repo}@${w.branch}`).join(", ")}` +
@@ -347,7 +364,8 @@ async function main(): Promise<number> {
     const a = whereUsed(ix, table, column, { ...(ref ? { ref } : {}), limit });
     show(a, [
       `${argv[1]} — ${a.truncated?.total ?? a.result.length} site(s), strongest first:`,
-      ...a.result.map((s) => `  ${s.kind.padEnd(8)} ${s.column.padEnd(22)} ${s.where}  @${s.ref}`),
+      ...a.result.map((s) => `  ${s.kind.padEnd(8)} ${s.column.padEnd(22)} ${s.where}` +
+        `${s.symbol ? `  in ${s.symbol.slice(s.symbol.lastIndexOf(":") + 1)}` : ""}  @${s.ref}`),
     ], json);
     return 0;
   }
@@ -364,7 +382,7 @@ async function main(): Promise<number> {
 
   if (cmd === "diff") {
     const [, repo, a1, b1] = argv;
-    if (!repo || !a1 || !b1) { console.error("usage: orggraph diff <repo> <refA> <refB>"); return 2; }
+    if (!repo || !a1 || !b1) { console.error("usage: strata diff <repo> <refA> <refB>"); return 2; }
     const a = refDiff(ix, repo, a1, b1);
     show(a, [
       `${repo}: only on ${a1} (${a.result.onlyOnA.length}):`,
@@ -373,6 +391,38 @@ async function main(): Promise<number> {
       `${repo}: only on ${b1} (${a.result.onlyOnB.length}):`,
       ...a.result.onlyOnB.slice(0, limit).map((x) => `  ${x}`),
     ], json);
+    return 0;
+  }
+
+  if (cmd === "callers" || cmd === "touches") {
+    const baseGraph = loadGraph(cfg);
+    const tkt = arg(argv, "ticket");
+    const g = baseGraph && tkt ? applyTicketGraph(baseGraph, loadTicket(cfg, tkt)) : baseGraph;
+    if (!g) {
+      console.error(`No symbol layer. Run \`strata build\` without --no-symbols.`);
+      return 2;
+    }
+    if (cmd === "callers") {
+      const a = callers(g, argv[1] ?? "", {
+        ...(ref ? { ref } : {}), maxDepth: Number(arg(argv, "depth") ?? 2),
+      });
+      show(a, a.result.length
+        ? [`${a.result.length} caller(s) of ${argv[1]}:`,
+           ...a.result.slice(0, limit).map((r) =>
+             `  ${"·".repeat(r.depth)} ${r.symbol.repo}/${r.symbol.path}:${r.symbol.line}  ` +
+             `${r.symbol.name} [${r.symbol.kind}] @${r.symbol.ref}`)]
+        : [`${argv[1]}: nothing calls it in any indexed branch.`,
+           `  That is NOT proof it is dead — read the blind spots below.`], json);
+      return 0;
+    }
+    const { table, column } = split(argv[1] ?? "");
+    const a = symbolsTouching(ix, g, table, column, ref ? { ref } : {});
+    show(a, a.result.length
+      ? [`${argv[1]} is touched by ${a.result.length} function(s):`,
+         ...a.result.slice(0, limit).map((r) =>
+           `  ${r.kinds.join(",").padEnd(16)} ${r.symbol.repo}/${r.symbol.path}:${r.symbol.line}  ` +
+           `${r.symbol.name}  (${r.sites} site(s)) @${r.symbol.ref}`)]
+      : [`${argv[1]}: no function found touching it.`], json);
     return 0;
   }
 

@@ -1,5 +1,8 @@
 node_modules/
 dist/
 *.log
-.orggraph/
+.strata/
 scratch/
+.claude/
+.mcp.json
+.env

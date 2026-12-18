@@ -25,7 +25,7 @@ function sh(dir: string, ...a: string[]): string {
  * landing on a column another repo already writes.
  */
 function estate(): { cfg: GraphConfig; base: string; clean: () => void } {
-  const base = mkdtempSync(join(tmpdir(), "orggraph-est-"));
+  const base = mkdtempSync(join(tmpdir(), "strata-est-"));
   const clones = join(base, "clones");
   mkdirSync(clones, { recursive: true });
 
@@ -43,7 +43,7 @@ function estate(): { cfg: GraphConfig; base: string; clean: () => void } {
   const cfg: GraphConfig = {
     organisation: "Test", root: clones, refs: ["main"],
     repos: [{ name: "writer", refs: ["main"], exclude: [] }, { name: "reader", refs: ["main"], exclude: [] }],
-    datastores: [], patterns: { internalPackages: [], exclude: [] }, out: ".orggraph", checks: [],
+    datastores: [], patterns: { internalPackages: [], exclude: [] }, out: ".strata", checks: [],
   };
   return { cfg, base, clean: () => rmSync(base, { recursive: true, force: true }) };
 }

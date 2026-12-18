@@ -71,7 +71,7 @@ export interface GraphConfig {
   out: string;
   /**
    * Golden queries — facts about this organisation that are known to be true, checked against
-   * every rebuild by `orggraph check`.
+   * every rebuild by `strata check`.
    *
    * An index can degrade silently: a parser change, a repo that stopped being fetched, a
    * renamed branch, and the answers get quieter rather than wrong-looking. Nothing complains,
@@ -169,7 +169,7 @@ export function loadConfig(file: string): GraphConfig {
       internalPackages: asStrings(p.internalPackages),
       exclude: [...DEFAULT_EXCLUDE, ...asStrings(p.exclude)],
     },
-    out: typeof raw.out === "string" ? raw.out : ".orggraph",
+    out: typeof raw.out === "string" ? raw.out : ".strata",
     checks: asArray(raw.checks).map((c) => {
       const o = (c ?? {}) as Record<string, unknown>;
       return {
