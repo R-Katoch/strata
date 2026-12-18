@@ -1,0 +1,229 @@
+import { execFile } from "node:child_process";
+import { readdirSync, existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+/**
+ * Where the list of repositories comes from.
+ *
+ * Two sources, and both matter. A forge token gives the ORGANISATION's repos — including the
+ * ones nobody has cloned, which are exactly the ones a cross-repo question misses. A local
+ * scan gives what is on this machine, which is what works offline and for someone who has no
+ * token to spare.
+ *
+ * Both return the same shape, sorted by last activity, because the only way a human picks 24
+ * repos out of 44 is by recency: the dormant ones are at the bottom and stay unticked.
+ *
+ * NOTE on the local scan: it asks the REMOTE-tracking refs, not the working tree, and it never
+ * judges activity from a local branch. A clone you have not fetched in months reports its last
+ * fetch, not the repo's last commit, and that is how a live repo gets called dormant.
+ */
+
+export type ForgeKind = "bitbucket" | "github" | "gitlab" | "local";
+
+export interface RemoteRepo {
+  name: string;
+  /** ISO date of the last push/commit seen. "" when genuinely unknown. */
+  updatedAt: string;
+  /** The forge's idea of the default branch. */
+  defaultBranch: string;
+  cloneUrl: string;
+  /** Present for a local scan. */
+  path?: string;
+}
+
+/** The env var a forge's token is read from, by convention. Overridable. */
+export const DEFAULT_TOKEN_ENV: Record<Exclude<ForgeKind, "local">, string> = {
+  bitbucket: "BITBUCKET_TOKEN",
+  github: "GITHUB_TOKEN",
+  gitlab: "GITLAB_TOKEN",
+};
+
+/** Bitbucket's API is the one that also wants a username alongside the token. */
+export const DEFAULT_USER_ENV: Partial<Record<ForgeKind, string>> = {
+  bitbucket: "BITBUCKET_USER",
+};
+
+export interface ForgeOptions {
+  kind: ForgeKind;
+  /** Workspace (Bitbucket), org or user (GitHub), group (GitLab). */
+  workspace: string;
+  token: string;
+  /** Bitbucket app passwords authenticate as user:token. */
+  user?: string;
+  /** Self-hosted GitLab/GitHub Enterprise. */
+  baseUrl?: string;
+}
+
+function authHeader(o: ForgeOptions): Record<string, string> {
+  if (o.kind === "bitbucket") {
+    // An app password needs Basic user:password; an access token is a Bearer. Both exist in
+    // the wild, so the shape of what was supplied decides.
+    if (o.user) return { Authorization: `Basic ${Buffer.from(`${o.user}:${o.token}`).toString("base64")}` };
+    return { Authorization: `Bearer ${o.token}` };
+  }
+  if (o.kind === "gitlab") return { "PRIVATE-TOKEN": o.token };
+  return { Authorization: `Bearer ${o.token}`, Accept: "application/vnd.github+json" };
+}
+
+async function getJson(url: string, headers: Record<string, string>): Promise<unknown> {
+  const r = await fetch(url, { headers });
+  if (!r.ok) {
+    const body = (await r.text()).slice(0, 200);
+    throw new Error(`${r.status} ${r.statusText} from ${new URL(url).host}${body ? ` — ${body}` : ""}`);
+  }
+  return r.json();
+}
+
+/**
+ * Every repository the token can see, most recently active first.
+ *
+ * Paged to completion rather than capped: a cap would silently hide the tail, and "the repo I
+ * needed was not in the list" is indistinguishable from "it does not exist".
+ */
+export async function listRemoteRepos(o: ForgeOptions): Promise<RemoteRepo[]> {
+  const h = authHeader(o);
+  const out: RemoteRepo[] = [];
+
+  if (o.kind === "bitbucket") {
+    const base = o.baseUrl ?? "https://api.bitbucket.org";
+    let url = `${base}/2.0/repositories/${encodeURIComponent(o.workspace)}` +
+      `?sort=-updated_on&pagelen=100&fields=next,values.slug,values.updated_on,values.mainbranch.name,values.links.clone`;
+    while (url) {
+      const page = await getJson(url, h) as {
+        next?: string;
+        values?: Array<{ slug: string; updated_on?: string; mainbranch?: { name?: string };
+                         links?: { clone?: Array<{ name: string; href: string }> } }>;
+      };
+      for (const v of page.values ?? []) {
+        const ssh = v.links?.clone?.find((c) => c.name === "ssh")?.href;
+        const https = v.links?.clone?.find((c) => c.name === "https")?.href;
+        out.push({
+          name: v.slug,
+          updatedAt: v.updated_on ?? "",
+          defaultBranch: v.mainbranch?.name ?? "",
+          cloneUrl: ssh ?? https ?? "",
+        });
+      }
+      url = page.next ?? "";
+    }
+    return out;
+  }
+
+  if (o.kind === "github") {
+    const base = o.baseUrl ?? "https://api.github.com";
+    for (let page = 1; ; page++) {
+      // An org and a user are different endpoints and the caller may not know which they have,
+      // so try the org first and fall back rather than making them tell us.
+      let rows: Array<Record<string, unknown>> = [];
+      try {
+        rows = await getJson(`${base}/orgs/${encodeURIComponent(o.workspace)}/repos?sort=pushed&per_page=100&page=${page}`, h) as [];
+      } catch {
+        rows = await getJson(`${base}/users/${encodeURIComponent(o.workspace)}/repos?sort=pushed&per_page=100&page=${page}`, h) as [];
+      }
+      for (const r of rows) {
+        out.push({
+          name: String(r.name ?? ""),
+          updatedAt: String(r.pushed_at ?? r.updated_at ?? ""),
+          defaultBranch: String(r.default_branch ?? ""),
+          cloneUrl: String(r.ssh_url ?? r.clone_url ?? ""),
+        });
+      }
+      if (rows.length < 100) break;
+    }
+    return out;
+  }
+
+  if (o.kind === "gitlab") {
+    const base = o.baseUrl ?? "https://gitlab.com";
+    for (let page = 1; ; page++) {
+      const rows = await getJson(
+        `${base}/api/v4/groups/${encodeURIComponent(o.workspace)}/projects` +
+        `?order_by=last_activity_at&sort=desc&per_page=100&page=${page}&include_subgroups=true`, h) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        out.push({
+          name: String(r.path ?? ""),
+          updatedAt: String(r.last_activity_at ?? ""),
+          defaultBranch: String(r.default_branch ?? ""),
+          cloneUrl: String(r.ssh_url_to_repo ?? r.http_url_to_repo ?? ""),
+        });
+      }
+      if (rows.length < 100) break;
+    }
+    return out;
+  }
+
+  throw new Error(`"${o.kind}" is not a forge — use listLocalRepos for a directory scan`);
+}
+
+function git(dir: string, args: string[]): Promise<string> {
+  return new Promise((ok) => {
+    execFile("git", ["-C", dir, ...args], { timeout: 30_000 }, (err, stdout) => ok(err ? "" : stdout.toString().trim()));
+  });
+}
+
+/**
+ * Git clones directly inside a directory, most recently active first.
+ *
+ * Activity is taken from the newest REMOTE-tracking ref, never from a local branch or the
+ * working tree. A clone nobody has fetched for months would otherwise report itself dormant
+ * when the repo is busy — and a repo wrongly called dormant quietly stops being indexed.
+ */
+export async function listLocalRepos(dir: string): Promise<RemoteRepo[]> {
+  const root = resolve(dir);
+  const out: RemoteRepo[] = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const path = join(root, entry.name);
+    if (!existsSync(join(path, ".git"))) continue;
+    const newest = await git(path, [
+      "for-each-ref", "--sort=-committerdate", "--count=1",
+      "--format=%(committerdate:iso-strict)%09%(refname:short)", "refs/remotes/origin",
+    ]);
+    const head = await git(path, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
+    out.push({
+      name: entry.name,
+      updatedAt: newest.split("\t")[0] ?? "",
+      defaultBranch: head.replace(/^origin\//, ""),
+      cloneUrl: await git(path, ["remote", "get-url", "origin"]),
+      path,
+    });
+  }
+  return out.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+}
+
+/**
+ * The branches worth indexing for a repo, newest first.
+ *
+ * Asked of the clone's remote-tracking refs so it reflects the server. The default branch is
+ * always included even when quiet — it is the production line, and an index without it cannot
+ * answer "is this live".
+ */
+export async function liveBranches(
+  dir: string, defaultBranch: string, opts: { max?: number; withinDays?: number } = {},
+): Promise<Array<{ ref: string; updatedAt: string }>> {
+  // `%(refname)` not `%(refname:short)`: git shortens `refs/remotes/origin/HEAD` to just
+  // `origin`, which then survives the prefix strip and enters the config as a branch named
+  // "origin" that resolves to nothing.
+  const raw = await git(dir, [
+    "for-each-ref", "--sort=-committerdate",
+    "--format=%(committerdate:iso-strict)%09%(refname)", "refs/remotes/origin",
+  ]);
+  const cutoff = opts.withinDays ? Date.now() - opts.withinDays * 86_400_000 : 0;
+  const rows: Array<{ ref: string; updatedAt: string }> = [];
+  for (const line of raw.split("\n")) {
+    const [date, name] = line.split("\t");
+    if (!date || !name) continue;
+    if (name.endsWith("/HEAD")) continue;
+    const ref = name.replace(/^refs\/remotes\/origin\//, "");
+    if (!ref || ref === "HEAD") continue;
+    if (cutoff && Date.parse(date) < cutoff && ref !== defaultBranch) continue;
+    rows.push({ ref, updatedAt: date });
+  }
+  const max = opts.max ?? 4;
+  const picked = rows.slice(0, max);
+  if (defaultBranch && !picked.some((r) => r.ref === defaultBranch)) {
+    const d = rows.find((r) => r.ref === defaultBranch);
+    picked.unshift(d ?? { ref: defaultBranch, updatedAt: "" });
+  }
+  return picked;
+}

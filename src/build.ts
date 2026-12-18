@@ -20,7 +20,7 @@ import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
  * build costs CPU and a handful of subprocesses, not tokens.
  */
 
-const PARSEABLE = new Set([".ts", ".js", ".tsx", ".jsx", ".mjs", ".cjs", ".sql", ".py"]);
+export const PARSEABLE = new Set([".ts", ".js", ".tsx", ".jsx", ".mjs", ".cjs", ".sql", ".py"]);
 
 export interface BuildOptions {
   /** Repos to build; empty means all of them. */
@@ -125,7 +125,7 @@ export async function build(cfg: GraphConfig, opts: BuildOptions = {}): Promise<
 }
 
 /** Is this file worth parsing? */
-function keep(path: string, cfg: GraphConfig, repoExclude: string[]): boolean {
+export function keep(path: string, cfg: GraphConfig, repoExclude: string[]): boolean {
   if (!PARSEABLE.has(extname(path))) return false;
   for (const ex of [...cfg.patterns.exclude, ...repoExclude]) {
     if (ex.endsWith("/") ? path.includes(ex) : path.endsWith(ex) || path.includes(`/${ex}`)) return false;

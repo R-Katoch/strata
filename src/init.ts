@@ -1,0 +1,369 @@
+import { createInterface } from "node:readline/promises";
+import { execFile } from "node:child_process";
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { join, resolve, dirname } from "node:path";
+import {
+  listRemoteRepos, listLocalRepos, liveBranches, DEFAULT_TOKEN_ENV, DEFAULT_USER_ENV,
+  type ForgeKind, type RemoteRepo,
+} from "./forge.js";
+import { discoverEnv, renderEnv, parseEnv, type DiscoveredVar, type DiscoverTarget } from "./discover.js";
+
+/**
+ * `orggraph init` — from nothing to a working index, in a terminal, resumably.
+ *
+ * The shape is a state machine with HUMAN steps in it, because two of the steps genuinely
+ * cannot be automated: pasting a token, and choosing which repositories matter. Everything
+ * between them is done for you, and every stop says exactly what to do and how to continue.
+ *
+ * Why resumable rather than one interactive run: the gaps are long. Finding a token takes
+ * minutes, getting read-only database credentials takes days. A single run would have to be
+ * held open across that, and a terminal left open overnight is a terminal that gets closed.
+ * State lives in `.orggraph/init.json`, so `orggraph init` picked up tomorrow carries on from
+ * where it stopped.
+ *
+ * Nothing here knows an organisation or a person. The forge, the workspace, the repositories,
+ * the branches and the accesses are all answers, never defaults.
+ */
+
+export type Phase = "access" | "select" | "credentials" | "ready";
+
+export interface InitState {
+  phase: Phase;
+  forge: ForgeKind;
+  workspace: string;
+  /** Where clones live. Repos are cloned here when the forge has one we do not. */
+  root: string;
+  tokenEnv: string;
+  userEnv?: string;
+  baseUrl?: string;
+  organisation: string;
+  /** Chosen repos, with the refs settled for each. */
+  repos: Array<{ name: string; refs: string[] }>;
+  /** Names of vars the user still has to fill for schema-aware answers. */
+  pendingCredentials: string[];
+  updatedAt: string;
+}
+
+export interface InitOptions {
+  configPath: string;
+  envPath: string;
+  /** Non-interactive answers, for CI or a second run. */
+  forge?: ForgeKind;
+  workspace?: string;
+  root?: string;
+  organisation?: string;
+  baseUrl?: string;
+  /** Repo selection without a prompt. */
+  all?: boolean;
+  select?: string[];
+  sinceMonths?: number;
+  /** Branches per repo to index. */
+  maxRefs?: number;
+  /** Continue past missing datastore credentials rather than stopping for them. */
+  skipCredentials?: boolean;
+  yes?: boolean;
+}
+
+const say = (s = "") => console.log(s);
+
+function statePath(configPath: string): string {
+  return join(dirname(resolve(configPath)), ".orggraph", "init.json");
+}
+
+export function loadState(configPath: string): InitState | null {
+  const p = statePath(configPath);
+  if (!existsSync(p)) return null;
+  try { return JSON.parse(readFileSync(p, "utf8")) as InitState; } catch { return null; }
+}
+
+function saveState(configPath: string, s: InitState): void {
+  const p = statePath(configPath);
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, JSON.stringify({ ...s, updatedAt: new Date().toISOString() }, null, 2));
+}
+
+async function ask(q: string, fallback = ""): Promise<string> {
+  if (!process.stdin.isTTY) return fallback;
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const a = (await rl.question(q)).trim();
+    return a || fallback;
+  } finally { rl.close(); }
+}
+
+function clone(url: string, dir: string): Promise<{ ok: boolean; why: string }> {
+  return new Promise((ok) => {
+    // `--no-checkout` because nothing here reads a working tree — every fact comes from
+    // `cat-file` at a ref. It saves the checkout entirely: faster, and a repo the user never
+    // opens does not take disk for a tree nobody looks at.
+    execFile("git", ["clone", "--no-checkout", "--quiet", url, dir],
+      { timeout: 900_000 }, (err, _o, stderr) =>
+        ok(err ? { ok: false, why: String(stderr || err).split("\n")[0] ?? "clone failed" } : { ok: true, why: "" }));
+  });
+}
+
+/** `1-4,7,12` / `all` / `none` over a numbered list. */
+function parseSelection(answer: string, total: number): number[] {
+  const a = answer.trim().toLowerCase();
+  if (!a || a === "all") return [...Array(total).keys()];
+  if (a === "none") return [];
+  const picked = new Set<number>();
+  for (const part of a.split(/[,\s]+/)) {
+    if (!part) continue;
+    const range = /^(\d+)\s*-\s*(\d+)$/.exec(part);
+    if (range) {
+      const lo = Number(range[1]), hi = Number(range[2]);
+      for (let i = lo; i <= hi; i++) if (i >= 1 && i <= total) picked.add(i - 1);
+      continue;
+    }
+    const n = Number(part);
+    if (Number.isInteger(n) && n >= 1 && n <= total) picked.add(n - 1);
+  }
+  return [...picked].sort((x, y) => x - y);
+}
+
+function monthsAgo(iso: string): number {
+  if (!iso) return Infinity;
+  return (Date.now() - Date.parse(iso)) / (86_400_000 * 30.44);
+}
+
+function ageLabel(iso: string): string {
+  if (!iso) return "unknown";
+  const m = monthsAgo(iso);
+  if (m < 1) return `${Math.max(1, Math.round(m * 30))}d ago`;
+  if (m < 24) return `${Math.round(m)}mo ago`;
+  return `${(m / 12).toFixed(1)}y ago`;
+}
+
+/** The whole flow. Returns the phase it reached, so the CLI can print the right next step. */
+export async function runInit(opts: InitOptions): Promise<InitState> {
+  const cfgPath = resolve(opts.configPath);
+  const envPath = resolve(opts.envPath);
+  let st = loadState(cfgPath);
+
+  // ---------------------------------------------------------------- phase: access
+  if (!st) {
+    const forge = (opts.forge ?? await ask(
+      "Where do your repositories live? [bitbucket / github / gitlab / local] (local) ", "local")) as ForgeKind;
+    const isLocal = forge === "local";
+
+    const root = resolve(opts.root ?? await ask(
+      isLocal ? "Directory holding your clones (.) " : "Directory to clone into (.) ", "."));
+
+    const workspace = isLocal ? root
+      : (opts.workspace ?? await ask(`${forge} workspace / organisation name: `, ""));
+    if (!isLocal && !workspace) throw new Error("a workspace or organisation name is required for a forge");
+
+    const organisation = opts.organisation ?? await ask(
+      `Organisation name, for labelling (${isLocal ? "my-org" : workspace}) `, isLocal ? "my-org" : workspace);
+
+    st = {
+      phase: isLocal ? "select" : "access",
+      forge, workspace, root, organisation,
+      tokenEnv: isLocal ? "" : DEFAULT_TOKEN_ENV[forge as Exclude<ForgeKind, "local">],
+      ...(DEFAULT_USER_ENV[forge] ? { userEnv: DEFAULT_USER_ENV[forge]! } : {}),
+      ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
+      repos: [], pendingCredentials: [], updatedAt: "",
+    };
+    saveState(cfgPath, st);
+  }
+
+  const env = { ...parseEnv(existsSync(envPath) ? readFileSync(envPath, "utf8") : ""), ...process.env };
+
+  if (st.phase === "access") {
+    const token = env[st.tokenEnv];
+    if (!token) {
+      // Stop and ask, in the file rather than at the prompt — a token is pasted into an editor,
+      // not typed into a terminal where it lands in shell history.
+      const required: DiscoveredVar[] = [
+        { name: st.tokenEnv, kind: "other", sites: [`${st.forge} API access — read-only is enough`], count: 1 },
+      ];
+      if (st.userEnv) {
+        required.push({ name: st.userEnv, kind: "other",
+          sites: [`${st.forge} username (needed only for an app password, not a token)`], count: 1 });
+      }
+      const existing = existsSync(envPath) ? readFileSync(envPath, "utf8") : "";
+      writeFileSync(envPath, renderEnv(required, existing, required.map((r) => r.name)));
+      say();
+      say(`Wrote ${envPath}`);
+      say(`Fill in ${st.tokenEnv}${st.userEnv ? ` (and ${st.userEnv} if you are using an app password)` : ""}, then run:`);
+      say();
+      say(`    orggraph init`);
+      say();
+      return st;
+    }
+    st.phase = "select";
+    saveState(cfgPath, st);
+  }
+
+  // ---------------------------------------------------------------- phase: select
+  if (st.phase === "select") {
+    say(`Listing repositories…`);
+    let repos: RemoteRepo[];
+    if (st.forge === "local") {
+      repos = await listLocalRepos(st.root);
+    } else {
+      repos = await listRemoteRepos({
+        kind: st.forge, workspace: st.workspace, token: env[st.tokenEnv] ?? "",
+        ...(st.userEnv && env[st.userEnv] ? { user: env[st.userEnv]! } : {}),
+        ...(st.baseUrl ? { baseUrl: st.baseUrl } : {}),
+      });
+      repos.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+    }
+    if (!repos.length) throw new Error(`no repositories found for ${st.workspace}`);
+
+    say();
+    say(`${repos.length} repositories, most recently active first:`);
+    say();
+    repos.forEach((r, i) => {
+      say(`  ${String(i + 1).padStart(3)}. ${r.name.padEnd(28)} ${ageLabel(r.updatedAt).padStart(9)}` +
+          `${r.defaultBranch ? `   (${r.defaultBranch})` : ""}`);
+    });
+    say();
+
+    let chosen: RemoteRepo[];
+    if (opts.select?.length) {
+      const want = new Set(opts.select);
+      chosen = repos.filter((r) => want.has(r.name));
+      const missing = opts.select.filter((n) => !repos.some((r) => r.name === n));
+      if (missing.length) say(`  not found, skipped: ${missing.join(", ")}`);
+    } else if (opts.all) {
+      chosen = repos;
+    } else if (opts.sinceMonths) {
+      chosen = repos.filter((r) => monthsAgo(r.updatedAt) <= opts.sinceMonths!);
+      say(`  ${chosen.length} active in the last ${opts.sinceMonths} months`);
+    } else {
+      const def = repos.filter((r) => monthsAgo(r.updatedAt) <= 12);
+      const answer = await ask(
+        `Which to index? e.g. 1-12,15  ·  "all"  ·  blank = the ${def.length} active in the last 12 months\n> `, "");
+      chosen = answer.trim() ? parseSelection(answer, repos.length).map((i) => repos[i]!) : def;
+    }
+    if (!chosen.length) throw new Error("nothing selected");
+
+    // Clone anything chosen that is not on disk. Without this, a forge-driven init can only
+    // ever index what somebody happened to clone already — which is the blind spot that makes
+    // cross-repo questions wrong in the first place.
+    const targets: DiscoverTarget[] = [];
+    const picked: InitState["repos"] = [];
+    say();
+    for (const r of chosen) {
+      const dir = r.path ?? join(st.root, r.name);
+      if (!existsSync(join(dir, ".git"))) {
+        if (!r.cloneUrl) { say(`  ${r.name}: not on disk and no clone URL — skipped`); continue; }
+        process.stdout.write(`  cloning ${r.name}… `);
+        const c = await clone(r.cloneUrl, dir);
+        say(c.ok ? "done" : `failed (${c.why}) — skipped`);
+        if (!c.ok) continue;
+      }
+      const branches = await liveBranches(dir, r.defaultBranch, { max: opts.maxRefs ?? 3, withinDays: 120 });
+      const refs = branches.map((b) => b.ref);
+      say(`  ${r.name.padEnd(28)} ${refs.join(", ")}`);
+      picked.push({ name: r.name, refs });
+      targets.push({ repo: r.name, dir, refs: refs.slice(0, 1) });
+    }
+    if (!picked.length) throw new Error("no repository could be read");
+
+    writeGraphYml(cfgPath, st, picked);
+    say();
+    say(`Wrote ${cfgPath} — ${picked.length} repos, ${picked.reduce((n, r) => n + r.refs.length, 0)} branches.`);
+
+    say();
+    say(`Reading your code for the accesses it needs…`);
+    const vars = await discoverEnv(targets, say);
+    const required = [st.tokenEnv, ...(st.userEnv ? [st.userEnv] : [])].filter(Boolean);
+    const existing = existsSync(envPath) ? readFileSync(envPath, "utf8") : "";
+    const forgeVars: DiscoveredVar[] = required.map((name) => ({
+      name, kind: "other" as const, sites: [`${st!.forge} API access`], count: 1,
+    }));
+    writeFileSync(envPath, renderEnv([...forgeVars, ...vars], existing, required));
+
+    st.repos = picked;
+    st.pendingCredentials = vars.filter((v) => v.kind === "datastore" && !env[v.name]).map((v) => v.name);
+    st.phase = "credentials";
+    saveState(cfgPath, st);
+
+    say();
+    say(`Wrote ${envPath} — ${vars.length} variables found in your code, ` +
+        `${vars.filter((v) => v.kind === "datastore").length} of them datastore connections.`);
+  }
+
+  // ------------------------------------------------------------ phase: credentials
+  if (st.phase === "credentials") {
+    const still = st.pendingCredentials.filter((n) => !env[n]);
+    if (still.length && !opts.skipCredentials) {
+      say();
+      say(`${still.length} datastore connection(s) are not filled in yet:`);
+      for (const n of still.slice(0, 12)) say(`    ${n}`);
+      if (still.length > 12) say(`    … and ${still.length - 12} more`);
+      say();
+      say(`Fill in the ones you want schema-aware answers for (read-only is enough — only the`);
+      say(`catalog is read, never row data), then run:`);
+      say();
+      say(`    orggraph init          # continues from here`);
+      say();
+      say(`Or skip them entirely and index code alone:`);
+      say();
+      say(`    orggraph init --skip-credentials`);
+      say();
+      return st;
+    }
+    st.phase = "ready";
+    st.pendingCredentials = still;
+    saveState(cfgPath, st);
+  }
+
+  return st;
+}
+
+/**
+ * Write `graph.yml`.
+ *
+ * Generated with its reasoning in it, because this file is edited by hand afterwards and an
+ * unexplained setting gets "tidied up". The branch list in particular looks redundant until
+ * you know that dropping it makes every answer silently about one branch.
+ */
+function writeGraphYml(cfgPath: string, st: InitState, repos: InitState["repos"]): void {
+  const rel = resolve(st.root) === dirname(resolve(cfgPath)) ? "." : st.root;
+  const lines = [
+    `# Written by \`orggraph init\` on ${new Date().toISOString().slice(0, 10)}. Safe to edit by hand.`,
+    ``,
+    `organisation: ${st.organisation}`,
+    `root: ${rel}                     # the directory holding the clones`,
+    `out: .orggraph                   # where the index is written, relative to root`,
+    ``,
+    `# Branches to index when a repo names none of its own.`,
+    `refs: [${repos[0]?.refs[0] ?? "master"}]`,
+    ``,
+    `# Each repo lists the branches that are ALIVE for it, newest first.`,
+    `#`,
+    `# The list is per-repo and explicit on purpose. Branch naming is not consistent across an`,
+    `# estate — one repo's integration branch is \`develop\`, another's is \`dev_v2\`, and a`,
+    `# higher version number is not reliably the live one. More importantly, an index built`,
+    `# from one branch answers confidently about that branch while the reader assumes it`,
+    `# covers the system; code live on an integration branch for weeks is simply invisible.`,
+    `repos:`,
+  ];
+  for (const r of repos) {
+    lines.push(`  - name: ${r.name}`);
+    lines.push(`    refs: [${r.refs.join(", ")}]`);
+  }
+  lines.push(
+    ``,
+    `# Datastores to read schema from. \`urlEnv\` names the variable in .env — never the value.`,
+    `datastores: []`,
+    ``,
+    `patterns:`,
+    `  internalPackages: []           # e.g. "@acme/" — tells internal deps from third-party`,
+    `  exclude: []                    # extra path fragments never parsed`,
+    ``,
+    `# Golden queries: facts you already know, re-checked on every build.`,
+    `#`,
+    `# An index degrades quietly. A parser change or a repo that stopped being fetched makes`,
+    `# answers emptier, not obviously wrong, and "nothing found" always looks like a valid`,
+    `# result. Add a few things you know to be true and \`orggraph check\` will tell you when`,
+    `# the index stops knowing them.`,
+    `checks: []`,
+    ``,
+  );
+  writeFileSync(cfgPath, lines.join("\n"));
+}

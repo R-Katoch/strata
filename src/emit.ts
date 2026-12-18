@@ -1,0 +1,251 @@
+import { writeFileSync, mkdirSync, existsSync, readFileSync } from "node:fs";
+import { join, resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { GraphConfig } from "./config.js";
+import { blastRadius } from "./query.js";
+import type { Index } from "./index-model.js";
+
+/**
+ * Teaching an agent to use this — the part that decides whether any of it gets used.
+ *
+ * A tool an agent does not reach for is a tool that does not exist. Two things make the
+ * difference, and neither is the tool's capability:
+ *
+ *   - **The skill names the trigger, not the feature.** "Before changing a database column"
+ *     fires; "query the organisation graph" does not, because the agent has to already be
+ *     thinking about the graph to think of it.
+ *   - **The examples are real.** A skill written with `<your-table>` in it gets pattern-matched
+ *     into a guess. The skills below are generated FROM the index, so every repo and table in
+ *     them exists in this organisation and the commands can be run as printed.
+ *
+ * Which also means they are regenerated, not hand-maintained: after a rebuild they describe
+ * what the index now contains rather than what it contained the day someone wrote them.
+ */
+
+export interface EmitResult {
+  skills: string[];
+  mcpConfig: string;
+  /** Shown to the user — the command to register the MCP server. */
+  registerCommand: string;
+}
+
+/** A table that lots of services touch — the best possible example for a blast-radius skill. */
+function exemplar(ix: Index): { table: string; repos: string[] } | null {
+  const byTable = new Map<string, Set<string>>();
+  for (const u of ix.usages) {
+    const s = byTable.get(u.table) ?? new Set<string>();
+    s.add(u.repo);
+    byTable.set(u.table, s);
+  }
+  let best: { table: string; repos: string[] } | null = null;
+  for (const [table, repos] of byTable) {
+    if (!best || repos.size > best.repos.length) best = { table, repos: [...repos].sort() };
+  }
+  return best && best.repos.length > 1 ? best : null;
+}
+
+/** A column shared by several repos — the example that makes `where-used` land. */
+function exemplarColumn(ix: Index): string | null {
+  const byCol = new Map<string, Set<string>>();
+  for (const u of ix.usages) {
+    if (!u.column) continue;
+    const k = `${u.table}.${u.column}`;
+    const s = byCol.get(k) ?? new Set<string>();
+    s.add(u.repo);
+    byCol.set(k, s);
+  }
+  let best: { key: string; n: number } | null = null;
+  for (const [k, repos] of byCol) if (!best || repos.size > best.n) best = { key: k, n: repos.size };
+  return best && best.n > 1 ? best.key : null;
+}
+
+function skill(name: string, description: string, body: string): { name: string; text: string } {
+  return {
+    name,
+    text: `---\nname: ${name}\ndescription: ${description}\n---\n\n${body.trim()}\n`,
+  };
+}
+
+export function emitSkills(cfg: GraphConfig, ix: Index, root: string, configPath: string): EmitResult {
+  const org = ix.organisation;
+  const repos = [...new Set(ix.refs.map((r) => r.repo))];
+  const multiRefRepos = repos.filter((r) => ix.refs.filter((x) => x.repo === r).length > 1);
+  const ex = exemplar(ix);
+  const exCol = exemplarColumn(ix);
+
+  // A worked example with real numbers, so the skill shows what an answer looks like.
+  let worked = "";
+  if (ex) {
+    const a = blastRadius(ix, ex.table);
+    worked = [
+      "```",
+      `$ orggraph blast ${ex.table}`,
+      "",
+      `changing ${ex.table} would be felt by:`,
+      ...a.result.slice(0, 5).map((r) =>
+        `  ${r.repo.padEnd(22)} ${r.strongest.padEnd(8)} ${r.sites} site(s)  [${r.refs.join(", ")}]`),
+      "```",
+    ].join("\n");
+  }
+
+  const refExample = multiRefRepos[0]
+    ? `orggraph diff ${multiRefRepos[0]} ${ix.refs.filter((r) => r.repo === multiRefRepos[0])
+        .slice(0, 2).map((r) => r.ref).join(" ")}`
+    : "orggraph diff <repo> <branchA> <branchB>";
+
+  const skills = [
+    skill(
+      "data-impact",
+      `Check which services a database table or column change would affect, across all of ${org}'s repositories. ` +
+      `Use BEFORE editing, renaming, or dropping any table or column, before writing a migration, ` +
+      `and before saying a column is unused.`,
+      `
+# Before you change a table or a column
+
+A single-repository search cannot answer this. ${repos.length} repositories in ${org} share
+these datastores, and a column one service renames is a column another service reads.
+
+## Ask first
+
+\`\`\`
+orggraph blast <table>              # which services would feel it
+orggraph blast <table>.<column>     # narrower, same question
+orggraph where-used <table>.<column>  # the actual call sites, strongest first
+\`\`\`
+
+${worked}
+
+## Reading the answer
+
+Edges are ranked by how much a change hurts: **WRITES** > **DEFINES** > **FILTERS** >
+**JOINS** > **PROJECTS**. A repo that WRITES a column breaks loudly; one that only PROJECTS it
+breaks quietly, in a report somebody reads on Monday.
+
+## Three rules
+
+1. **An empty answer is not proof.** Every result prints what the index could not read and how
+   current it is. Read that before concluding something is unused — say "no usage found, and
+   here is what the index could not see", never "it is unused".
+2. **Check the branch.** Facts are per branch. Something absent from the default branch may be
+   live on an integration branch: \`${refExample}\`.
+3. **Open the evidence.** Every fact carries \`repo/path:line\`. Quote it, and read it before
+   relying on it.
+
+## When it is stale
+
+\`orggraph status\` says how far behind each branch is. \`orggraph build --fetch\` refreshes it
+— safe to run against a clone you are working in; it touches no working tree.
+      `,
+    ),
+
+    skill(
+      "ticket-graph",
+      `Build a versioned graph for an in-flight ticket from its worktrees, and see what the ` +
+      `change ADDS to or REMOVES from ${org}'s data dependencies. Use when working on a branch ` +
+      `that touches database access, and before raising a pull request.`,
+      `
+# The graph as your ticket would leave it
+
+A worktree is not a separate codebase to index — it is a proposed change to the whole estate.
+Overlay it on the organisation's graph and every cross-repo answer reflects your branch,
+including work you have not committed yet.
+
+\`\`\`
+orggraph ticket <TICKET-ID>                  # finds the worktrees for you
+orggraph ticket <TICKET-ID> --worktree <path> [--worktree <path>]
+orggraph impact <TICKET-ID>                  # what this change adds or removes
+orggraph blast <table> --ticket <TICKET-ID>  # any query, against your branch's version
+\`\`\`
+
+## What to look for
+
+\`impact\` lists new and removed data dependencies, **most-shared first**. The line that
+matters is one where \`also touched by\` names another service:
+
+- You start **reading** a column another service **writes** → your correctness now depends on
+  their release. Ask them before merging.
+- You **stop** reading a column nobody else reads → it may now be dead. Worth saying so.
+- You **write** a column another service reads → you have just become their upstream.
+
+## Before raising the PR
+
+Put the \`impact\` output in the description when it names another service. Nothing else in a
+pull request makes a cross-repository data dependency visible, and the reviewer cannot see it
+from the diff.
+
+Rebuild after rebasing: the ticket graph is computed against a base branch, and a rebase moves
+it.
+      `,
+    ),
+
+    skill(
+      "cross-repo-search",
+      `Find where something lives across every ${org} repository and branch at once — tables, ` +
+      `columns, and which services share them. Use when a search in one repository comes up ` +
+      `empty, or when you do not know which repository owns something.`,
+      `
+# Looking across ${repos.length} repositories at once
+
+\`\`\`
+orggraph exists-on <table>            # which repos and branches touch it at all
+orggraph exists-on <table>.<column>
+orggraph where-used <table>.<column> --ref <branch> --limit 100
+orggraph status                       # what is indexed, and how stale
+\`\`\`
+
+${exCol ? `Worked example: \`orggraph where-used ${exCol}\`` : ""}
+
+## The failure this prevents
+
+Searching one repository and finding nothing reads as "it does not exist". Across ${repos.length}
+repositories that conclusion is wrong more often than right — and when the repository you
+searched is checked out on its default branch while the code lives on an integration branch,
+it is wrong twice over.
+
+Indexed repositories:
+
+${repos.map((r) => `- ${r}`).join("\n")}
+
+If something is genuinely not here, say which branches were searched and when the index was
+last built. "Not found on master as of yesterday" is a fact; "it does not exist" is a guess.
+      `,
+    ),
+  ];
+
+  const dir = join(root, ".claude", "skills");
+  const written: string[] = [];
+  for (const s of skills) {
+    const path = join(dir, s.name, "SKILL.md");
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, s.text);
+    written.push(path);
+  }
+
+  // Where orggraph ITSELF lives, which is not where the config lives. `root` is the project
+  // the skills are written into — pointing the MCP command at it produces a command that
+  // references a `src/cli.ts` in somebody else's repo, and fails the first time it is run.
+  const self = resolve(fileURLToPath(new URL(".", import.meta.url)), "..");
+  // Prefer the compiled entry point when it exists: an MCP server that depends on a dev
+  // runner is one `npm ci` away from silently not starting.
+  const compiled = join(self, "dist", "cli.js");
+  const useDist = existsSync(compiled);
+  const args = useDist
+    ? [compiled, "mcp", "--config", resolve(configPath)]
+    : ["--import", "tsx", join(self, "src", "cli.ts"), "mcp", "--config", resolve(configPath)];
+
+  const mcpPath = join(root, ".mcp.json");
+  const existing = existsSync(mcpPath)
+    ? JSON.parse(readFileSync(mcpPath, "utf8")) as { mcpServers?: Record<string, unknown> }
+    : {};
+  const merged = {
+    ...existing,
+    mcpServers: { ...(existing.mcpServers ?? {}), orggraph: { command: "node", args } },
+  };
+  writeFileSync(mcpPath, JSON.stringify(merged, null, 2) + "\n");
+
+  return {
+    skills: written,
+    mcpConfig: mcpPath,
+    registerCommand: `claude mcp add orggraph -- node ${args.join(" ")}`,
+  };
+}

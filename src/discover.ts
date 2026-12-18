@@ -1,0 +1,226 @@
+import { extname } from "node:path";
+import { listTree, readBlobs, resolveRefs } from "./git.js";
+
+/**
+ * What accesses does this organisation's code actually need?
+ *
+ * Nobody can write a complete `.env` from memory, and a tool that ships a guessed template is
+ * worse than none: the reader fills in the three names they recognise and assumes the rest do
+ * not apply. So the template is DISCOVERED — every environment variable the code reads, with
+ * the file and line that reads it, so each line in `.env` can be traced to the code that wants
+ * it.
+ *
+ * Deployment manifests are scanned alongside source, and they are the richer source. Code says
+ * `process.env.DB_URL`; the manifests say which secret actually backs it, in every environment,
+ * including for services whose source nobody has cloned.
+ *
+ * Values are never read, only NAMES. Nothing here can emit a credential, because nothing here
+ * has one.
+ */
+
+export interface DiscoveredVar {
+  name: string;
+  /** Best guess at the datastore behind it, when the name implies one. */
+  engine?: string;
+  /** "datastore" vars are what the catalog step needs; the rest are recorded, not required. */
+  kind: "datastore" | "other";
+  /** Where it was seen — `repo/path:line`, capped for readability. */
+  sites: string[];
+  count: number;
+}
+
+const CODE = new Set([".ts", ".js", ".tsx", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rb", ".java"]);
+const MANIFEST = new Set([".yaml", ".yml", ".tpl", ".env", ".example", ".tf"]);
+
+/** How the common runtimes spell "read an environment variable". */
+const READERS: RegExp[] = [
+  /process\.env\.([A-Z][A-Z0-9_]{2,})/g,
+  /process\.env\[\s*['"`]([A-Z][A-Z0-9_]{2,})['"`]\s*\]/g,
+  // Nest/Spring style: configService.get<string>('DB_URL')
+  /\.get(?:OrThrow)?\s*(?:<[^>]*>)?\s*\(\s*['"`]([A-Z][A-Z0-9_]{2,})['"`]/g,
+  /os\.environ(?:\.get)?\s*[[(]\s*['"]([A-Z][A-Z0-9_]{2,})['"]/g,
+  /os\.getenv\s*\(\s*['"]([A-Z][A-Z0-9_]{2,})['"]/g,
+  /System\.getenv\s*\(\s*"([A-Z][A-Z0-9_]{2,})"/g,
+  /ENV\[\s*['"]([A-Z][A-Z0-9_]{2,})['"]\s*\]/g,
+];
+
+/** How deployment manifests name one. */
+const MANIFEST_READERS: RegExp[] = [
+  // `- name: DB_URL` in a container env list, and `key: DB_URL` in a secretKeyRef.
+  /^\s*-?\s*name:\s*["']?([A-Z][A-Z0-9_]{2,})["']?\s*$/gm,
+  /^\s*key:\s*["']?([A-Z][A-Z0-9_]{2,})["']?\s*$/gm,
+  // Plain `.env` / `.env.example` lines, value ignored.
+  /^\s*(?:export\s+)?([A-Z][A-Z0-9_]{2,})\s*=/gm,
+  // Helm templating: {{ .Values.env.DB_URL }}
+  /\{\{[^}]*\.([A-Z][A-Z0-9_]{2,})\s*[}|]/g,
+];
+
+/**
+ * Which datastore a variable name implies.
+ *
+ * Deliberately conservative: a name has to carry BOTH an engine word and a connection word
+ * before it is called a datastore. `MONGO_SLAVE_URL` qualifies; `MONGO_TIMEOUT_MS` does not,
+ * and listing it as an access to fill in would be noise the reader has to dismiss.
+ */
+const ENGINES: Array<[RegExp, string]> = [
+  [/\b(POSTGRES|POSTGRESQL|PGSQL|^PG_|_PG_)/, "postgres"],
+  [/\b(MYSQL|MARIADB)/, "mysql"],
+  [/\b(MONGO|MONGODB)/, "mongodb"],
+  [/\b(CLICKHOUSE|^CH_|_CH_)/, "clickhouse"],
+  [/\b(BIGQUERY|^BQ_|_BQ_)/, "bigquery"],
+  [/\b(SNOWFLAKE)/, "snowflake"],
+  [/\b(REDIS)/, "redis"],
+  [/\b(ELASTIC|OPENSEARCH)/, "elasticsearch"],
+  [/\b(TIMESCALE|TSDB)/, "postgres"],
+];
+const CONNECTION = /(URL|URI|DSN|CONN|CONNECTION|HOST|ENDPOINT|STRING|CREDENTIAL|_DB$|DATABASE)/;
+
+function classify(name: string): { kind: DiscoveredVar["kind"]; engine?: string } {
+  for (const [re, engine] of ENGINES) {
+    if (re.test(name)) {
+      // Redis is a cache, not a schema source — recorded, but not something the catalog step
+      // can read tables from, so it is not presented as a required access.
+      if (CONNECTION.test(name) && engine !== "redis") return { kind: "datastore", engine };
+      return { kind: "other", engine };
+    }
+  }
+  // No engine word, but the name says database and connection — `ORDERS_DB_URL`, `MAIN_DSN`.
+  // Still a datastore the reader has to fill in; the engine is worked out from the URL scheme
+  // when it is used, not guessed from the name.
+  if (CONNECTION.test(name) && /(^|_)(DB|DATABASE|SQL)(_|$)/.test(name)) return { kind: "datastore" };
+  return { kind: "other" };
+}
+
+export interface DiscoverTarget {
+  repo: string;
+  dir: string;
+  /** Refs to read. The default branch alone is enough — env names are stable across branches. */
+  refs: string[];
+}
+
+/**
+ * Scan repos for the environment variables they read.
+ *
+ * One ref per repo by design: environment variable names barely differ between branches, and
+ * reading three refs to find the same names triples the work for no new fact.
+ */
+export async function discoverEnv(
+  targets: DiscoverTarget[], onProgress: (line: string) => void = () => {},
+): Promise<DiscoveredVar[]> {
+  const found = new Map<string, DiscoveredVar>();
+
+  const note = (name: string, where: string) => {
+    const existing = found.get(name);
+    if (existing) {
+      existing.count++;
+      if (existing.sites.length < 4 && !existing.sites.includes(where)) existing.sites.push(where);
+      return;
+    }
+    found.set(name, { name, ...classify(name), sites: [where], count: 1 });
+  };
+
+  for (const t of targets) {
+    const { found: refs } = await resolveRefs(t.dir, t.refs);
+    const ref = refs[0];
+    if (!ref) { onProgress(`  ${t.repo}: no readable ref — skipped`); continue; }
+
+    const tree = (await listTree(t.dir, ref.sha)).filter((e) => {
+      const ext = extname(e.path);
+      if (/node_modules\/|\/dist\/|\/vendor\/|\.min\./.test(e.path)) return false;
+      return CODE.has(ext) || MANIFEST.has(ext) || /(^|\/)\.env/.test(e.path);
+    });
+
+    const byBlob = new Map<string, string>();
+    for (const e of tree) if (!byBlob.has(e.blob)) byBlob.set(e.blob, e.path);
+    const contents = await readBlobs(t.dir, [...byBlob.keys()]);
+
+    let hits = 0;
+    for (const [blob, path] of byBlob) {
+      const src = contents.get(blob);
+      if (!src) continue;
+      const isManifest = MANIFEST.has(extname(path)) || /(^|\/)\.env/.test(path);
+      for (const re of isManifest ? MANIFEST_READERS : READERS) {
+        re.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(src))) {
+          const name = m[1];
+          if (!name || name.length > 64) continue;
+          const line = src.slice(0, m.index).split("\n").length;
+          note(name, `${t.repo}/${path}:${line}`);
+          hits++;
+        }
+      }
+    }
+    onProgress(`  ${t.repo}: ${hits} reference(s) across ${byBlob.size} file(s)`);
+  }
+
+  // Datastores first — they are the ones the reader must act on — then by how widely used.
+  return [...found.values()].sort((a, b) =>
+    (a.kind === b.kind ? 0 : a.kind === "datastore" ? -1 : 1) || b.count - a.count || a.name.localeCompare(b.name));
+}
+
+/**
+ * Render a `.env` template.
+ *
+ * Every line says where the name came from, because an access request without a reason gets
+ * guessed at or skipped. Existing values are preserved verbatim on a re-run: this file is
+ * where someone's credentials live, and a tool that overwrites it once will not be run twice.
+ */
+export function renderEnv(vars: DiscoveredVar[], existing = "", required: string[] = []): string {
+  const have = new Map<string, string>();
+  for (const line of existing.split("\n")) {
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/.exec(line);
+    if (m?.[1]) have.set(m[1], m[2] ?? "");
+  }
+
+  const out: string[] = [
+    "# Written by `orggraph init`. Names were read from your own code and deployment manifests;",
+    "# the file and line beside each one is where it is used.",
+    "#",
+    "# Nothing here is sent anywhere. The index stores NO credentials — the builder uses these",
+    "# to read schema, and what it writes down is table and column names only.",
+    "",
+  ];
+
+  const section = (title: string, note: string, rows: DiscoveredVar[]) => {
+    if (!rows.length) return;
+    out.push(`# ${"-".repeat(74)}`, `# ${title}`, `# ${note}`, `# ${"-".repeat(74)}`, "");
+    for (const v of rows) {
+      out.push(`# ${v.sites.slice(0, 2).join("  ")}${v.count > 2 ? `  (+${v.count - 2} more)` : ""}`);
+      out.push(`${v.name}=${have.get(v.name) ?? ""}`);
+      out.push("");
+    }
+  };
+
+  const req = vars.filter((v) => required.includes(v.name));
+  const stores = vars.filter((v) => v.kind === "datastore" && !required.includes(v.name));
+  const rest = vars.filter((v) => v.kind !== "datastore" && !required.includes(v.name));
+
+  section("REQUIRED — indexing cannot start without these", "Repository access.", req);
+  section("DATASTORES — fill in what you want schema-aware answers for",
+    "Read-only credentials are enough; only the catalog is read, never row data.", stores);
+  section("ALSO FOUND — recorded for completeness, not needed to index",
+    "Left here so the list is the whole truth rather than a filtered view.", rest);
+
+  // Anything the reader added by hand that we did not discover must survive.
+  const known = new Set(vars.map((v) => v.name));
+  const extra = [...have.entries()].filter(([k]) => !known.has(k));
+  if (extra.length) {
+    out.push(`# ${"-".repeat(74)}`, "# YOURS — added by hand, kept as-is", `# ${"-".repeat(74)}`, "");
+    for (const [k, v] of extra) out.push(`${k}=${v}`, "");
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n");
+}
+
+/** Read a `.env` file into a map, without exporting anything into this process. */
+export function parseEnv(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of text.split("\n")) {
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+    if (!m?.[1]) continue;
+    let v = (m[2] ?? "").trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[m[1]] = v;
+  }
+  return out;
+}
