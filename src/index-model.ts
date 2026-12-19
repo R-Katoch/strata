@@ -85,6 +85,14 @@ export interface Index {
   gaps: Gap[];
   /** Refs that were configured but are not in the clone — a finding, not a silent skip. */
   missing: Array<{ repo: string; ref: string }>;
+  /**
+   * Repos that were read but yielded no parseable file at all.
+   *
+   * The most dangerous result this tool can produce, because it looks exactly like success: a
+   * repo appears in `status`, answers every query with nothing, and nobody learns that the
+   * branch indexed was a stub, or that the repo is in a language with no extractor.
+   */
+  empty: Array<{ repo: string; ref: string; why: string }>;
 }
 
 export function emptyIndex(organisation: string): Index {
@@ -96,6 +104,7 @@ export function emptyIndex(organisation: string): Index {
     usages: [],
     gaps: [],
     missing: [],
+    empty: [],
   };
 }
 

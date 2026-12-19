@@ -221,6 +221,10 @@ async function main(): Promise<number> {
       console.error(`\nconfigured but not found (${ix.missing.length}):`);
       for (const m of ix.missing.slice(0, 10)) console.error(`  · ${m.repo}@${m.ref}`);
     }
+    if (ix.empty.length) {
+      console.error(`\nindexed but EMPTY (${ix.empty.length}) — these answer every question with nothing:`);
+      for (const e of ix.empty.slice(0, 10)) console.error(`  · ${e.repo}@${e.ref}: ${e.why}`);
+    }
     console.error(`\nindex: ${file}`);
     return 0;
   }
@@ -250,6 +254,10 @@ async function main(): Promise<number> {
     if (ix.missing.length) {
       console.log(`\n  configured but absent:`);
       for (const m of ix.missing) console.log(`    · ${m.repo}@${m.ref}`);
+    }
+    if (ix.empty?.length) {
+      console.log(`\n  indexed but EMPTY — answers every question with nothing:`);
+      for (const e of ix.empty) console.log(`    · ${e.repo}@${e.ref}`);
     }
     const tickets = listTickets(cfg);
     if (tickets.length) console.log(`\n  ticket graphs: ${tickets.join(", ")}`);

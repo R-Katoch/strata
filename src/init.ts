@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import {
-  listRemoteRepos, listLocalRepos, liveBranches, DEFAULT_TOKEN_ENV, DEFAULT_USER_ENV,
+  listRemoteRepos, listLocalRepos, liveBranches, suspectDefault, DEFAULT_TOKEN_ENV, DEFAULT_USER_ENV,
   type ForgeKind, type RemoteRepo,
 } from "./forge.js";
 import { discoverEnv, renderEnv, parseEnv, type DiscoveredVar, type DiscoverTarget } from "./discover.js";
@@ -255,7 +255,14 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
         say(c.ok ? "done" : `failed (${c.why}) — skipped`);
         if (!c.ok) continue;
       }
-      const branches = await liveBranches(dir, r.defaultBranch, { max: opts.maxRefs ?? 3, withinDays: 120 });
+      // The forge's declared default is a claim, not a fact — check it before trusting it.
+      const suspect = await suspectDefault(dir, r.defaultBranch);
+      const defaultBranch = suspect ? suspect.better : r.defaultBranch;
+      if (suspect) {
+        say(`  ${r.name}: the forge says the default branch is "${r.defaultBranch}" (${suspect.defaultCommits} ` +
+            `commit(s)), but "${suspect.better}" has ${suspect.betterCommits}. Using "${suspect.better}".`);
+      }
+      const branches = await liveBranches(dir, defaultBranch, { max: opts.maxRefs ?? 3, withinDays: 120 });
       const refs = branches.map((b) => b.ref);
       say(`  ${r.name.padEnd(28)} ${refs.join(", ")}`);
       picked.push({ name: r.name, refs });

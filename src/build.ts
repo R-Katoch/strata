@@ -176,8 +176,20 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
         indexedAt: new Date().toISOString(),
       });
     }
-    say(`  ${repo.name}: ${found.length} ref(s), ${blobs.length} unique file(s), ${usages} usage(s)` +
-        (missing.length ? ` — missing ref(s): ${missing.join(", ")}` : ""));
+    if (!blobs.length) {
+      for (const { ref } of found) {
+        ix.empty.push({
+          repo: repo.name, ref,
+          why: `no parseable file on this branch — it may be a stub branch, a language with no ` +
+               `extractor, or everything excluded by the patterns`,
+        });
+      }
+      say(`  ${repo.name}: NOTHING PARSED on ${found.map((f) => f.ref).join(", ")} — ` +
+          `this repo will answer every question with silence`);
+    } else {
+      say(`  ${repo.name}: ${found.length} ref(s), ${blobs.length} unique file(s), ${usages} usage(s)` +
+          (missing.length ? ` — missing ref(s): ${missing.join(", ")}` : ""));
+    }
   }
 
   let calls = { resolved: 0, ambiguous: 0, external: 0 };

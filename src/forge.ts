@@ -192,6 +192,37 @@ export async function listLocalRepos(dir: string): Promise<RemoteRepo[]> {
 }
 
 /**
+ * Branch names that represent a LINE OF DEVELOPMENT rather than a piece of work.
+ *
+ * Only these are auto-selected. Ranking branches purely by recency picks whatever someone
+ * pushed this morning, which on any active repo means three feature branches — transient by
+ * definition, merged and deleted within weeks, and useless as a description of the system. An
+ * index full of them answers "what does this service do" with somebody's half-finished ticket.
+ *
+ * Covers the conventional names plus the versioned integration branches this kind of estate
+ * grows (`dev_v2`, `dev_v16`) and release lines (`release/1.2`, `argo-master`).
+ */
+const EXACT = new Set([
+  "master", "main", "develop", "dev", "trunk", "default",
+  "staging", "stage", "qa", "uat", "preprod", "pre-prod", "production", "prod",
+]);
+
+/** `dev_v16`, `dev2`, `release/1.2`, `v3` — a line of development with a version on it. */
+const VERSIONED = /^(dev|develop|release|rel|staging|stage|v)[._/-]?v?\d+(\.\d+)*$/i;
+
+/** `argo-master`, `argo-dev` — an environment prefix on an exact name. */
+const PREFIXED = /^(argo|gcp|aws|env)[-_/](.+)$/i;
+
+export function isIntegrationBranch(ref: string): boolean {
+  const r = ref.toLowerCase();
+  if (EXACT.has(r)) return true;
+  if (VERSIONED.test(r)) return true;
+  const p = PREFIXED.exec(r);
+  if (p?.[2] && (EXACT.has(p[2]) || VERSIONED.test(p[2]))) return true;
+  return false;
+}
+
+/**
  * The branches worth indexing for a repo, newest first.
  *
  * Asked of the clone's remote-tracking refs so it reflects the server. The default branch is
@@ -217,13 +248,53 @@ export async function liveBranches(
     const ref = name.replace(/^refs\/remotes\/origin\//, "");
     if (!ref || ref === "HEAD") continue;
     if (cutoff && Date.parse(date) < cutoff && ref !== defaultBranch) continue;
+    // Feature branches are excluded here rather than filtered later, so the recency ordering
+    // below ranks integration branches against each other instead of against this week's work.
+    if (!isIntegrationBranch(ref) && ref !== defaultBranch) continue;
     rows.push({ ref, updatedAt: date });
   }
   const max = opts.max ?? 4;
-  const picked = rows.slice(0, max);
+  // The window PRIORITISES recent branches; it must never starve the result. A repo whose last
+  // activity predates the window would otherwise come back with nothing but its declared
+  // default — and a declared default is not always the branch with the code (see below).
+  const pool = rows.length ? rows : [];
+  const picked = pool.slice(0, max);
   if (defaultBranch && !picked.some((r) => r.ref === defaultBranch)) {
-    const d = rows.find((r) => r.ref === defaultBranch);
+    const d = pool.find((r) => r.ref === defaultBranch);
     picked.unshift(d ?? { ref: defaultBranch, updatedAt: "" });
   }
   return picked;
+}
+
+/**
+ * Is the forge's declared default branch actually where the code is?
+ *
+ * Seen on a real estate: Bitbucket reported `main` as the default for a service whose `main`
+ * held ONE commit while `master` held fifty-one and was newer. Indexing the declared default
+ * produced a repo with zero files and no error — the worst possible outcome, because it looks
+ * like success.
+ *
+ * Returns the better candidate and the evidence, or null when the default is fine.
+ */
+export async function suspectDefault(
+  dir: string, defaultBranch: string,
+): Promise<{ better: string; defaultCommits: number; betterCommits: number } | null> {
+  if (!defaultBranch) return null;
+  const count = async (ref: string): Promise<number> => {
+    const out = await git(dir, ["rev-list", "--count", `refs/remotes/origin/${ref}`]);
+    const n = Number(out.trim());
+    return Number.isFinite(n) ? n : 0;
+  };
+  const d = await count(defaultBranch);
+  // Only the conventional alternatives are considered. Any branch with more history would
+  // otherwise flag every repo that has a long-running feature branch.
+  for (const candidate of ["master", "main", "develop", "dev"]) {
+    if (candidate === defaultBranch) continue;
+    const c = await count(candidate);
+    // Ten times the history is not a close call; it is a stub versus the real line.
+    if (c > 0 && c >= Math.max(10, d * 10)) {
+      return { better: candidate, defaultCommits: d, betterCommits: c };
+    }
+  }
+  return null;
 }
