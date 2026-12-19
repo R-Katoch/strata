@@ -101,3 +101,33 @@ function linkGaps(g: SymbolGraph): string[] {
   if (unknown) out.push(`${unknown} call(s) go to a route no indexed service serves — third-party APIs, or a service not in this index`);
   return out;
 }
+
+/**
+ * When a lookup finds nothing, is the term something OTHER than a table?
+ *
+ * A person asking about `titan_timeout_alert` does not know, and should not have to know,
+ * whether it is a table, a function or a route — they know the name. An empty answer that
+ * stops there sends them to grep, which is exactly the thing this tool replaces.
+ *
+ * Only called on an empty result, so it costs nothing on the normal path.
+ */
+export function didYouMean(g: SymbolGraph, term: string): string[] {
+  const needle = term.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (needle.length < 4) return [];
+  const out: string[] = [];
+
+  const symbols = g.nodes.filter((n) => n.name.toLowerCase().replace(/[^a-z0-9]/g, "").includes(needle));
+  if (symbols.length) {
+    const names = [...new Set(symbols.map((n) => n.name))].slice(0, 4);
+    out.push(`"${term}" is not a table, but it matches ${symbols.length} symbol(s): ` +
+      `${names.join(", ")} — try \`strata callers <name>\``);
+  }
+
+  const routes = g.endpoints.filter((e) => e.path.toLowerCase().replace(/[^a-z0-9]/g, "").includes(needle));
+  if (routes.length) {
+    const paths = [...new Set(routes.map((e) => `${e.method} ${e.path}`))].slice(0, 4);
+    out.push(`It also matches ${routes.length} route(s): ${paths.join(", ")} — ` +
+      `try \`strata endpoint <path>\``);
+  }
+  return out;
+}

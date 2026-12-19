@@ -12,7 +12,7 @@ import {
   saveTicket, loadTicket, listTickets, applyTicketGraph,
 } from "./overlay.js";
 import { emitSkills } from "./emit.js";
-import { endpoints, serviceGraph, endpointCallers } from "./query-api.js";
+import { endpoints, serviceGraph, endpointCallers, didYouMean } from "./query-api.js";
 
 /**
  * The command line.
@@ -375,6 +375,10 @@ async function main(): Promise<number> {
       ? [`${argv[1]} is touched by:`, ...a.result.map((r) => `  ${r.repo} @ ${r.ref}  [${r.kinds.join(", ")}]  ${r.count} site(s)`)]
       : [`${argv[1]}: no usage found in any indexed ref.`,
          `  This is NOT proof it is unused — check the currency and blind spots below.`];
+    if (!a.result.length) {
+      const g = loadGraph(cfg);
+      if (g) a.blindSpots.unshift(...didYouMean(g, column ?? table));
+    }
     show(a, lines, json);
     return 0;
   }
@@ -393,6 +397,12 @@ async function main(): Promise<number> {
   if (cmd === "blast") {
     const { table, column } = split(argv[1] ?? "");
     const a = blastRadius(ix, table, column, ref ? { ref } : {});
+    // An empty data answer is the moment to check the other layers: the term may be a
+    // function or a route, and the asker had no way to know which.
+    if (!a.result.length) {
+      const g = loadGraph(cfg);
+      if (g) a.blindSpots.unshift(...didYouMean(g, column ?? table));
+    }
     show(a, [
       `changing ${argv[1]} would be felt by:`,
       ...a.result.map((r) => `  ${r.repo.padEnd(22)} ${r.strongest.padEnd(8)} ${r.sites} site(s)  [${r.refs.join(", ")}]`),

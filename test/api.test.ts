@@ -143,3 +143,28 @@ test("a python requests call is recovered", () => {
   assert.equal(outbound[0]!.envVar, "BILLING_URL");
   assert.equal(outbound[0]!.path, "/v1/charge");
 });
+
+test("an empty table lookup points at the layer that does have the name", async () => {
+  // A person asking about `titan_timeout_alert` does not know whether it is a table, a
+  // function or a route. An empty answer that stops there sends them to grep.
+  const { didYouMean } = await import("../src/query-api.js");
+  const { extractSymbols, resolveEdges } = await import("../src/symbols.js");
+  const sym = extractSymbols("svc", "master", "/r", "a.ts",
+    "export class S { async sendTitanTimeoutAlert(id: string) {} }\n");
+  const api = extractApi("svc", "master", "r.js",
+    `module.exports = [{ method: 'GET', path: '/titan/timeout', options: { handler: h } }]`);
+  const r = resolveEdges(sym.nodes, sym.edges);
+  const g = {
+    version: 1 as const, builtAt: "now", nodes: sym.nodes, edges: r.edges, coverage: {},
+    calls: { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external },
+    endpoints: api.endpoints, outbound: [], links: [], unlinked: [],
+  };
+
+  const hints = didYouMean(g, "titan_timeout_alert");
+  assert.ok(hints.some((h) => h.includes("sendTitanTimeoutAlert")), `symbol hint missing: ${hints.join(" | ")}`);
+  assert.ok(hints.some((h) => h.includes("strata callers")), "did not say which command to run");
+
+  // A short or unrelated term must not produce noise.
+  assert.deepEqual(didYouMean(g, "id"), []);
+  assert.deepEqual(didYouMean(g, "completely_unrelated_name"), []);
+});

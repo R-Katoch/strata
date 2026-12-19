@@ -2,7 +2,7 @@ import { createInterface } from "node:readline";
 import type { GraphConfig } from "./config.js";
 import { loadIndex, loadGraph } from "./build.js";
 import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
-import { endpoints as apiEndpoints, serviceGraph, endpointCallers } from "./query-api.js";
+import { endpoints as apiEndpoints, serviceGraph, endpointCallers, didYouMean } from "./query-api.js";
 import { staleness } from "./index-model.js";
 
 /**
@@ -215,6 +215,10 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
 
   if (name === "strata_blast_radius") {
     const a = blastRadius(ix, table, column, ref ? { ref } : {});
+    if (!a.result.length) {
+      const g = loadGraph(cfg);
+      if (g) a.blindSpots.unshift(...didYouMean(g, column ?? table));
+    }
     const body = a.result.length
       ? [`Changing ${label} would be felt by ${a.result.length} service(s):`,
          ...a.result.map((r) => `  ${r.repo} — strongest ${r.strongest}, ${r.sites} site(s), on ${r.refs.join(", ")}`)].join("\n")
