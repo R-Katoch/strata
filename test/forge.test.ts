@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isIntegrationBranch } from "../src/forge.js";
+import { isIntegrationBranch, compileBranchPattern } from "../src/forge.js";
 
 /**
  * Which branches `init` may auto-select.
@@ -56,4 +56,35 @@ test("a name that merely starts with an integration word is not one", () => {
 test("an environment prefix only counts on a real integration name", () => {
   assert.ok(isIntegrationBranch("argo-master"));
   assert.ok(!isIntegrationBranch("argo-PIDGE-1234-thing"));
+});
+
+test("a plain branch name and a regex go through the same path", () => {
+  const plain = compileBranchPattern("master");
+  assert.ok(plain?.test("master"));
+  assert.ok(!plain?.test("master-backup"), "an unanchored match would take feature branches too");
+
+  const versioned = compileBranchPattern("dev_v\\d+");
+  assert.ok(versioned?.test("dev_v16"));
+  assert.ok(versioned?.test("dev_v1"));
+  assert.ok(!versioned?.test("dev_vNEXT"));
+});
+
+test("a pattern is anchored, so `dev` cannot match a ticket branch", () => {
+  // The exact mistake the built-in heuristic made before: `dev` matching `dev/PIDGE-1234-x`.
+  const re = compileBranchPattern("dev");
+  assert.ok(re?.test("dev"));
+  assert.ok(!re?.test("dev/PIDGE-15477-rto-task"));
+  assert.ok(!re?.test("developer-notes"));
+});
+
+test("alternation works, so one pattern can cover several conventions", () => {
+  const re = compileBranchPattern("dev|develop|dev_v\\d+");
+  for (const b of ["dev", "develop", "dev_v3"]) assert.ok(re?.test(b), `${b} should match`);
+  assert.ok(!re?.test("feature/x"));
+});
+
+test("an invalid regex returns null rather than matching nothing silently", () => {
+  // Matching nothing looks identical to "this repo has no branches", so it must be reportable.
+  assert.equal(compileBranchPattern("dev_v[0-9"), null);
+  assert.equal(compileBranchPattern("   "), null);
 });

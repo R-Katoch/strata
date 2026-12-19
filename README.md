@@ -20,6 +20,24 @@ lists them **most recently active first** so you can pick the ones that matter, 
 branches are alive for each, then reads your own code and deployment manifests to find the
 accesses it needs and writes a `.env` naming each one with the file and line that uses it.
 
+It asks how your organisation names its long-lived branches, as a plain name or a regex, and
+**shows you what the pattern matches before accepting it** — a pattern matching nothing looks
+exactly like a repo with no branches:
+
+```
+How does Acme name its long-lived branches?
+A plain name works ("master"). So does a regex, for versioned branches ("dev_v\d+").
+
+Production branch name or regex (master): master|main
+  matches in payout-service: master
+Integration / dev branch name or regex (dev): dev|develop|dev_v\d+
+  matches in payout-service: dev_v3, dev_v2
+```
+
+One pattern then covers repos that disagree with each other — in this estate the same two
+expressions correctly pick `dev_v3`, `develop` and `dev_v1` across three services. Skip the
+prompt with `--production` and `--integration`.
+
 It stops when it needs you — a token, a database credential — and **resumes where it left off**:
 
 ```
@@ -39,7 +57,8 @@ registers the MCP server.
 Non-interactive, for CI or a second machine:
 
 ```bash
-strata init --forge github --workspace acme --all --skip-credentials
+strata init --forge github --workspace acme --all --skip-credentials \
+  --production 'master|main' --integration 'develop|dev_v\d+'
 strata init --forge local --root ~/code --since-months 12
 ```
 

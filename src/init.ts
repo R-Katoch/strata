@@ -3,7 +3,8 @@ import { execFile } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import {
-  listRemoteRepos, listLocalRepos, liveBranches, suspectDefault, DEFAULT_TOKEN_ENV, DEFAULT_USER_ENV,
+  listRemoteRepos, listLocalRepos, liveBranches, suspectDefault, compileBranchPattern,
+  DEFAULT_TOKEN_ENV, DEFAULT_USER_ENV,
   type ForgeKind, type RemoteRepo,
 } from "./forge.js";
 import { discoverEnv, renderEnv, parseEnv, type DiscoveredVar, type DiscoverTarget } from "./discover.js";
@@ -37,6 +38,8 @@ export interface InitState {
   userEnv?: string;
   baseUrl?: string;
   organisation: string;
+  /** How this organisation names its long-lived branches. Regular expressions. */
+  branchPatterns?: { production?: string; integration?: string };
   /** Chosen repos, with the refs settled for each. */
   repos: Array<{ name: string; refs: string[] }>;
   /** Names of vars the user still has to fill for schema-aware answers. */
@@ -59,6 +62,9 @@ export interface InitOptions {
   sinceMonths?: number;
   /** Branches per repo to index. */
   maxRefs?: number;
+  /** Branch patterns, to skip the prompt. */
+  production?: string;
+  integration?: string;
   /** Continue past missing datastore credentials rather than stopping for them. */
   skipCredentials?: boolean;
   yes?: boolean;
@@ -240,6 +246,47 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
     }
     if (!chosen.length) throw new Error("nothing selected");
 
+    // Ask how this organisation names its branches, BEFORE resolving any.
+    //
+    // Asked once for the whole estate rather than per repo, and asked with a preview, because
+    // a pattern that matches nothing looks exactly like a repo with no branches. Showing the
+    // matches turns a silent misconfiguration into an obvious one, at the only moment it is
+    // cheap to fix.
+    if (!st.branchPatterns) {
+      const sample = chosen[0];
+      let sampleRefs: string[] = [];
+      if (sample) {
+        const dir = sample.path ?? join(st.root, sample.name);
+        if (existsSync(join(dir, ".git"))) {
+          sampleRefs = (await liveBranches(dir, sample.defaultBranch, { max: 400, withinDays: 0 }))
+            .map((b) => b.ref);
+        }
+      }
+
+      const askPattern = async (label: string, fallback: string): Promise<string> => {
+        for (;;) {
+          const answer = await ask(
+            `\n${label} branch name or regex (${fallback}): `, fallback);
+          const re = compileBranchPattern(answer);
+          if (!re) { say(`  "${answer}" is not a valid regular expression — try again.`); continue; }
+          if (sampleRefs.length) {
+            const hits = sampleRefs.filter((r) => re.test(r));
+            say(hits.length
+              ? `  matches in ${sample!.name}: ${hits.slice(0, 8).join(", ")}${hits.length > 8 ? ` (+${hits.length - 8})` : ""}`
+              : `  matches NOTHING in ${sample!.name}. That is allowed, but check it is what you meant.`);
+          }
+          return answer;
+        }
+      };
+
+      say(`\nHow does ${st.organisation} name its long-lived branches?`);
+      say(`A plain name works ("master"). So does a regex, for versioned branches ("dev_v\\d+").`);
+      const production = opts.production ?? await askPattern("Production", "master");
+      const integration = opts.integration ?? await askPattern("Integration / dev", "dev");
+      st.branchPatterns = { production, integration };
+      saveState(cfgPath, st);
+    }
+
     // Clone anything chosen that is not on disk. Without this, a forge-driven init can only
     // ever index what somebody happened to clone already — which is the blind spot that makes
     // cross-repo questions wrong in the first place.
@@ -262,7 +309,10 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
         say(`  ${r.name}: the forge says the default branch is "${r.defaultBranch}" (${suspect.defaultCommits} ` +
             `commit(s)), but "${suspect.better}" has ${suspect.betterCommits}. Using "${suspect.better}".`);
       }
-      const branches = await liveBranches(dir, defaultBranch, { max: opts.maxRefs ?? 3, withinDays: 120 });
+      const branches = await liveBranches(dir, defaultBranch, {
+        max: opts.maxRefs ?? 3, withinDays: 120,
+        ...(st.branchPatterns ? { patterns: st.branchPatterns } : {}),
+      });
       const refs = branches.map((b) => b.ref);
       say(`  ${r.name.padEnd(28)} ${refs.join(", ")}`);
       picked.push({ name: r.name, refs });
@@ -329,6 +379,19 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
  * unexplained setting gets "tidied up". The branch list in particular looks redundant until
  * you know that dropping it makes every answer silently about one branch.
  */
+/** The ref the most repos have in common — the only sane default for a repo that names none. */
+function commonRef(repos: InitState["repos"]): string {
+  const counts = new Map<string, number>();
+  for (const r of repos) for (const ref of r.refs) counts.set(ref, (counts.get(ref) ?? 0) + 1);
+  let best = "master", bestN = 0;
+  for (const [ref, n] of counts) {
+    // Ties go to the shorter name, which in practice is the production line (`master` over
+    // `dev_v16`) rather than an arbitrary pick.
+    if (n > bestN || (n === bestN && ref.length < best.length)) { best = ref; bestN = n; }
+  }
+  return best;
+}
+
 function writeGraphYml(cfgPath: string, st: InitState, repos: InitState["repos"]): void {
   const rel = resolve(st.root) === dirname(resolve(cfgPath)) ? "." : st.root;
   const lines = [
@@ -339,7 +402,18 @@ function writeGraphYml(cfgPath: string, st: InitState, repos: InitState["repos"]
     `out: .strata                   # where the index is written, relative to root`,
     ``,
     `# Branches to index when a repo names none of its own.`,
-    `refs: [${repos[0]?.refs[0] ?? "master"}]`,
+    `#`,
+    `# The branch most repos share, not whichever repo happened to sort first — a fallback of`,
+    `# one repo's integration branch would silently mis-index every repo that lacks it.`,
+    `refs: [${commonRef(repos)}]`,
+    ``,
+    `# How this organisation names its long-lived branches, as regular expressions.`,
+    `# Used when re-running \`strata init\` to pick branches for a repo; the per-repo \`refs\``,
+    `# below always win. Asked rather than guessed: one estate's integration branch is`,
+    `# \`develop\`, another's is \`dev_v16\`, and in a third the higher version number is dead.`,
+    `branchPatterns:`,
+    `  production: ${st.branchPatterns?.production ?? "master"}`,
+    `  integration: ${st.branchPatterns?.integration ?? "dev"}`,
     ``,
     `# Each repo lists the branches that are ALIVE for it, newest first.`,
     `#`,

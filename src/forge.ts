@@ -213,6 +213,27 @@ const VERSIONED = /^(dev|develop|release|rel|staging|stage|v)[._/-]?v?\d+(\.\d+)
 /** `argo-master`, `argo-dev` — an environment prefix on an exact name. */
 const PREFIXED = /^(argo|gcp|aws|env)[-_/](.+)$/i;
 
+/**
+ * Compile a branch pattern supplied by a person.
+ *
+ * A plain name is a valid regular expression matching itself, so `master` and `dev_v\d+` go
+ * through the same path and nobody has to know which they typed. Anchored, because an
+ * unanchored `dev` would match `dev/PIDGE-1234-thing` — the exact mistake this replaces.
+ * Case-insensitive, because branch names are typed by hand.
+ *
+ * Returns null for an invalid expression so the caller can say so rather than silently
+ * matching nothing, which would look like "this repo has no branches".
+ */
+export function compileBranchPattern(pattern: string): RegExp | null {
+  const p = pattern.trim();
+  if (!p) return null;
+  try {
+    return new RegExp(`^(?:${p})$`, "i");
+  } catch {
+    return null;
+  }
+}
+
 export function isIntegrationBranch(ref: string): boolean {
   const r = ref.toLowerCase();
   if (EXACT.has(r)) return true;
@@ -230,8 +251,17 @@ export function isIntegrationBranch(ref: string): boolean {
  * answer "is this live".
  */
 export async function liveBranches(
-  dir: string, defaultBranch: string, opts: { max?: number; withinDays?: number } = {},
+  dir: string, defaultBranch: string,
+  opts: { max?: number; withinDays?: number; patterns?: { production?: string; integration?: string } } = {},
 ): Promise<Array<{ ref: string; updatedAt: string }>> {
+  // An organisation's own patterns replace the built-in heuristic entirely when supplied.
+  // Mixing them would reintroduce the guesses the patterns exist to remove.
+  const supplied = [opts.patterns?.production, opts.patterns?.integration]
+    .filter((x): x is string => !!x && !!x.trim())
+    .map(compileBranchPattern)
+    .filter((x): x is RegExp => !!x);
+  const accept = (ref: string): boolean =>
+    supplied.length ? supplied.some((re) => re.test(ref)) : isIntegrationBranch(ref);
   // `%(refname)` not `%(refname:short)`: git shortens `refs/remotes/origin/HEAD` to just
   // `origin`, which then survives the prefix strip and enters the config as a branch named
   // "origin" that resolves to nothing.
@@ -250,7 +280,7 @@ export async function liveBranches(
     if (cutoff && Date.parse(date) < cutoff && ref !== defaultBranch) continue;
     // Feature branches are excluded here rather than filtered later, so the recency ordering
     // below ranks integration branches against each other instead of against this week's work.
-    if (!isIntegrationBranch(ref) && ref !== defaultBranch) continue;
+    if (!accept(ref) && ref !== defaultBranch) continue;
     rows.push({ ref, updatedAt: date });
   }
   const max = opts.max ?? 4;

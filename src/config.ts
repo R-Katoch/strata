@@ -55,6 +55,16 @@ export interface GraphConfig {
   root: string;
   /** Default refs for a repo that names none. */
   refs: string[];
+  /**
+   * How THIS organisation names its long-lived branches, as regular expressions.
+   *
+   * Asked rather than guessed, because the convention is organisational and unguessable from
+   * outside: one estate's integration branch is `develop`, another's is `dev_v16`, and in a
+   * third the higher version number is the dead one. A built-in heuristic gets most of them
+   * and silently mis-picks the rest — and a mis-picked branch produces an index that answers
+   * confidently about code nobody runs.
+   */
+  branchPatterns?: { production?: string; integration?: string };
   repos: RepoConfig[];
   datastores: DatastoreConfig[];
   patterns: {
@@ -185,6 +195,14 @@ export function loadConfig(file: string): GraphConfig {
       exclude: [...DEFAULT_EXCLUDE, ...asStrings(p.exclude)],
     },
     out: typeof raw.out === "string" ? raw.out : ".strata",
+    ...(raw.branchPatterns && typeof raw.branchPatterns === "object"
+      ? { branchPatterns: {
+          ...(typeof (raw.branchPatterns as Record<string, unknown>).production === "string"
+            ? { production: String((raw.branchPatterns as Record<string, unknown>).production) } : {}),
+          ...(typeof (raw.branchPatterns as Record<string, unknown>).integration === "string"
+            ? { integration: String((raw.branchPatterns as Record<string, unknown>).integration) } : {}),
+        } }
+      : {}),
     checks: asArray(raw.checks).map((c) => {
       const o = (c ?? {}) as Record<string, unknown>;
       return {

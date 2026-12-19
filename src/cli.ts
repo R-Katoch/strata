@@ -152,6 +152,8 @@ async function main(): Promise<number> {
       ...(args(argv, "select").length ? { select: args(argv, "select") } : {}),
       ...(arg(argv, "since-months") ? { sinceMonths: Number(arg(argv, "since-months")) } : {}),
       ...(arg(argv, "max-refs") ? { maxRefs: Number(arg(argv, "max-refs")) } : {}),
+      ...(arg(argv, "production") ? { production: arg(argv, "production")! } : {}),
+      ...(arg(argv, "integration") ? { integration: arg(argv, "integration")! } : {}),
       all: flag(argv, "all"),
       skipCredentials: flag(argv, "skip-credentials"),
       yes: flag(argv, "yes"),
