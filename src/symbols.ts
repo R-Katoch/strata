@@ -143,6 +143,45 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
       return;
     }
 
+    // `module.exports = { fulfill: async (req, h) => {…} }` — the CommonJS controller shape.
+    //
+    // A property whose value is a function IS a function, and in this estate it is the most
+    // common kind: 1,957 of them in one repo's controllers and helpers, every Hapi route
+    // handler among them. Without this they are invisible to `callers`, and no data fact can
+    // be attributed to the handler that reads it.
+    //
+    // Only function-valued properties are taken, so configuration objects contribute nothing.
+    if (ts.isObjectLiteralExpression(n)) {
+      for (const prop of n.properties) {
+        let name = "";
+        let body: ts.Node | undefined;
+        if (ts.isPropertyAssignment(prop) && prop.name) {
+          const init = prop.initializer;
+          if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+            name = prop.name.getText(sf).replace(/['"`]/g, "");
+            body = init;
+          }
+        } else if (ts.isMethodDeclaration(prop) && prop.name) {
+          // `{ async fulfill(req, h) {} }` — the shorthand form.
+          name = prop.name.getText(sf).replace(/['"`]/g, "");
+          body = prop;
+        }
+        if (!name || !body) continue;
+        const id = add(name, "function", prop, true);
+        scope.push(id);
+        body.forEachChild(walk);
+        scope.pop();
+      }
+      // The object's non-function properties still need walking for nested routes and calls.
+      for (const prop of n.properties) {
+        const isFn = (ts.isPropertyAssignment(prop) &&
+          (ts.isArrowFunction(prop.initializer) || ts.isFunctionExpression(prop.initializer))) ||
+          ts.isMethodDeclaration(prop);
+        if (!isFn) walk(prop);
+      }
+      return;
+    }
+
     if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
       const spec = n.moduleSpecifier.text;
       edges.push({

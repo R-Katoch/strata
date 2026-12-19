@@ -175,3 +175,35 @@ test("callers refuses to merge several definitions of one name", async () => {
   const precise = callers(g, "A.raise");
   assert.ok(precise.blindSpots.every((s) => !s.includes("defined in")), "a unique name was treated as ambiguous");
 });
+
+test("a function assigned as an object property is a function", () => {
+  // `module.exports = { fulfill: async (req, h) => {…} }` is the CommonJS controller shape and
+  // the most common function declaration in this estate — 1,957 of them in one repo. Missing
+  // them makes every route handler invisible, so no data fact can be attributed to it.
+  const src = [
+    "module.exports = {",
+    "  fulfill: async (req, h) => {",
+    "    const q = `SELECT t.id FROM trips t WHERE t.status = 1`;",
+    "    return q;",
+    "  },",
+    "  plain: function () { return helper(); },",
+    "  async shorthand(req) { return 1; },",
+    "  NOT_A_FUNCTION: { timeout: 50 },",
+    "  alsoNot: 'string',",
+    "};",
+  ].join("\n");
+  const out = extractSymbols("svc", "master", "/r", "controllers/order.js", src);
+  const names = out.nodes.map((n) => n.name).sort();
+
+  for (const want of ["fulfill", "plain", "shorthand"]) {
+    assert.ok(names.includes(want), `missing ${want} (got ${names.join(", ")})`);
+  }
+  assert.ok(!names.includes("NOT_A_FUNCTION"), "a config object was recorded as a function");
+  assert.ok(!names.includes("alsoNot"), "a string property was recorded as a function");
+
+  // The range must contain the body, or the SQL inside cannot be attributed to the handler.
+  const fulfill = out.nodes.find((n) => n.name === "fulfill")!;
+  const sqlLine = src.split("\n").findIndex((l) => l.includes("FROM trips")) + 1;
+  assert.ok(sqlLine >= fulfill.line && sqlLine <= fulfill.endLine,
+    `the query at line ${sqlLine} falls outside fulfill() (${fulfill.line}-${fulfill.endLine})`);
+});
