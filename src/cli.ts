@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { resolve, dirname, join } from "node:path";
 import { existsSync, realpathSync } from "node:fs";
-import { loadConfig, type GraphConfig } from "./config.js";
+import { loadConfig, findConfig, rememberConfig, type GraphConfig } from "./config.js";
 import { buildAll, saveIndex, saveGraph, loadIndex, loadGraph } from "./build.js";
 import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
 import { staleness, type Index } from "./index-model.js";
@@ -50,7 +50,7 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     strata skills                   regenerate the Claude skill files and .mcp.json
 
   Options
-    --config <path>   default ./graph.yml
+    --config <path>   default: graph.yml here or in a parent, else the last one built
     --ticket <id>     answer against a ticket's version of the graph
     --ref <ref>       restrict to one branch
     --limit <n>       cap a list (default 40)
@@ -129,7 +129,10 @@ async function main(): Promise<number> {
   const cmd = argv[0];
   if (!cmd || cmd === "help" || cmd === "--help") { console.log(HELP); return 0; }
 
-  const configPath = resolve(arg(argv, "config") ?? "graph.yml");
+  // `init` is the one command that may CREATE a config, so it falls back to the current
+  // directory; everything else searches (see findConfig) and fails with guidance.
+  const found = findConfig(arg(argv, "config"));
+  const configPath = cmd === "init" ? (found || resolve("graph.yml")) : found;
   const json = flag(argv, "json");
 
   // ------------------------------------------------------------------- init
@@ -160,6 +163,7 @@ async function main(): Promise<number> {
     });
     saveIndex(cfg, ix);
     saveGraph(cfg, graph);
+    rememberConfig(configPath);
     console.log(`\n${ix.refs.length} branch(es) across ${new Set(ix.refs.map((r) => r.repo)).size} repo(s) · ` +
       `${ix.usages.length} usages · ${ix.gaps.length} gaps · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 
@@ -174,11 +178,12 @@ async function main(): Promise<number> {
   }
 
   // Every remaining command needs a config.
-  if (!existsSync(configPath)) {
+  if (!configPath || !existsSync(configPath)) {
     const st = loadState(configPath);
     console.error(st
       ? `Setup is unfinished (stopped at: ${st.phase}). Run \`strata init\` to continue.`
-      : `No ${configPath}. Run \`strata init\` to create one.`);
+      : `No graph.yml found here, in any parent directory, or remembered from a previous run.\n` +
+        `Run \`strata init\` to create one, or point at an existing one with --config.`);
     return 2;
   }
   const cfg = loadConfig(configPath);
@@ -194,6 +199,7 @@ async function main(): Promise<number> {
       onProgress: (l) => console.error(l),
     });
     const file = saveIndex(cfg, ix);
+    rememberConfig(configPath);
     if (!flag(argv, "no-symbols")) {
       saveGraph(cfg, graph);
       const cov = Object.entries(graph.coverage)

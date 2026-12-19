@@ -1,5 +1,6 @@
-import { readFileSync, existsSync } from "node:fs";
-import { resolve, dirname, isAbsolute } from "node:path";
+import { readFileSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { resolve, dirname, isAbsolute, join } from "node:path";
 import { parse } from "yaml";
 
 /**
@@ -183,6 +184,57 @@ export function loadConfig(file: string): GraphConfig {
       } satisfies Check;
     }),
   };
+}
+
+/**
+ * Where this machine remembers its graph lives.
+ *
+ * A cross-repo index is used from OTHER repositories by definition, so a config path resolved
+ * against the current directory is wrong almost every time it matters: `strata blast` run from
+ * a service repo would say "no graph.yml here, run init" when a perfectly good index exists.
+ */
+export function pointerPath(): string {
+  return resolve(homedir(), ".strata", "config-path");
+}
+
+/** Remember this config as the default, so later commands work from anywhere. */
+export function rememberConfig(configPath: string): void {
+  const p = pointerPath();
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, resolve(configPath));
+}
+
+/**
+ * Find the config, in the order that surprises a reader least:
+ *
+ *   1. `--config`, because an explicit answer always wins.
+ *   2. `STRATA_CONFIG`, for CI and for anyone running several estates.
+ *   3. `graph.yml` in this directory or any parent — the git-style search, so a workspace that
+ *      contains its own graph is found without configuration.
+ *   4. The last one `init` or `build` used on this machine.
+ *
+ * Returns "" when nothing is found, so the caller can print its own guidance.
+ */
+export function findConfig(explicit?: string): string {
+  if (explicit) return resolve(explicit);
+  const fromEnv = process.env.STRATA_CONFIG;
+  if (fromEnv && existsSync(fromEnv)) return resolve(fromEnv);
+
+  let dir = process.cwd();
+  for (;;) {
+    const candidate = join(dir, "graph.yml");
+    if (existsSync(candidate)) return candidate;
+    const up = dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+
+  const pointer = pointerPath();
+  if (existsSync(pointer)) {
+    const remembered = readFileSync(pointer, "utf8").trim();
+    if (remembered && existsSync(remembered)) return remembered;
+  }
+  return "";
 }
 
 /** Absolute path to a repo's clone. */
