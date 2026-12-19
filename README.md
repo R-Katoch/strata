@@ -140,8 +140,19 @@ exactly like a real result. Freshness and blind spots are in the **text** of eve
 a field a caller has to think to read.
 
 ```bash
-strata skills       # regenerate after a rebuild
+strata skills       # regenerate after a rebuild, and print the register command
 ```
+
+Register it at **user scope**, not project scope:
+
+```bash
+claude mcp add --scope user strata -- node /path/to/strata/dist/cli.js mcp --config /path/to/graph.yml
+```
+
+Without `--scope user` the server exists only inside the strata directory itself — backwards
+for a cross-repo index, which is wanted precisely when you are working somewhere else. Project
+scope also registers as "pending approval" and silently does nothing until someone notices the
+prompt.
 
 ## Keeping it current
 

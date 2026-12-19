@@ -264,6 +264,9 @@ last built. "Not found on master as of yesterday" is a fact; "it does not exist"
     ? [compiled, "mcp", "--config", resolve(configPath)]
     : ["--import", "tsx", join(self, "src", "cli.ts"), "mcp", "--config", resolve(configPath)];
 
+  // Written as a convenience for anyone who prefers a checked-in project file, but it is NOT
+  // the recommended path — see `registerCommand`. A project-scoped server only exists inside
+  // this directory.
   const mcpPath = join(root, ".mcp.json");
   const existing = existsSync(mcpPath)
     ? JSON.parse(readFileSync(mcpPath, "utf8")) as { mcpServers?: Record<string, unknown> }
@@ -277,6 +280,10 @@ last built. "Not found on master as of yesterday" is a fact; "it does not exist"
   return {
     skills: written,
     mcpConfig: mcpPath,
-    registerCommand: `claude mcp add strata -- node ${args.join(" ")}`,
+    // `--scope user`, deliberately. Without it the server is registered for the CURRENT project
+    // only, which for this tool is backwards: a cross-repo index is wanted precisely when you
+    // are working somewhere else. Project scope also arrives as "pending approval" and silently
+    // does nothing until someone notices the prompt.
+    registerCommand: `claude mcp add --scope user strata -- node ${args.join(" ")}`,
   };
 }
