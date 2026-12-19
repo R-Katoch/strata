@@ -156,3 +156,22 @@ test("a capped caller search says it was capped", () => {
   assert.equal(full.truncated, undefined, "reported a cap it never hit");
   assert.equal(full.result.length, 40);
 });
+
+test("callers refuses to merge several definitions of one name", async () => {
+  // `raise` is defined in five repos in this estate. Merging their callers returns a confident
+  // list in which most rows belong to a different function — worse than an empty answer,
+  // because it is actionable and wrong.
+  const a = extractSymbols("repo-a", "master", "/r", "a.ts", "export class A { raise() {} }\nexport function callsA(){ const x = new A(); return x.raise(); }\n");
+  const b = extractSymbols("repo-b", "master", "/r", "b.ts", "export class B { raise() {} }\n");
+  const g = graph([...a.nodes, ...b.nodes], [...a.edges, ...b.edges]);
+
+  const ambiguous = callers(g, "raise");
+  assert.equal(ambiguous.result.length, 0, "merged callers of two different functions");
+  assert.ok(ambiguous.blindSpots.some((s) => s.includes("defined in 2 places")),
+    `did not report the ambiguity: ${ambiguous.blindSpots.join(" | ")}`);
+  assert.ok(ambiguous.blindSpots.some((s) => s.includes("repo-a")), "did not list the candidates");
+
+  // The fuller name is unambiguous and must still work.
+  const precise = callers(g, "A.raise");
+  assert.ok(precise.blindSpots.every((s) => !s.includes("defined in")), "a unique name was treated as ambiguous");
+});

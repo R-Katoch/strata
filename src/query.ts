@@ -256,6 +256,25 @@ export function callers(
     frontier = next;
   }
 
+  // A name defined in several places is NOT one question. `raise` is defined in five repos
+  // here; merging their callers returns a confident list in which most rows belong to a
+  // different function entirely — worse than an empty answer, because it is actionable and
+  // wrong. Report the choices instead of picking.
+  const distinct = [...new Set(seeds.map((s) => `${s.repo}/${s.path}:${s.name}`))];
+  if (distinct.length > 1) {
+    return {
+      result: [],
+      freshness: [`symbol layer built ${g.builtAt}`],
+      blindSpots: [
+        `"${target}" is defined in ${distinct.length} places, so "who calls it" has ${distinct.length} ` +
+        `different answers. No callers are listed rather than merging them. Name one:`,
+        ...distinct.slice(0, 8).map((d) => `    ${d}`),
+        ...(distinct.length > 8 ? [`    … and ${distinct.length - 8} more`] : []),
+        `Pass the fuller name (\`Class.method\`) or add --ref to narrow it.`,
+      ],
+    };
+  }
+
   const result: CallerRow[] = [];
   for (const [k, depth] of seen) {
     if (depth === 0) continue;
