@@ -55,11 +55,13 @@ Three things, and the third is the one usually missing.
    "nothing found — and here is why that may be wrong", never as proof of absence. That specific
    mistake is why this exists.
 
-## Two layers
+## Three layers
 
 **Data** — which tables and columns each repo reads and writes, parsed from SQL and ORM calls.
 **Symbols** — functions, methods, classes, calls and imports, from the real TypeScript compiler
 AST rather than a regex, so a name inside a string is not mistaken for a call.
+**API** — the HTTP routes each service serves (Hapi, NestJS, Express, FastAPI, Flask), the calls
+each service makes, and which calls reach which service.
 
 They are joined: every data fact is attributed to the function containing it. That is the
 difference between an answer you can act on and one you have to go and investigate —
@@ -79,6 +81,9 @@ strata exists-on demand_orderentities            # which repos and branches touc
 strata diff pidge_backend master dev_v16         # what dev has that master does not
 strata callers getTotalLoginTime                   # who calls it, transitively
 strata touches orders.status                       # which FUNCTIONS touch it, with file and line
+strata services                                    # which services call which, over HTTP
+strata endpoint /v2.0-internal/address             # who calls one route, and what serves it
+strata endpoints --repo payout-service             # a service's whole API surface
 strata status                                      # what is indexed, and how stale
 ```
 
@@ -131,10 +136,11 @@ index** so every repo and table named in them exists and every command can be ru
 |---|---|
 | `data-impact` | before editing, renaming or dropping a table or column |
 | `symbol-impact` | before changing a function signature or deleting a function |
+| `service-api-impact` | before changing or removing an HTTP route |
 | `ticket-graph` | working on a branch that touches database access |
 | `cross-repo-search` | a search in one repository came up empty |
 
-The MCP server exposes seven tools shaped as questions rather than a query language — an agent
+The MCP server exposes ten tools shaped as questions rather than a query language — an agent
 handed nodes and edges spends its first turns learning the schema, and a wrong guess looks
 exactly like a real result. Freshness and blind spots are in the **text** of every reply, not in
 a field a caller has to think to read.
@@ -182,6 +188,25 @@ assumes it covers the system.
 `checks:` holds golden queries — facts you already know. An index degrades quietly (a parser
 change, a repo that stopped being fetched) and the symptom is emptier answers, not obviously
 wrong ones. `strata check` exits non-zero when one stops holding.
+
+### The service graph, and what it cannot see
+
+An outbound call is linked to an endpoint only when the match is **unique**. Two strengths are
+recorded and labelled: `env-var-and-path` (the call names a base-URL variable mapped to a
+service in `graph.yml`, plus a path that service serves) and `path-only` (no usable variable,
+but exactly one service in the estate serves that route).
+
+Three things are counted and never guessed at:
+
+- **URLs built at runtime.** A base URL configured on a client and a path assembled from
+  variables leave nothing a static pass can read. This is about half of all outbound calls.
+- **Routes several services serve.** `/health` is everywhere; no edge is recorded.
+- **External callers.** Mobile apps, partners and browsers are in no repository here.
+
+`patterns.serviceUrls` in `graph.yml` maps a base-URL variable to the repo that answers it
+(`ALLOCATION_SERVICE_URL: allocation`). It is configuration rather than inference because it is
+an organisational fact — the variable name is chosen by whoever wrote the deployment, and
+nothing in the calling code reveals which service responds.
 
 ### Call resolution is reported honestly
 

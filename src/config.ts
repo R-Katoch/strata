@@ -67,6 +67,16 @@ export interface GraphConfig {
     internalPackages: string[];
     /** File globs never parsed, on top of each repo's own excludes. */
     exclude: string[];
+    /**
+     * Which repository answers a given base-URL environment variable —
+     * `ALLOCATION_SERVICE_URL: allocation`.
+     *
+     * Configuration rather than inference, because it is an organisational fact: the variable
+     * name is chosen by whoever wrote the deployment, and nothing in the calling code reveals
+     * which service responds. Without it, a call whose path several services serve is reported
+     * as ambiguous instead of being attributed to one of them at random.
+     */
+    serviceUrls?: Record<string, string>;
   };
   /** Where the index is written. Relative to `root`. */
   out: string;
@@ -168,6 +178,10 @@ export function loadConfig(file: string): GraphConfig {
     patterns: {
       ...(typeof p.cdcTopic === "string" ? { cdcTopic: p.cdcTopic } : {}),
       internalPackages: asStrings(p.internalPackages),
+      ...(p.serviceUrls && typeof p.serviceUrls === "object"
+        ? { serviceUrls: Object.fromEntries(
+            Object.entries(p.serviceUrls as Record<string, unknown>).map(([k, v]) => [k, String(v)])) }
+        : {}),
       exclude: [...DEFAULT_EXCLUDE, ...asStrings(p.exclude)],
     },
     out: typeof raw.out === "string" ? raw.out : ".strata",

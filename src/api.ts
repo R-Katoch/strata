@@ -1,0 +1,448 @@
+import ts from "typescript";
+import { extOf, symbolId } from "./symbols.js";
+
+/**
+ * The API layer: what each service EXPOSES, what it CALLS, and which calls reach which service.
+ *
+ * This is the third question a code graph has to answer and the one that is hardest to get from
+ * any single repository. The data layer says who shares a table; the symbol layer says who calls
+ * a function in the same process. Neither can see an HTTP hop — and an HTTP hop is where most
+ * cross-service coupling actually lives.
+ *
+ * Three facts are extracted and they are deliberately separate:
+ *
+ *   ENDPOINT  a route this service serves. `GET /v2.0/admin/accounts/{owner_type}/list`.
+ *   OUTBOUND  an HTTP call this service makes, with whatever of the URL could be recovered.
+ *   LINK      an outbound call matched to an endpoint somewhere in the estate.
+ *
+ * A LINK is only ever recorded when the match is UNIQUE. Service-to-service URLs are assembled
+ * at runtime from an environment variable and a path, so a confident guess is easy to produce
+ * and impossible to check — and a service dependency graph that is quietly wrong is worse than
+ * one with holes in it, because people stop verifying it. Unmatched calls are reported as such.
+ *
+ * Framework shapes here were read off this estate rather than assumed: Hapi route arrays in the
+ * monolith, Nest decorators in the services, Express routers, FastAPI and Flask decorators in
+ * the Python repos.
+ */
+
+export type Framework = "nestjs" | "hapi" | "express" | "fastapi" | "flask";
+
+export interface Endpoint {
+  repo: string;
+  ref: string;
+  /** Upper case. "ALL" when the framework allows any verb. */
+  method: string;
+  /** Normalised to `{param}` form so frameworks can be compared with each other. */
+  path: string;
+  framework: Framework;
+  file: string;
+  line: number;
+  /** The handler's symbol id, when the route named one — the join to the symbol layer. */
+  handler?: string;
+}
+
+export interface Outbound {
+  repo: string;
+  ref: string;
+  method: string;
+  /** The environment variable the base URL came from, when one was recognised. */
+  envVar?: string;
+  /** The literal part of the path, when any survived. */
+  path?: string;
+  /** What the source actually said, always — so an unresolved call can still be read. */
+  raw: string;
+  file: string;
+  line: number;
+  /** The function making the call. */
+  caller?: string;
+}
+
+/** An outbound call matched to exactly one endpoint. */
+export interface Link {
+  from: { repo: string; ref: string; file: string; line: number; caller?: string };
+  to: { repo: string; ref: string; method: string; path: string; file: string; line: number };
+  /** How the match was made — shown with every answer, because they are not equally strong. */
+  via: "env-var-and-path" | "path-only";
+}
+
+export interface ApiExtract {
+  endpoints: Endpoint[];
+  outbound: Outbound[];
+}
+
+/** HTTP verbs, as they appear in decorators and method names. */
+const VERBS = ["get", "post", "put", "patch", "delete", "head", "options", "all"];
+
+/**
+ * Path parameters, normalised.
+ *
+ * Hapi writes `{id}`, Express and Nest write `:id`, FastAPI writes `{id}`. Comparing an
+ * outbound call to an endpoint means comparing across frameworks, so everything becomes
+ * `{param}` first. The NAME is dropped deliberately — `/orders/{id}` and `/orders/{orderId}`
+ * are the same route, and treating them as different would hide every real link.
+ */
+export function normalisePath(p: string): string {
+  let out = p.trim();
+  if (!out.startsWith("/")) out = `/${out}`;
+  out = out.replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, "{param}");
+  out = out.replace(/\{[^}]*\}/g, "{param}");
+  // A trailing slash is not a different route.
+  if (out.length > 1 && out.endsWith("/")) out = out.slice(0, -1);
+  return out.replace(/\/{2,}/g, "/");
+}
+
+function joinPath(base: string, sub: string): string {
+  const b = base.replace(/\/+$/, "");
+  const s = sub.replace(/^\/+/, "");
+  return normalisePath(`${b}/${s}`);
+}
+
+export function extractApi(
+  repo: string, ref: string, path: string, src: string,
+): ApiExtract {
+  const ext = extOf(path);
+  if (ext === ".py") return { endpoints: pythonRoutes(repo, ref, path, src), outbound: pythonCalls(repo, ref, path, src) };
+  if (![".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"].includes(ext)) {
+    return { endpoints: [], outbound: [] };
+  }
+  return tsApi(repo, ref, path, src);
+}
+
+function tsApi(repo: string, ref: string, file: string, src: string): ApiExtract {
+  const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true);
+  const endpoints: Endpoint[] = [];
+  const outbound: Outbound[] = [];
+  const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
+
+  /** Enclosing declarations, so a call can be attributed to the function making it. */
+  const scope: string[] = [];
+  const here = () => scope[scope.length - 1];
+
+  /**
+   * `const X = '...'` seen earlier in this file.
+   *
+   * Service URLs are routinely built in two steps — a const holding the base, then the call —
+   * so without this most outbound calls recover nothing at all.
+   */
+  const consts = new Map<string, string>();
+
+  const decoratorsOf = (n: ts.Node): readonly ts.Decorator[] =>
+    (ts.canHaveDecorators(n) ? ts.getDecorators(n) : undefined) ?? [];
+
+  /** `@Controller('x')` / `@Get('/y')` → the string argument, or "" when there is none. */
+  const decoratorArg = (d: ts.Decorator): { name: string; arg: string } => {
+    const e = d.expression;
+    if (ts.isCallExpression(e) && ts.isIdentifier(e.expression)) {
+      const first = e.arguments[0];
+      const arg = first && ts.isStringLiteral(first) ? first.text
+        : first && ts.isNoSubstitutionTemplateLiteral(first) ? first.text : "";
+      return { name: e.expression.text, arg };
+    }
+    if (ts.isIdentifier(e)) return { name: e.text, arg: "" };
+    return { name: "", arg: "" };
+  };
+
+  /**
+   * Recover what can be recovered from a URL expression.
+   *
+   * Returns the env var and the literal path when the shape allows, and ALWAYS the raw text, so
+   * a call nobody could resolve is still readable by a person. Nothing is invented: a URL built
+   * from a value this file never saw yields raw text and nothing else.
+   */
+  const readUrl = (node: ts.Node): { envVar?: string; path?: string; raw: string } => {
+    const raw = node.getText(sf).slice(0, 200);
+
+    const fromText = (text: string): { envVar?: string; path?: string } => {
+      const env = /(?:process\.env\.|process\.env\[['"`]|configService\.get(?:<[^>]*>)?\(['"`]|ENV\[['"`])([A-Z][A-Z0-9_]{2,})/.exec(text);
+      // The literal path is whatever follows the interpolation, or a bare quoted path.
+      const after = /\}([/][^`'"${\s]*)/.exec(text) ?? /^['"`](\/[^'"`${\s]*)/.exec(text);
+      const out: { envVar?: string; path?: string } = {};
+      if (env?.[1]) out.envVar = env[1];
+      if (after?.[1]) out.path = normalisePath(after[1]);
+      return out;
+    };
+
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+      const t = node.text;
+      return t.startsWith("/") ? { path: normalisePath(t), raw } : { raw };
+    }
+    if (ts.isTemplateExpression(node)) return { ...fromText(raw), raw };
+    if (ts.isIdentifier(node)) {
+      const seen = consts.get(node.text);
+      return seen ? { ...fromText(seen), raw } : { raw };
+    }
+    return { ...fromText(raw), raw };
+  };
+
+  const walk = (n: ts.Node): void => {
+    // ── Nest controllers ────────────────────────────────────────────────────────────────
+    if (ts.isClassDeclaration(n) && n.name) {
+      const ctrl = decoratorsOf(n).map(decoratorArg).find((d) => d.name === "Controller");
+      if (ctrl) {
+        for (const m of n.members) {
+          if (!ts.isMethodDeclaration(m) || !m.name) continue;
+          for (const d of decoratorsOf(m)) {
+            const { name, arg } = decoratorArg(d);
+            if (!VERBS.includes(name.toLowerCase())) continue;
+            endpoints.push({
+              repo, ref, method: name.toUpperCase(),
+              path: joinPath(ctrl.arg, arg), framework: "nestjs",
+              file, line: lineOf(m.getStart(sf)),
+              handler: symbolId(repo, file, `${n.name.text}.${m.name.getText(sf)}`),
+            });
+          }
+        }
+      }
+      const id = symbolId(repo, file, n.name.text);
+      scope.push(id);
+      for (const m of n.members) {
+        if (ts.isMethodDeclaration(m) && m.name) {
+          scope.push(symbolId(repo, file, `${n.name.text}.${m.name.getText(sf)}`));
+          m.forEachChild(walk);
+          scope.pop();
+        } else walk(m);
+      }
+      scope.pop();
+      return;
+    }
+
+    // ── Hapi: `{ method: 'GET', path: '/x', options: { handler } }` ──────────────────────
+    if (ts.isObjectLiteralExpression(n)) {
+      let method = "", routePath = "", handler = "";
+      const readProps = (obj: ts.ObjectLiteralExpression, depth: number): void => {
+        for (const p of obj.properties) {
+          if (!ts.isPropertyAssignment(p) || !p.name) continue;
+          const key = p.name.getText(sf).replace(/['"]/g, "");
+          const v = p.initializer;
+          if (key === "method" && (ts.isStringLiteral(v) || ts.isNoSubstitutionTemplateLiteral(v))) method = v.text;
+          else if (key === "method" && ts.isArrayLiteralExpression(v)) {
+            method = v.elements.filter(ts.isStringLiteral).map((e) => e.text).join(",");
+          } else if (key === "path" && (ts.isStringLiteral(v) || ts.isNoSubstitutionTemplateLiteral(v))) routePath = v.text;
+          else if (key === "handler") handler = v.getText(sf);
+          else if (key === "options" && ts.isObjectLiteralExpression(v) && depth < 2) readProps(v, depth + 1);
+        }
+      };
+      readProps(n, 0);
+      if (method && routePath) {
+        for (const m of method.split(",")) {
+          endpoints.push({
+            repo, ref, method: m.trim().toUpperCase(), path: normalisePath(routePath),
+            framework: "hapi", file, line: lineOf(n.getStart(sf)),
+            // `controller.fn` — the name is kept whole; resolving it to a file is the symbol
+            // layer's job, and guessing here would invent a target.
+            ...(handler ? { handler } : {}),
+          });
+        }
+      }
+    }
+
+    // ── const bindings, for URLs assembled in two steps ──────────────────────────────────
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+      const init = n.initializer;
+      if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init) || ts.isTemplateExpression(init)) {
+        consts.set(n.name.text, init.getText(sf));
+      }
+    }
+
+    // ── function scopes ─────────────────────────────────────────────────────────────────
+    if (ts.isFunctionDeclaration(n) && n.name) {
+      scope.push(symbolId(repo, file, n.name.text));
+      n.forEachChild(walk);
+      scope.pop();
+      return;
+    }
+
+    if (ts.isCallExpression(n)) {
+      const e = n.expression;
+
+      // ── Express / Hapi server.route / outbound HTTP ───────────────────────────────────
+      if (ts.isPropertyAccessExpression(e)) {
+        const fn = e.name.text.toLowerCase();
+        const recv = e.expression.getText(sf);
+        const first = n.arguments[0];
+
+        // `app.get('/x', handler)` / `router.post(...)`. A receiver named like a router is
+        // required: without it every `.get()` on every object becomes a route.
+        if (VERBS.includes(fn) && first && (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first)) &&
+            first.text.startsWith("/") && /\b(app|router|server|api)\b/i.test(recv)) {
+          endpoints.push({
+            repo, ref, method: fn.toUpperCase(), path: normalisePath(first.text),
+            framework: "express", file, line: lineOf(n.getStart(sf)),
+            ...(n.arguments[1] ? { handler: n.arguments[n.arguments.length - 1]!.getText(sf).slice(0, 80) } : {}),
+          });
+        }
+
+        // Outbound: axios / httpService / got / request, by verb.
+        if (VERBS.includes(fn) && /\b(axios|httpservice|http|got|client|api|request|fetch)\b/i.test(recv) &&
+            !/\b(app|router|server)\b/i.test(recv) && first) {
+          const u = readUrl(first);
+          outbound.push({
+            repo, ref, method: fn.toUpperCase(), ...u,
+            file, line: lineOf(n.getStart(sf)), ...(here() ? { caller: here()! } : {}),
+          });
+        }
+      }
+
+      // `fetch(url, { method })` and `axios({ url, method })`.
+      if (ts.isIdentifier(e) && /^(fetch|axios|request|got)$/i.test(e.text) && n.arguments[0]) {
+        const first = n.arguments[0]!;
+        let method = "GET";
+        let target: ts.Node = first;
+        if (ts.isObjectLiteralExpression(first)) {
+          for (const p of first.properties) {
+            if (!ts.isPropertyAssignment(p) || !p.name) continue;
+            const key = p.name.getText(sf).replace(/['"]/g, "");
+            if (key === "method" && ts.isStringLiteral(p.initializer)) method = p.initializer.text.toUpperCase();
+            if ((key === "url" || key === "uri")) target = p.initializer;
+          }
+        } else if (n.arguments[1] && ts.isObjectLiteralExpression(n.arguments[1]!)) {
+          for (const p of n.arguments[1]!.properties) {
+            if (ts.isPropertyAssignment(p) && p.name?.getText(sf).replace(/['"]/g, "") === "method" &&
+                ts.isStringLiteral(p.initializer)) method = p.initializer.text.toUpperCase();
+          }
+        }
+        const u = readUrl(target);
+        outbound.push({
+          repo, ref, method, ...u, file, line: lineOf(n.getStart(sf)),
+          ...(here() ? { caller: here()! } : {}),
+        });
+      }
+    }
+
+    n.forEachChild(walk);
+  };
+
+  sf.forEachChild(walk);
+  return { endpoints, outbound };
+}
+
+/** FastAPI and Flask decorators: `@app.get("/x")`, `@router.post("/x")`, `@app.route("/x")`. */
+function pythonRoutes(repo: string, ref: string, file: string, src: string): Endpoint[] {
+  const out: Endpoint[] = [];
+  const lines = src.split("\n");
+  lines.forEach((line, i) => {
+    const m = /^\s*@(\w+)\.(get|post|put|patch|delete|route)\s*\(\s*["']([^"']+)["']([^)]*)\)/i.exec(line);
+    if (!m) return;
+    const [, recv, verb, path, rest] = m;
+    if (!/\b(app|router|api|bp|blueprint)\b/i.test(recv ?? "")) return;
+    // Flask's `@app.route` carries its verbs in a `methods=[...]` argument.
+    let methods = [String(verb).toUpperCase()];
+    if (String(verb).toLowerCase() === "route") {
+      const mm = /methods\s*=\s*\[([^\]]*)\]/i.exec(rest ?? "");
+      methods = mm?.[1] ? mm[1].split(",").map((s) => s.replace(/["'\s]/g, "").toUpperCase()).filter(Boolean) : ["GET"];
+    }
+    // The decorated function is the handler — the next `def` below the decorator stack.
+    let handler = "";
+    for (let j = i + 1; j < Math.min(i + 6, lines.length); j++) {
+      const d = /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)/.exec(lines[j] ?? "");
+      if (d?.[1]) { handler = d[1]; break; }
+    }
+    for (const method of methods) {
+      out.push({
+        repo, ref, method, path: normalisePath(String(path)), framework:
+          /fastapi|router/i.test(src.slice(0, 2000)) ? "fastapi" : "flask",
+        file, line: i + 1, ...(handler ? { handler: symbolId(repo, file, handler) } : {}),
+      });
+    }
+  });
+  return out;
+}
+
+/** `requests.get(url)`, `httpx.post(...)`, `session.get(...)`. */
+function pythonCalls(repo: string, ref: string, file: string, src: string): Outbound[] {
+  const out: Outbound[] = [];
+  src.split("\n").forEach((line, i) => {
+    const m = /\b(requests|httpx|session|client|http)\.(get|post|put|patch|delete)\s*\(\s*([^,)]+)/i.exec(line);
+    if (!m) return;
+    const raw = String(m[3]).trim().slice(0, 200);
+    const env = /os\.environ(?:\.get)?\s*[[(]\s*["']([A-Z][A-Z0-9_]{2,})["']|os\.getenv\s*\(\s*["']([A-Z][A-Z0-9_]{2,})["']/.exec(line);
+    const path = /["'](\/[^"'\s{]*)/.exec(raw);
+    out.push({
+      repo, ref, method: String(m[2]).toUpperCase(), raw, file, line: i + 1,
+      ...(env?.[1] || env?.[2] ? { envVar: (env[1] ?? env[2])! } : {}),
+      ...(path?.[1] ? { path: normalisePath(path[1]) } : {}),
+    });
+  });
+  return out;
+}
+
+export interface LinkResult {
+  links: Link[];
+  /** Calls that reached no endpoint, and why — never silently dropped. */
+  unlinked: Array<{ call: Outbound; why: string }>;
+}
+
+/**
+ * Match outbound calls to the endpoints they reach.
+ *
+ * Two routes to a match, and they are recorded separately because they are not equally strong:
+ *
+ *   `env-var-and-path`  the call names an environment variable whose name identifies a service,
+ *                       AND a path that service serves. The strong case.
+ *   `path-only`         no usable variable, but the path matches exactly ONE endpoint in the
+ *                       whole estate. Unique enough to be worth reporting, weak enough to label.
+ *
+ * A path matching several endpoints produces NO link. `/health` exists in a dozen services and
+ * picking one would manufacture a dependency that does not exist — which is exactly the kind of
+ * error that gets repeated in a design document for a year.
+ *
+ * `envHints` maps an environment variable to a repository (`ALLOCATION_SERVICE_URL` →
+ * `allocation`). It is configuration rather than inference because the mapping is an
+ * organisational fact: the variable name is chosen by whoever wrote the deployment, and no
+ * amount of reading the caller's code reveals which service answers it.
+ */
+export function linkCalls(
+  endpoints: Endpoint[], outbound: Outbound[], envHints: Record<string, string> = {},
+): LinkResult {
+  const byPath = new Map<string, Endpoint[]>();
+  for (const e of endpoints) {
+    const k = `${e.method} ${e.path}`;
+    const list = byPath.get(k);
+    if (list) list.push(e); else byPath.set(k, [e]);
+  }
+
+  const links: Link[] = [];
+  const unlinked: LinkResult["unlinked"] = [];
+
+  for (const call of outbound) {
+    if (!call.path) {
+      unlinked.push({ call, why: "no literal path survived in the URL — it is built at runtime" });
+      continue;
+    }
+    const keys = [`${call.method} ${call.path}`, `ALL ${call.path}`];
+    let candidates = keys.flatMap((k) => byPath.get(k) ?? []);
+    // Never match a service to itself: an in-process call is not a service dependency.
+    candidates = candidates.filter((e) => e.repo !== call.repo);
+
+    if (!candidates.length) {
+      unlinked.push({ call, why: `no indexed service serves ${call.method} ${call.path}` });
+      continue;
+    }
+
+    const hinted = call.envVar ? envHints[call.envVar] : undefined;
+    const narrowed = hinted ? candidates.filter((e) => e.repo === hinted) : candidates;
+    const pool = narrowed.length ? narrowed : candidates;
+    const repos = [...new Set(pool.map((e) => e.repo))];
+
+    if (repos.length > 1) {
+      unlinked.push({
+        call,
+        why: `${call.method} ${call.path} is served by ${repos.length} services (${repos.join(", ")}) ` +
+             `and nothing in the call says which — no link recorded rather than a guess`,
+      });
+      continue;
+    }
+
+    const to = pool[0]!;
+    links.push({
+      from: {
+        repo: call.repo, ref: call.ref, file: call.file, line: call.line,
+        ...(call.caller ? { caller: call.caller } : {}),
+      },
+      to: { repo: to.repo, ref: to.ref, method: to.method, path: to.path, file: to.file, line: to.line },
+      via: hinted && narrowed.length ? "env-var-and-path" : "path-only",
+    });
+  }
+
+  return { links, unlinked };
+}

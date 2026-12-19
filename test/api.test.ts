@@ -1,0 +1,145 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { extractApi, linkCalls, normalisePath } from "../src/api.js";
+
+/** Framework shapes here were read off a real estate, not invented. */
+
+test("paths from different frameworks compare equal", () => {
+  // Hapi writes {id}, Express and Nest write :id. Without one spelling, no call ever matches
+  // the route it reaches.
+  assert.equal(normalisePath("/v2/orders/{order_id}/items"), normalisePath("/v2/orders/:orderId/items"));
+  assert.equal(normalisePath("orders/"), "/orders");
+  assert.equal(normalisePath("//a//b/"), "/a/b");
+});
+
+test("a Nest controller's routes carry the class prefix and the handler", () => {
+  const src = `
+    @Controller('attribute-executor')
+    export class AttributeExecutorController {
+      @Post('/execute')
+      async execute() {}
+      @Get('/test')
+      test() {}
+    }`;
+  const { endpoints } = extractApi("payout", "master", "src/x.controller.ts", src);
+  const got = endpoints.map((e) => `${e.method} ${e.path}`).sort();
+  assert.deepEqual(got, ["GET /attribute-executor/test", "POST /attribute-executor/execute"]);
+  assert.ok(endpoints[0]!.handler?.includes("AttributeExecutorController."), "handler not linked to the symbol layer");
+});
+
+test("a Hapi route array is read, including the handler", () => {
+  const src = `
+    module.exports = [
+      {
+        method: 'GET',
+        path: '/v2.0/admin/accounts/{owner_type}/list',
+        options: { handler: admin_controller.getOwnerByType, tags: ['api'] }
+      },
+      { method: ['POST','PUT'], path: '/v2.0/admin/x', options: { handler: c.save } }
+    ]`;
+  const { endpoints } = extractApi("pidge_backend", "master", "routes/admin/account.js", src);
+  const got = endpoints.map((e) => `${e.method} ${e.path}`).sort();
+  assert.deepEqual(got, ["GET /v2.0/admin/accounts/{param}/list", "POST /v2.0/admin/x", "PUT /v2.0/admin/x"]);
+  assert.equal(endpoints.find((e) => e.method === "GET")!.handler, "admin_controller.getOwnerByType");
+});
+
+test("an object literal that is not a route is not mistaken for one", () => {
+  const src = `const config = { method: 'GET', timeout: 50 }; const other = { path: '/tmp/x' };`;
+  const { endpoints } = extractApi("r", "master", "a.js", src);
+  assert.equal(endpoints.length, 0, "a route was invented from an unrelated object");
+});
+
+test("an outbound call recovers the env var and the path from a template URL", () => {
+  const src = "async function go(){ return axios.get(`${process.env.ALLOCATION_SERVICE_URL}/v1/allocate`); }";
+  const { outbound } = extractApi("caller", "master", "a.ts", src);
+  assert.equal(outbound.length, 1);
+  assert.equal(outbound[0]!.envVar, "ALLOCATION_SERVICE_URL");
+  assert.equal(outbound[0]!.path, "/v1/allocate");
+  assert.equal(outbound[0]!.method, "GET");
+  assert.ok(outbound[0]!.caller?.includes("go"), "the call was not attributed to its function");
+});
+
+test("a URL built in two steps is still recovered", () => {
+  // Service URLs are routinely assembled as a const, then used. Without following that, most
+  // outbound calls recover nothing at all.
+  const src = "const base = `${process.env.DISTANCE_MS_URL}/v1/distance`;\nexport function f(){ return axios.post(base); }";
+  const { outbound } = extractApi("caller", "master", "a.ts", src);
+  assert.equal(outbound[0]!.envVar, "DISTANCE_MS_URL");
+  assert.equal(outbound[0]!.path, "/v1/distance");
+});
+
+test("a route definition is never counted as an outbound call", () => {
+  const src = "app.get('/health', handler);";
+  const { endpoints, outbound } = extractApi("r", "master", "a.js", src);
+  assert.equal(endpoints.length, 1);
+  assert.equal(outbound.length, 0, "serving a route was recorded as calling one");
+});
+
+test("an unresolvable URL keeps its raw text rather than being dropped", () => {
+  const src = "export function f(){ return axios.get(buildUrl(a, b)); }";
+  const { outbound } = extractApi("r", "master", "a.ts", src);
+  assert.equal(outbound.length, 1);
+  assert.equal(outbound[0]!.path, undefined);
+  assert.match(outbound[0]!.raw, /buildUrl/, "the raw expression was lost, so a human cannot read it either");
+});
+
+test("a call is linked only when exactly one service serves the route", () => {
+  const serving = extractApi("pidge_backend", "master", "routes/a.js",
+    `module.exports = [{ method: 'GET', path: '/v2.0-internal/address', options: { handler: c.get } }]`);
+  const calling = extractApi("dd-int", "master", "svc.ts",
+    "export function f(){ return axios.get('/v2.0-internal/address'); }");
+
+  const { links, unlinked } = linkCalls(serving.endpoints, calling.outbound);
+  assert.equal(links.length, 1, `expected one link, got ${links.length} (${unlinked.map((u) => u.why).join("; ")})`);
+  assert.equal(links[0]!.to.repo, "pidge_backend");
+  assert.equal(links[0]!.from.repo, "dd-int");
+});
+
+test("a route served by several services produces NO link, and says why", () => {
+  // `/health` exists everywhere. Picking one manufactures a dependency that does not exist.
+  const a = extractApi("svc-a", "master", "r.js", `module.exports = [{ method: 'GET', path: '/health', options: { handler: h } }]`);
+  const b = extractApi("svc-b", "master", "r.js", `module.exports = [{ method: 'GET', path: '/health', options: { handler: h } }]`);
+  const caller = extractApi("caller", "master", "c.ts", "export function f(){ return axios.get('/health'); }");
+
+  const { links, unlinked } = linkCalls([...a.endpoints, ...b.endpoints], caller.outbound);
+  assert.equal(links.length, 0, "it guessed which service answers /health");
+  assert.match(unlinked[0]!.why, /served by 2 services/);
+});
+
+test("an env-var hint disambiguates, and is labelled as the stronger match", () => {
+  const a = extractApi("svc-a", "master", "r.js", `module.exports = [{ method: 'GET', path: '/health', options: { handler: h } }]`);
+  const b = extractApi("svc-b", "master", "r.js", `module.exports = [{ method: 'GET', path: '/health', options: { handler: h } }]`);
+  const caller = extractApi("caller", "master", "c.ts",
+    "export function f(){ return axios.get(`${process.env.SVC_B_URL}/health`); }");
+
+  const { links } = linkCalls([...a.endpoints, ...b.endpoints], caller.outbound, { SVC_B_URL: "svc-b" });
+  assert.equal(links.length, 1);
+  assert.equal(links[0]!.to.repo, "svc-b");
+  assert.equal(links[0]!.via, "env-var-and-path");
+});
+
+test("a service calling its own route is not a service dependency", () => {
+  const own = extractApi("svc", "master", "r.js", `module.exports = [{ method: 'GET', path: '/x', options: { handler: h } }]`);
+  const call = extractApi("svc", "master", "c.ts", "export function f(){ return axios.get('/x'); }");
+  const { links } = linkCalls(own.endpoints, call.outbound);
+  assert.equal(links.length, 0, "an in-process call was reported as a cross-service edge");
+});
+
+test("FastAPI and Flask routes are read, with Flask's methods= list", () => {
+  const fast = extractApi("py", "master", "main.py",
+    'from fastapi import APIRouter\nrouter = APIRouter()\n\n@router.post("/search")\nasync def search():\n    pass\n');
+  assert.deepEqual(fast.endpoints.map((e) => `${e.method} ${e.path}`), ["POST /search"]);
+  assert.ok(fast.endpoints[0]!.handler?.endsWith(":search"));
+
+  const flask = extractApi("py", "master", "app.py",
+    '@app.route("/orders", methods=["GET", "POST"])\ndef orders():\n    pass\n');
+  assert.deepEqual(flask.endpoints.map((e) => e.method).sort(), ["GET", "POST"]);
+});
+
+test("a python requests call is recovered", () => {
+  const { outbound } = extractApi("py", "master", "c.py",
+    'import os\nr = requests.post(os.environ["BILLING_URL"] + "/v1/charge")\n');
+  assert.equal(outbound.length, 1);
+  assert.equal(outbound[0]!.envVar, "BILLING_URL");
+  assert.equal(outbound[0]!.path, "/v1/charge");
+});

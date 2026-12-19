@@ -6,6 +6,7 @@ import { isRepo, resolveRefs, listTree, readBlobs, remoteSha, behindBy, fetchRem
 import { extractSql, extractDefinitions } from "./extract.js";
 import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
+import { extractApi, linkCalls, type Endpoint, type Outbound, type Link } from "./api.js";
 
 /**
  * Building the index.
@@ -54,6 +55,14 @@ export interface SymbolGraph {
   coverage: Record<string, { files: number; parsed: number; calls: number }>;
   /** Call sites by how they resolved. Never guessed — see `resolveEdges`. */
   calls: { resolved: number; ambiguous: number; external: number };
+  /** Routes each service serves. */
+  endpoints: Endpoint[];
+  /** HTTP calls each service makes. */
+  outbound: Outbound[];
+  /** Calls matched to the endpoint they reach — only where the match was unique. */
+  links: Link[];
+  /** Calls that reached nothing, with the reason. A hole stated is not a hole hidden. */
+  unlinked: Array<{ call: Outbound; why: string }>;
 }
 
 export async function build(cfg: GraphConfig, opts: BuildOptions = {}): Promise<Index> {
@@ -65,6 +74,8 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
   const wantSymbols = opts.symbols !== false;
   const nodes: SymbolNode[] = [];
   let edges: Edge[] = [];
+  const endpoints: Endpoint[] = [];
+  const outbound: Outbound[] = [];
   const coverage: SymbolGraph["coverage"] = {};
   const say = opts.onProgress ?? (() => {});
   const wanted = opts.only?.length ? new Set(opts.only) : null;
@@ -128,6 +139,10 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
           coverage[ext] = c;
           nodes.push(...sym.nodes);
           edges.push(...sym.edges);
+
+          const api = extractApi(repo.name, ref, path, src);
+          endpoints.push(...api.endpoints);
+          outbound.push(...api.outbound);
         }
       }
 
@@ -172,9 +187,16 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
     linkUsages(ix, nodes);
   }
 
+  const { links, unlinked } = wantSymbols
+    ? linkCalls(endpoints, outbound, cfg.patterns.serviceUrls ?? {})
+    : { links: [], unlinked: [] };
+
   return {
     index: ix,
-    graph: { version: 1, builtAt: ix.builtAt, nodes, edges, coverage, calls },
+    graph: {
+      version: 1, builtAt: ix.builtAt, nodes, edges, coverage, calls,
+      endpoints, outbound, links, unlinked,
+    },
   };
 }
 

@@ -1,0 +1,103 @@
+import type { SymbolGraph } from "./build.js";
+import { normalisePath, type Endpoint, type Link } from "./api.js";
+import type { Answer } from "./query.js";
+
+/**
+ * Questions about the API layer.
+ *
+ * Kept in its own module rather than appended to `query.ts`, because the two answer different
+ * kinds of question and the imports do not overlap: this one never touches a table or a column.
+ */
+
+/** Every route a service serves, or every route matching a path fragment. */
+export function endpoints(
+  g: SymbolGraph, opts: { repo?: string; ref?: string; match?: string } = {},
+): Answer<Endpoint[]> {
+  const needle = opts.match?.toLowerCase();
+  const result = g.endpoints.filter((e) =>
+    (!opts.repo || e.repo === opts.repo) &&
+    (!opts.ref || e.ref === opts.ref) &&
+    (!needle || e.path.toLowerCase().includes(needle) || e.method.toLowerCase() === needle))
+    .sort((a, b) => a.repo.localeCompare(b.repo) || a.path.localeCompare(b.path) || a.method.localeCompare(b.method));
+
+  const blindSpots: string[] = [];
+  const served = new Set(g.endpoints.map((e) => e.repo));
+  if (opts.repo && !served.has(opts.repo)) {
+    blindSpots.push(`no routes were found in ${opts.repo} at all — it may use a framework this ` +
+      `index does not parse, or build its routes at runtime`);
+  }
+  return { result, freshness: [`API layer built ${g.builtAt}`], blindSpots };
+}
+
+export interface ServiceEdge {
+  from: string;
+  to: string;
+  calls: number;
+  /** Strongest evidence seen on this edge: an env-var match beats a path-only one. */
+  strongest: Link["via"];
+  routes: string[];
+}
+
+/**
+ * Which services call which, over HTTP.
+ *
+ * The edge no single repository can see. A call leaves one codebase as a string and arrives in
+ * another as a route; no compiler, test or type checker crosses that gap, so this is often the
+ * only place a service dependency is written down at all.
+ */
+export function serviceGraph(g: SymbolGraph, opts: { repo?: string } = {}): Answer<ServiceEdge[]> {
+  const acc = new Map<string, ServiceEdge>();
+  for (const l of g.links) {
+    if (opts.repo && l.from.repo !== opts.repo && l.to.repo !== opts.repo) continue;
+    const k = `${l.from.repo} ${l.to.repo}`;
+    const e = acc.get(k) ?? { from: l.from.repo, to: l.to.repo, calls: 0, strongest: l.via, routes: [] };
+    e.calls++;
+    if (l.via === "env-var-and-path") e.strongest = "env-var-and-path";
+    const r = `${l.to.method} ${l.to.path}`;
+    if (!e.routes.includes(r) && e.routes.length < 8) e.routes.push(r);
+    acc.set(k, e);
+  }
+  const result = [...acc.values()].sort((a, b) => b.calls - a.calls || a.from.localeCompare(b.from));
+  return { result, freshness: [`API layer built ${g.builtAt}`], blindSpots: linkGaps(g) };
+}
+
+/** Who calls this endpoint, and which handler serves it. */
+export function endpointCallers(
+  g: SymbolGraph, path: string, opts: { method?: string } = {},
+): Answer<{ endpoint: Endpoint[]; callers: Link[] }> {
+  const want = normalisePath(path);
+  const method = opts.method?.toUpperCase();
+  const endpoint = g.endpoints.filter((e) => e.path === want && (!method || e.method === method));
+  const callers = g.links.filter((l) => l.to.path === want && (!method || l.to.method === method));
+
+  const blindSpots: string[] = [];
+  if (!endpoint.length) {
+    blindSpots.push(`no indexed service serves ${method ?? ""} ${want} — check the path, or the branch`);
+  } else if (!callers.length) {
+    blindSpots.push(`nothing in the index calls it. That is NOT proof it is unused — external ` +
+      `clients, mobile apps and runtime-built URLs are all invisible here`);
+  }
+  return {
+    result: { endpoint, callers },
+    freshness: [`API layer built ${g.builtAt}`],
+    blindSpots: [...blindSpots, ...linkGaps(g)],
+  };
+}
+
+/**
+ * What the link resolver could not see.
+ *
+ * Printed with every service-graph answer. A dependency graph is read as complete unless it
+ * says otherwise, and this one is not: roughly half of all outbound calls build their URL from
+ * values no static pass can recover.
+ */
+function linkGaps(g: SymbolGraph): string[] {
+  const runtime = g.unlinked.filter((u) => u.why.includes("built at runtime")).length;
+  const ambiguous = g.unlinked.filter((u) => u.why.includes("is served by")).length;
+  const unknown = g.unlinked.filter((u) => u.why.includes("no indexed service")).length;
+  const out: string[] = [];
+  if (runtime) out.push(`${runtime} outbound call(s) build their URL entirely at runtime — no path could be read, so the target is unknown`);
+  if (ambiguous) out.push(`${ambiguous} call(s) match a route several services serve; no edge was recorded rather than guessing one`);
+  if (unknown) out.push(`${unknown} call(s) go to a route no indexed service serves — third-party APIs, or a service not in this index`);
+  return out;
+}

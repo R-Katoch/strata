@@ -2,6 +2,7 @@ import { createInterface } from "node:readline";
 import type { GraphConfig } from "./config.js";
 import { loadIndex, loadGraph } from "./build.js";
 import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
+import { endpoints as apiEndpoints, serviceGraph, endpointCallers } from "./query-api.js";
 import { staleness } from "./index-model.js";
 
 /**
@@ -110,6 +111,45 @@ const TOOLS = [
       type: "object",
       properties: { table: { type: "string" }, column: { type: "string" }, ref: { type: "string" } },
       required: ["table"],
+    },
+  },
+  {
+    name: "strata_service_graph",
+    description:
+      "Which services call which over HTTP, and on which routes. Ask this to understand how " +
+      "services connect, before changing or removing an API endpoint, and when tracing a flow " +
+      "that crosses services. No single repository can answer it.",
+    inputSchema: {
+      type: "object",
+      properties: { repo: { type: "string", description: "Only edges touching this service" } },
+    },
+  },
+  {
+    name: "strata_endpoints",
+    description:
+      "The HTTP routes a service serves, with file and line. Use to find which service owns a " +
+      "route, or to list a service's API surface.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string" },
+        match: { type: "string", description: "Path fragment, e.g. /v2.0-internal" },
+        ref: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "strata_endpoint_callers",
+    description:
+      "Who calls one route, and which handler serves it. Ask BEFORE changing or deleting an " +
+      "endpoint — the callers are in other repositories and no diff will show them.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "e.g. /v2.0-internal/address" },
+        method: { type: "string" },
+      },
+      required: ["path"],
     },
   },
   {
@@ -223,6 +263,58 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
            `(${r.sites} site(s)) @${r.symbol.ref}`)].join("\n")
       : `${label}: no function found touching it.`;
     return text(body + footer(a));
+  }
+
+  if (name === "strata_service_graph" || name === "strata_endpoints" || name === "strata_endpoint_callers") {
+    const g = loadGraph(cfg);
+    if (!g) return text(`No API layer in this index. Run \`strata build\` without --no-symbols.`);
+
+    if (name === "strata_service_graph") {
+      const a = serviceGraph(g, args.repo ? { repo: String(args.repo) } : {});
+      const body = a.result.length
+        ? [`${a.result.length} service-to-service HTTP edge(s), most traffic first:`,
+           ...a.result.map((e) =>
+             `  ${e.from} -> ${e.to}  (${e.calls} call(s), match: ${e.strongest})\n` +
+             `      ${e.routes.slice(0, 5).join("  ")}`)].join("\n")
+        : `No HTTP edges found between indexed services.`;
+      return text(body + footer(a));
+    }
+
+    if (name === "strata_endpoints") {
+      const a = apiEndpoints(g, {
+        ...(args.repo ? { repo: String(args.repo) } : {}),
+        ...(args.match ? { match: String(args.match) } : {}),
+        ...(ref ? { ref } : {}),
+      });
+      const body = a.result.length
+        ? [`${a.result.length} endpoint(s):`,
+           ...a.result.slice(0, 120).map((e) =>
+             `  ${e.method} ${e.path} @${e.ref} — ${e.repo}/${e.file}:${e.line} (${e.framework})`)].join("\n")
+        : `No endpoint matched.`;
+      return text(body + footer(a));
+    }
+
+    const a = endpointCallers(g, String(args.path ?? ""), {
+      ...(args.method ? { method: String(args.method) } : {}),
+    });
+    const lines: string[] = [];
+    if (a.result.endpoint.length) {
+      lines.push(`Served by:`);
+      for (const e of a.result.endpoint) {
+        // The ref is printed, not optional: the same route on two branches is two facts, and
+        // without the branch the repetition reads as a bug in the index rather than as the
+        // route existing on both.
+        lines.push(`  ${e.method} ${e.path} @${e.ref} — ${e.repo}/${e.file}:${e.line} (${e.framework})` +
+          (e.handler ? `  handler: ${e.handler}` : ""));
+      }
+    }
+    if (a.result.callers.length) {
+      lines.push(``, `Called by ${a.result.callers.length} site(s) in other services:`);
+      for (const l of a.result.callers.slice(0, 60)) {
+        lines.push(`  ${l.from.repo}@${l.from.ref}/${l.from.file}:${l.from.line} (match: ${l.via})`);
+      }
+    }
+    return text((lines.join("\n") || `Nothing found for ${args.path}.`) + footer(a));
   }
 
   if (name === "strata_status") {

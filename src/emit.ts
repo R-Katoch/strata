@@ -95,6 +95,45 @@ export function emitSkills(cfg: GraphConfig, ix: Index, root: string, configPath
 
   const skills = [
     skill(
+      "service-api-impact",
+      `Find which services call an HTTP endpoint, and how ${org}'s services connect to each ` +
+      `other. Use BEFORE changing or removing any API route, when tracing a flow that crosses ` +
+      `services, and whenever the question is "who calls this API".`,
+      `
+# Before you change an HTTP endpoint
+
+A call leaves one codebase as a string and arrives in another as a route. No compiler, type
+checker or test crosses that gap, and no diff shows it — so the callers of an endpoint are
+invisible from the repository that serves it.
+
+\`\`\`
+strata endpoint /v2.0-internal/address   # who calls this route, and what serves it
+strata services                          # which services call which, over HTTP
+strata services --repo <service>         # just the edges touching one service
+strata endpoints --repo <service>        # a service's whole API surface
+\`\`\`
+
+## Changing a route
+
+Check \`strata endpoint <path>\` first. A caller in another repository means the change is a
+coordinated release, not a local edit: the two deploy separately, so the old route has to keep
+answering until the caller has shipped.
+
+## The limits, which must be stated with any answer
+
+- **Roughly half of all outbound calls build their URL at runtime** — a base URL configured on
+  a client, a path assembled from variables. Those have no recoverable target and are counted
+  but not linked.
+- **A route served by several services is never linked to one of them.** \`/health\` exists
+  everywhere; guessing would manufacture a dependency.
+- **External callers are invisible.** Mobile apps, partners and browsers are not in any
+  repository here.
+
+So "nothing calls this endpoint" is never a reason to delete it. Say what was searched and
+what the index could not see.
+      `,
+    ),
+    skill(
       "symbol-impact",
       `Find who calls a function or method across all of ${org}'s repositories and branches. ` +
       `Use BEFORE changing a function signature, deleting a function, or concluding that code ` +

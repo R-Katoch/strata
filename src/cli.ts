@@ -12,6 +12,7 @@ import {
   saveTicket, loadTicket, listTickets, applyTicketGraph,
 } from "./overlay.js";
 import { emitSkills } from "./emit.js";
+import { endpoints, serviceGraph, endpointCallers } from "./query-api.js";
 
 /**
  * The command line.
@@ -37,6 +38,9 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     strata exists-on <table[.col]>  which repos and branches touch it at all
     strata diff <repo> <refA> <refB>  what one branch has that the other does not
     strata callers <symbol>           who calls a function, transitively
+    strata endpoints [--repo R]       every route a service serves
+    strata services [--repo R]        which services call which, over HTTP
+    strata endpoint <path>            who calls one route, and what serves it
     strata touches <table[.col]>      which FUNCTIONS touch a column, not just which services
 
   In-flight work
@@ -430,6 +434,50 @@ async function main(): Promise<number> {
            `  ${r.kinds.join(",").padEnd(16)} ${r.symbol.repo}/${r.symbol.path}:${r.symbol.line}  ` +
            `${r.symbol.name}  (${r.sites} site(s)) @${r.symbol.ref}`)]
       : [`${argv[1]}: no function found touching it.`], json);
+    return 0;
+  }
+
+  if (cmd === "endpoints" || cmd === "services" || cmd === "endpoint") {
+    const baseG = loadGraph(cfg);
+    const tk = arg(argv, "ticket");
+    const g = baseG && tk ? applyTicketGraph(baseG, loadTicket(cfg, tk)) : baseG;
+    if (!g) { console.error(`No API layer. Run \`strata build\` without --no-symbols.`); return 2; }
+    const repo = arg(argv, "repo");
+
+    if (cmd === "endpoints") {
+      const a = endpoints(g, { ...(repo ? { repo } : {}), ...(ref ? { ref } : {}), ...(argv[1] && !argv[1].startsWith("--") ? { match: argv[1] } : {}) });
+      show(a, [
+        `${a.result.length} endpoint(s):`,
+        ...a.result.slice(0, limit).map((e) =>
+          `  ${e.method.padEnd(6)} ${e.path.padEnd(48)} ${e.repo}@${e.ref}  ${e.file}:${e.line}`),
+      ], json);
+      return 0;
+    }
+
+    if (cmd === "services") {
+      const a = serviceGraph(g, repo ? { repo } : {});
+      show(a, [
+        a.result.length ? `${a.result.length} service-to-service edge(s), most traffic first:` : `no HTTP edges found.`,
+        ...a.result.slice(0, limit).flatMap((e) => [
+          `  ${e.from} → ${e.to}   ${e.calls} call(s)  [${e.strongest}]`,
+          `      ${e.routes.slice(0, 4).join("   ")}`,
+        ]),
+      ], json);
+      return 0;
+    }
+
+    const a = endpointCallers(g, argv[1] ?? "", { ...(arg(argv, "method") ? { method: arg(argv, "method")! } : {}) });
+    show(a, [
+      ...(a.result.endpoint.length
+        ? [`served by:`, ...a.result.endpoint.map((e) =>
+            `  ${e.method.padEnd(6)} ${e.path}  ${e.repo}@${e.ref}/${e.file}:${e.line} (${e.framework})` +
+            `${e.handler ? `  handler ${e.handler.slice(e.handler.lastIndexOf(":") + 1)}` : ""}`)]
+        : []),
+      ...(a.result.callers.length
+        ? [``, `called by:`, ...a.result.callers.slice(0, limit).map((l) =>
+            `  ${l.from.repo}@${l.from.ref}/${l.from.file}:${l.from.line}  [${l.via}]`)]
+        : []),
+    ], json);
     return 0;
   }
 
