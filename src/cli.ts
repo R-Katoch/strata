@@ -12,7 +12,7 @@ import {
   saveTicket, loadTicket, listTickets, applyTicketGraph,
 } from "./overlay.js";
 import { emitSkills } from "./emit.js";
-import { endpoints, serviceGraph, endpointCallers, didYouMean } from "./query-api.js";
+import { endpoints, serviceGraph, endpointCallers, didYouMean, lineage, pipelineSummary } from "./query-api.js";
 
 /**
  * The command line.
@@ -42,6 +42,8 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     strata services [--repo R]        which services call which, over HTTP
     strata endpoint <path>            who calls one route, and what serves it
     strata touches <table[.col]>      which FUNCTIONS touch a column, not just which services
+    strata lineage <table>            how data reaches a table — source, topic, consumer, sink
+    strata pipeline                   every Kafka topic and warehouse sink found
 
   In-flight work
     strata ticket <id> [--worktree <path>]   build this ticket's version of the graph
@@ -454,6 +456,35 @@ async function main(): Promise<number> {
            `  ${r.kinds.join(",").padEnd(16)} ${r.symbol.repo}/${r.symbol.path}:${r.symbol.line}  ` +
            `${r.symbol.name}  (${r.sites} site(s)) @${r.symbol.ref}`)]
       : [`${argv[1]}: no function found touching it.`], json);
+    return 0;
+  }
+
+  if (cmd === "lineage" || cmd === "pipeline") {
+    const g = loadGraph(cfg);
+    if (!g) { console.error(`No pipeline layer. Run \`strata build\` without --no-symbols.`); return 2; }
+
+    if (cmd === "pipeline") {
+      const a = pipelineSummary(g);
+      const t = a.result.topics, sk = a.result.sinks;
+      show(a, [
+        `${t.length} topic reference(s), ${sk.length} warehouse sink(s):`,
+        ``,
+        ...[...new Set(t.map((x) => `  ${x.role === "consumes" ? "<-" : "->"} ${x.topic}` +
+          `${x.source ? `   (mirrors ${x.source.schema}.${x.source.table})` : ""}   ${x.repo}`))]
+          .sort().slice(0, limit),
+        ``,
+        ...[...new Set(sk.map((x) => `  => ${x.target}   [${x.engine}]   ${x.repo}/${x.file}:${x.line}`))]
+          .sort().slice(0, limit),
+      ], json);
+      return 0;
+    }
+
+    const a = lineage(g, argv[1] ?? "");
+    show(a, a.result.length
+      ? [`how data reaches ${argv[1]}:`, ``,
+         ...a.result.map((h) => `  ${h.stage.padEnd(16)} ${h.what}` +
+           `${h.detail ? `   (${h.detail})` : ""}${h.where ? `\n                   ${h.where}` : ""}`)]
+      : [`no pipeline path found for ${argv[1]}.`], json);
     return 0;
   }
 

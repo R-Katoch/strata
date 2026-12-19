@@ -1,5 +1,6 @@
 import type { SymbolGraph } from "./build.js";
 import { normalisePath, type Endpoint, type Link } from "./api.js";
+import type { Topic, Sink } from "./pipeline.js";
 import type { Answer } from "./query.js";
 
 /**
@@ -130,4 +131,98 @@ export function didYouMean(g: SymbolGraph, term: string): string[] {
       `try \`strata endpoint <path>\``);
   }
   return out;
+}
+
+
+export interface LineageHop {
+  stage: "source table" | "kafka topic" | "consumer" | "warehouse table";
+  what: string;
+  where?: string;
+  detail?: string;
+}
+
+/**
+ * How does data get into a table — or out of one?
+ *
+ * The question every other layer stops short of. A row written to Postgres by one service
+ * arrives in ClickHouse through a connector nobody's code mentions and a consumer in a
+ * different language in a different repository; no call edge, SQL fact or HTTP link spans
+ * that, so without this the warehouse looks like it fills itself.
+ *
+ * The chain is assembled from three independently-extracted facts — a topic name, the table
+ * that topic mirrors, and the table a consumer writes into — and each hop carries where it was
+ * found so the whole chain can be checked rather than believed.
+ */
+export function lineage(g: SymbolGraph, table: string): Answer<LineageHop[]> {
+  const want = table.toLowerCase().replace(/^.*\./, "");
+  const hops: LineageHop[] = [];
+  const blindSpots: string[] = [];
+
+  // Sinks writing into this table — `pidge_dwh.rider_shifts` matches a search for either.
+  const intoHere = g.sinks.filter((s) => s.target.toLowerCase().replace(/^.*\./, "") === want);
+  // Topics whose change-data-capture name says they mirror this table.
+  const mirrors = g.topics.filter((t) => t.source?.table?.toLowerCase() === want);
+
+  // One hop per distinct fact. A consumer that calls both `KafkaConsumer(topic)` and
+  // `.subscribe(topic)` yields the same hop twice, and a repeated chain reads as two
+  // pipelines where there is one.
+  const seen = new Set<string>();
+  const once = (hop: LineageHop): void => {
+    const k = `${hop.stage}|${hop.what}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    hops.push(hop);
+  };
+
+  for (const t of mirrors) {
+    if (t.source) {
+      once({
+        stage: "source table",
+        what: `${t.source.schema ? `${t.source.schema}.` : ""}${t.source.table}`,
+        detail: `change-data-capture source, decoded from the topic name`,
+      });
+    }
+    once({
+      stage: "kafka topic", what: t.topic,
+      where: `${t.repo}/${t.file}:${t.line}`,
+      detail: t.role === "consumes" ? "read by this service" : "written by this service",
+    });
+    once({
+      stage: "consumer", what: t.file.replace(/^.*\//, ""),
+      where: `${t.repo}/${t.file}:${t.line}`,
+    });
+  }
+
+  // The warehouse tables written by the same files that consume those topics.
+  const consumerFiles = new Set(mirrors.map((t) => `${t.repo}|${t.ref}|${t.file}`));
+  const landed = g.sinks.filter((s) => consumerFiles.has(`${s.repo}|${s.ref}|${s.file}`));
+  for (const s of [...landed, ...intoHere]) {
+    once({
+      stage: "warehouse table", what: s.target,
+      where: `${s.repo}/${s.file}:${s.line}`,
+      detail: s.engine,
+    });
+  }
+
+  if (!hops.length) {
+    blindSpots.push(`no pipeline fact mentions "${table}". It may be loaded by a connector with ` +
+      `no code in any indexed repository (a managed Debezium or ClickPipe), by a tool outside ` +
+      `these repos, or under a name this index did not decode.`);
+  }
+  if (!g.topics.length) {
+    blindSpots.push(`no Kafka topics were extracted at all — if this organisation uses them, ` +
+      `check patterns.cdcTopic in graph.yml`);
+  }
+  return { result: hops, freshness: [`pipeline layer built ${g.builtAt}`], blindSpots };
+}
+
+/** Everything the pipeline layer found, as a summary. */
+export function pipelineSummary(g: SymbolGraph): Answer<{ topics: Topic[]; sinks: Sink[] }> {
+  return {
+    result: { topics: g.topics, sinks: g.sinks },
+    freshness: [`pipeline layer built ${g.builtAt}`],
+    blindSpots: g.topics.some((t) => t.source) ? [] :
+      [`no topic name decoded as change-data-capture — set patterns.cdcTopic in graph.yml to ` +
+       `link warehouse tables back to their source tables`],
+  };
 }

@@ -44,6 +44,15 @@ export interface Usage {
    * "payout-service's RiderAttributeExecutor.compute reads it at line 212" ends one.
    */
   symbol?: string;
+  /**
+   * Which kind of datastore this fact came from. Absent means SQL.
+   *
+   * Recorded because a Mongo collection and a SQL table can share a name and are not the same
+   * thing — reporting them together would make a blast radius silently wrong.
+   */
+  engine?: "mongo";
+  /** Named Mongo connection, when one was declared. */
+  connection?: string;
 }
 
 /** What the indexer could not read, kept as a first-class fact. */

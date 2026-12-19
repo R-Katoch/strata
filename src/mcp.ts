@@ -2,7 +2,7 @@ import { createInterface } from "node:readline";
 import type { GraphConfig } from "./config.js";
 import { loadIndex, loadGraph } from "./build.js";
 import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
-import { endpoints as apiEndpoints, serviceGraph, endpointCallers, didYouMean } from "./query-api.js";
+import { endpoints as apiEndpoints, serviceGraph, endpointCallers, didYouMean, lineage } from "./query-api.js";
 import { staleness } from "./index-model.js";
 
 /**
@@ -150,6 +150,18 @@ const TOOLS = [
         method: { type: "string" },
       },
       required: ["path"],
+    },
+  },
+  {
+    name: "strata_lineage",
+    description:
+      "How data reaches a table: the source table, the Kafka topic that mirrors it, the " +
+      "consumer, and the warehouse table it lands in. Ask this for any question about how " +
+      "data gets into the warehouse, where a table's rows come from, or what feeds a report.",
+    inputSchema: {
+      type: "object",
+      properties: { table: { type: "string", description: "Table name, with or without its database prefix" } },
+      required: ["table"],
     },
   },
   {
@@ -319,6 +331,18 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
       }
     }
     return text((lines.join("\n") || `Nothing found for ${args.path}.`) + footer(a));
+  }
+
+  if (name === "strata_lineage") {
+    const g = loadGraph(cfg);
+    if (!g) return text(`No pipeline layer in this index. Run \`strata build\` without --no-symbols.`);
+    const a = lineage(g, String(args.table ?? ""));
+    const body = a.result.length
+      ? [`How data reaches ${args.table}:`, ``,
+         ...a.result.map((h) => `  ${h.stage}: ${h.what}` +
+           `${h.detail ? ` (${h.detail})` : ""}${h.where ? `\n      ${h.where}` : ""}`)].join("\n")
+      : `No pipeline path found for ${args.table}.`;
+    return text(body + footer(a));
   }
 
   if (name === "strata_status") {

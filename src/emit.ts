@@ -95,6 +95,38 @@ export function emitSkills(cfg: GraphConfig, ix: Index, root: string, configPath
 
   const skills = [
     skill(
+      "data-lineage",
+      `Trace how data reaches a table in ${org} — source table, Kafka topic, consumer, and the ` +
+      `warehouse table it lands in. Use when asked where a table's rows come from, how data ` +
+      `gets into the warehouse or ClickHouse, what feeds a report, or before changing a column ` +
+      `that a pipeline copies.`,
+      `
+# Where does this data come from?
+
+A row written by one service reaches the warehouse through a connector nobody's code mentions
+and a consumer in another language in another repository. No call graph, SQL query or HTTP
+link spans that gap.
+
+\`\`\`
+strata lineage <table>     # source -> topic -> consumer -> warehouse table
+strata pipeline            # every topic and warehouse sink found
+\`\`\`
+
+A change-data-capture topic carries its source table in its NAME, which is the only place that
+relationship is recorded. If \`lineage\` returns nothing for a table you know is loaded, check
+\`patterns.cdcTopic\` in graph.yml — without it no topic can be decoded.
+
+## What this cannot see
+
+- A connector configured outside these repositories — a managed Debezium, a ClickPipe, an
+  ETL tool. Its topics exist, but nothing in any codebase names them.
+- A URL or topic assembled at runtime from values no static pass can read.
+
+So an empty answer means "no code here describes this path", never "nothing loads this table".
+Say which, and say what was searched.
+      `,
+    ),
+    skill(
       "service-api-impact",
       `Find which services call an HTTP endpoint, and how ${org}'s services connect to each ` +
       `other. Use BEFORE changing or removing any API route, when tracing a flow that crosses ` +

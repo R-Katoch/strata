@@ -74,13 +74,21 @@ Three things, and the third is the one usually missing.
    "nothing found — and here is why that may be wrong", never as proof of absence. That specific
    mistake is why this exists.
 
-## Three layers
+## Four layers
 
 **Data** — which tables and columns each repo reads and writes, parsed from SQL and ORM calls.
 **Symbols** — functions, methods, classes, calls and imports, from the real TypeScript compiler
 AST rather than a regex, so a name inside a string is not mistaken for a call.
 **API** — the HTTP routes each service serves (Hapi, NestJS, Express, FastAPI, Flask), the calls
 each service makes, and which calls reach which service.
+**Pipeline** — Kafka topics produced and consumed, the warehouse tables they land in, and the
+source table a change-data-capture topic mirrors. This is how "where does this data come from"
+becomes answerable.
+
+The data layer covers **Mongo as well as SQL**: `this.orderModel.findOne({ reference_id })` is a
+fact about the `order` collection and its fields, indexed beside the SQL ones so one question
+covers both. Model names normalise (`orderModel`, `OrderEntity` → `order`) so the same
+collection named two ways in two repositories is one entity.
 
 They are joined: every data fact is attributed to the function containing it. That is the
 difference between an answer you can act on and one you have to go and investigate —
@@ -103,6 +111,8 @@ strata touches orders.status                       # which FUNCTIONS touch it, w
 strata services                                    # which services call which, over HTTP
 strata endpoint /v2.0-internal/address             # who calls one route, and what serves it
 strata endpoints --repo payout-service             # a service's whole API surface
+strata lineage rider_shifts                        # source -> topic -> consumer -> warehouse
+strata pipeline                                    # every topic and warehouse sink
 strata status                                      # what is indexed, and how stale
 ```
 
@@ -156,10 +166,11 @@ index** so every repo and table named in them exists and every command can be ru
 | `data-impact` | before editing, renaming or dropping a table or column |
 | `symbol-impact` | before changing a function signature or deleting a function |
 | `service-api-impact` | before changing or removing an HTTP route |
+| `data-lineage` | where a table's rows come from, or what feeds the warehouse |
 | `ticket-graph` | working on a branch that touches database access |
 | `cross-repo-search` | a search in one repository came up empty |
 
-The MCP server exposes ten tools shaped as questions rather than a query language — an agent
+The MCP server exposes eleven tools shaped as questions rather than a query language — an agent
 handed nodes and edges spends its first turns learning the schema, and a wrong guess looks
 exactly like a real result. Freshness and blind spots are in the **text** of every reply, not in
 a field a caller has to think to read.
@@ -247,9 +258,12 @@ half-right call graph is worse than none.
 - **Resolve bare columns in multi-table statements.** `SELECT rider_id FROM a JOIN b` is
   genuinely ambiguous without the schema; those are recorded as gaps rather than guesses.
   Reading the database catalog resolves them, and is what the `.env` datastore entries are for.
-- **Map workflows that branch on a configuration value** — an order routing differently when
-  `smart_allocation` is on.
-- **Follow a trace across a Kafka hop.**
+- **Map workflows that branch on a configuration value.** The config collection itself is now
+  indexed — `strata touches smart_allocation_config` names the eight functions that read it —
+  but which PATH each value selects is not modelled.
+- **Resolve a call through an injected client.** `this.alertClient.raise(...)` records the bare
+  name `raise`, which several repos define, so it stays unresolved. Using the import graph and
+  declared types would fix most of the ambiguous call sites.
 
 Each is a planned phase, not an oversight. Nothing in the index is invented to cover them.
 

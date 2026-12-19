@@ -1,0 +1,266 @@
+import ts from "typescript";
+import { extOf } from "./symbols.js";
+
+/**
+ * The pipeline layer: Kafka topics, and where a stream lands.
+ *
+ * This is the hop that makes "how does data get into the warehouse" answerable. Every other
+ * layer stops at a process boundary — a SQL fact ends at the query, a call edge ends at the
+ * repository, an HTTP link needs a path to match. A change-data-capture pipeline crosses all
+ * three and leaves no trace any of them can see: a row is written to Postgres by one service,
+ * picked up by a connector nobody's code mentions, and inserted into ClickHouse by a consumer
+ * in a different language in a different repository.
+ *
+ * Three facts are extracted:
+ *
+ *   TOPIC   a Kafka topic this code produces to or consumes from.
+ *   SINK    a warehouse table this code writes into, with the engine.
+ *   SOURCE  for a change-data-capture topic, the database table it mirrors — decoded from the
+ *           topic NAME, which is the only place that relationship is written down.
+ *
+ * The decode is configuration, not a guess: `patterns.cdcTopic` in `graph.yml` gives the
+ * template (`{server}.{schema}.{table}` for Debezium's default). An organisation that names
+ * its topics differently says so there, and one that has no CDC leaves it out and loses
+ * nothing else.
+ */
+
+export type StreamRole = "produces" | "consumes";
+
+export interface Topic {
+  repo: string;
+  ref: string;
+  topic: string;
+  role: StreamRole;
+  file: string;
+  line: number;
+  /** The enclosing function, when one was identified. */
+  caller?: string;
+  /** Decoded from a change-data-capture topic name. */
+  source?: { server: string; schema: string; table: string };
+}
+
+export interface Sink {
+  repo: string;
+  ref: string;
+  /** clickhouse | postgres | mysql | bigquery | unknown */
+  engine: string;
+  /** `pidge_dwh.rider_shifts` — as written, including the database prefix. */
+  target: string;
+  file: string;
+  line: number;
+}
+
+export interface PipelineExtract {
+  topics: Topic[];
+  sinks: Sink[];
+}
+
+/**
+ * Decode a change-data-capture topic name into the table it mirrors.
+ *
+ * `dev.public.rider_shifts` with the template `{server}.{schema}.{table}` gives
+ * server `dev`, schema `public`, table `rider_shifts` — which is the link between a Postgres
+ * table and the ClickHouse table fed from it, and it exists nowhere else in any codebase.
+ */
+export function decodeCdcTopic(
+  topic: string, template: string,
+): { server: string; schema: string; table: string } | null {
+  if (!template) return null;
+  const parts = template.split(".");
+  const got = topic.split(".");
+  if (parts.length !== got.length) return null;
+  const out: Record<string, string> = {};
+  for (let i = 0; i < parts.length; i++) {
+    const key = /^\{(\w+)\}$/.exec(parts[i] ?? "")?.[1];
+    if (key) out[key] = got[i] ?? "";
+    // A literal segment in the template must match exactly, or this is not that kind of topic.
+    else if (parts[i] !== got[i]) return null;
+  }
+  if (!out.table) return null;
+  return { server: out.server ?? "", schema: out.schema ?? "", table: out.table };
+}
+
+const SINK_ENGINES: Array<[RegExp, string]> = [
+  [/clickhouse/i, "clickhouse"],
+  [/postgres|postgresql|jdbc:postgres/i, "postgres"],
+  [/mysql|mariadb/i, "mysql"],
+  [/bigquery/i, "bigquery"],
+  [/snowflake/i, "snowflake"],
+];
+
+function engineFrom(context: string): string {
+  for (const [re, name] of SINK_ENGINES) if (re.test(context)) return name;
+  return "unknown";
+}
+
+export function extractPipeline(
+  repo: string, ref: string, file: string, src: string, cdcTemplate = "",
+): PipelineExtract {
+  const ext = extOf(file);
+  if (ext === ".py") return pythonPipeline(repo, ref, file, src, cdcTemplate);
+  if ([".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"].includes(ext)) {
+    return tsPipeline(repo, ref, file, src, cdcTemplate);
+  }
+  return { topics: [], sinks: [] };
+}
+
+/**
+ * Python consumers — the shape the warehouse pipeline is written in here.
+ *
+ * Topic names arrive through `os.getenv("KAFKA_TOPIC", "dev.public.rider_shifts")`, and the
+ * DEFAULT is the real name: it is what runs unless an environment overrides it, and it is the
+ * only version of the name present in the repository.
+ */
+function pythonPipeline(
+  repo: string, ref: string, file: string, src: string, cdcTemplate: string,
+): PipelineExtract {
+  const topics: Topic[] = [];
+  const sinks: Sink[] = [];
+  const lines = src.split("\n");
+
+  /** Variable → literal, so `KafkaConsumer(kafka_topic)` resolves to the name. */
+  const vars = new Map<string, string>();
+  lines.forEach((line) => {
+    const env = /^\s*([a-z_][a-z0-9_]*)\s*=\s*os\.(?:getenv|environ\.get)\s*\(\s*["'][^"']+["']\s*,\s*["']([^"']+)["']/i.exec(line);
+    if (env?.[1] && env[2]) { vars.set(env[1], env[2]); return; }
+    const lit = /^\s*([a-z_][a-z0-9_]*)\s*=\s*["']([^"'\s]+)["']\s*$/i.exec(line);
+    if (lit?.[1] && lit[2]) vars.set(lit[1], lit[2]);
+  });
+
+  /**
+   * A quoted literal, or a variable whose literal value was seen. Nothing else.
+   *
+   * Returning the variable NAME when it cannot be resolved puts `kafka_topic` into the graph
+   * as if it were a topic — a name that exists in no broker and matches no source table.
+   * An unreadable topic is better recorded as absent than as a fiction.
+   */
+  const resolve = (raw: string): string => {
+    const t = raw.trim();
+    const quoted = /^["']([^"']+)["']$/.exec(t);
+    if (quoted?.[1]) return quoted[1];
+    return vars.get(t) ?? "";
+  };
+
+  lines.forEach((line, i) => {
+    const ln = i + 1;
+
+    // KafkaConsumer(topic, ...) / consumer.subscribe([topic])
+    const cons = /\bKafkaConsumer\s*\(\s*([^,)]+)/.exec(line) ?? /\.subscribe\s*\(\s*\[?\s*([^,\])]+)/.exec(line);
+    if (cons?.[1]) {
+      const topic = resolve(cons[1]);
+      if (topic && !/^[A-Z_]+$/.test(topic)) {
+        const decoded = decodeCdcTopic(topic, cdcTemplate);
+        topics.push({ repo, ref, topic, role: "consumes", file, line: ln, ...(decoded ? { source: decoded } : {}) });
+      }
+    }
+
+    // KafkaProducer(...).send("topic", ...) / producer.send(topic, ...)
+    const prod = /\bproducer\.send\s*\(\s*([^,)]+)/i.exec(line);
+    if (prod?.[1]) {
+      const topic = resolve(prod[1]);
+      if (topic && !/^[A-Z_]+$/.test(topic)) {
+        const decoded = decodeCdcTopic(topic, cdcTemplate);
+        topics.push({ repo, ref, topic, role: "produces", file, line: ln, ...(decoded ? { source: decoded } : {}) });
+      }
+    }
+
+    // Spark JDBC sink: .option("dbtable", "pidge_dwh.rider_shifts")
+    const dbtable = /\.option\s*\(\s*["']dbtable["']\s*,\s*["']([^"']+)["']/i.exec(line);
+    if (dbtable?.[1]) {
+      // The engine comes from the connection URL, which is elsewhere in the file.
+      sinks.push({ repo, ref, engine: engineFrom(src), target: dbtable[1], file, line: ln });
+    }
+
+    // A table name passed to a write helper: write_to_clickhouse(df, conn, "pidge_dwh.x")
+    const helper = /write_to_(\w+)\s*\([^)]*["']([a-z_][\w]*\.[\w]+)["']/i.exec(line);
+    if (helper?.[1] && helper[2]) {
+      sinks.push({ repo, ref, engine: engineFrom(helper[1]), target: helper[2], file, line: ln });
+    }
+
+    // Plain INSERT INTO against a warehouse, in a string.
+    const ins = /INSERT\s+INTO\s+([a-z_][\w]*(?:\.[\w]+)?)/i.exec(line);
+    if (ins?.[1] && /clickhouse|_dwh|warehouse/i.test(src)) {
+      sinks.push({ repo, ref, engine: engineFrom(src), target: ins[1], file, line: ln });
+    }
+  });
+
+  return { topics, sinks };
+}
+
+/** TypeScript producers and consumers — Nest microservices and the kafkajs client. */
+function tsPipeline(
+  repo: string, ref: string, file: string, src: string, cdcTemplate: string,
+): PipelineExtract {
+  if (!/kafka|@EventPattern|@MessagePattern|producer|consumer|emit\(/i.test(src)) {
+    return { topics: [], sinks: [] };
+  }
+  const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true);
+  const topics: Topic[] = [];
+  const sinks: Sink[] = [];
+  const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
+
+  /** `const TOPIC = 'x'` so a name declared once and used later still resolves. */
+  const consts = new Map<string, string>();
+
+  const literal = (n: ts.Node | undefined): string => {
+    if (!n) return "";
+    if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) return n.text;
+    if (ts.isIdentifier(n)) return consts.get(n.text) ?? "";
+    if (ts.isPropertyAccessExpression(n)) return consts.get(n.name.text) ?? "";
+    return "";
+  };
+
+  const add = (topic: string, role: StreamRole, node: ts.Node) => {
+    if (!topic || topic.length < 3) return;
+    const decoded = decodeCdcTopic(topic, cdcTemplate);
+    topics.push({
+      repo, ref, topic, role, file, line: lineOf(node.getStart(sf)),
+      ...(decoded ? { source: decoded } : {}),
+    });
+  };
+
+  const walk = (n: ts.Node): void => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer &&
+        (ts.isStringLiteral(n.initializer) || ts.isNoSubstitutionTemplateLiteral(n.initializer))) {
+      consts.set(n.name.text, n.initializer.text);
+    }
+
+    // `@EventPattern('topic')` / `@MessagePattern('topic')` — Nest consumers.
+    if (ts.canHaveDecorators(n)) {
+      for (const d of ts.getDecorators(n) ?? []) {
+        const e = d.expression;
+        if (!ts.isCallExpression(e) || !ts.isIdentifier(e.expression)) continue;
+        if (!/^(EventPattern|MessagePattern)$/.test(e.expression.text)) continue;
+        add(literal(e.arguments[0]), "consumes", d);
+      }
+    }
+
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+      const fn = n.expression.name.text;
+      const first = n.arguments[0];
+
+      // `consumer.subscribe({ topic: 'x' })` and `producer.send({ topic: 'x', ... })`
+      // `emit` is deliberately NOT here: it is an EventEmitter method on every Node object,
+      // and treating it as Kafka fills the graph with in-process event names ("CANCEL",
+      // "closed", "error") that no broker has ever heard of.
+      if ((fn === "subscribe" || fn === "send") && first) {
+        if (ts.isObjectLiteralExpression(first)) {
+          for (const p of first.properties) {
+            if (!ts.isPropertyAssignment(p) || !p.name) continue;
+            if (p.name.getText(sf).replace(/['"]/g, "") !== "topic") continue;
+            add(literal(p.initializer), fn === "subscribe" ? "consumes" : "produces", n);
+          }
+        } else {
+          const t = literal(first);
+          // A bare `send('x')` with no topic key is a different API; require a topic-shaped
+          // name rather than accepting any string that was passed first.
+          if (t && /[._-]/.test(t)) add(t, fn === "subscribe" ? "consumes" : "produces", n);
+        }
+      }
+    }
+    n.forEachChild(walk);
+  };
+
+  sf.forEachChild(walk);
+  return { topics, sinks };
+}

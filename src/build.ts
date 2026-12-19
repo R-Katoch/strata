@@ -7,6 +7,8 @@ import { extractSql, extractDefinitions } from "./extract.js";
 import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
 import { extractApi, linkCalls, type Endpoint, type Outbound, type Link } from "./api.js";
+import { extractMongo } from "./mongo.js";
+import { extractPipeline, type Topic, type Sink } from "./pipeline.js";
 
 /**
  * Building the index.
@@ -63,6 +65,10 @@ export interface SymbolGraph {
   links: Link[];
   /** Calls that reached nothing, with the reason. A hole stated is not a hole hidden. */
   unlinked: Array<{ call: Outbound; why: string }>;
+  /** Kafka topics produced to and consumed from. */
+  topics: Topic[];
+  /** Warehouse tables written into. */
+  sinks: Sink[];
 }
 
 export async function build(cfg: GraphConfig, opts: BuildOptions = {}): Promise<Index> {
@@ -76,6 +82,8 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
   let edges: Edge[] = [];
   const endpoints: Endpoint[] = [];
   const outbound: Outbound[] = [];
+  const topics: Topic[] = [];
+  const sinks: Sink[] = [];
   const coverage: SymbolGraph["coverage"] = {};
   const say = opts.onProgress ?? (() => {});
   const wanted = opts.only?.length ? new Set(opts.only) : null;
@@ -143,6 +151,25 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
           const api = extractApi(repo.name, ref, path, src);
           endpoints.push(...api.endpoints);
           outbound.push(...api.outbound);
+
+          const pipe = extractPipeline(repo.name, ref, path, src, cfg.patterns.cdcTopic ?? "");
+          topics.push(...pipe.topics);
+          sinks.push(...pipe.sinks);
+        }
+      }
+
+      // Mongo joins the data layer rather than forming a layer of its own: a collection is a
+      // table for every question anyone asks of it, and splitting them would mean every query
+      // had to be asked twice.
+      for (const m of extractMongo(src, path)) {
+        for (const ref of refs) {
+          ix.usages.push({
+            repo: repo.name, ref, table: m.table, column: m.column, kind: m.kind,
+            engine: "mongo",
+            ...(m.connection ? { connection: m.connection } : {}),
+            evidence: { repo: repo.name, path, line: m.line, text: m.evidence },
+          } satisfies Usage);
+          usages++;
         }
       }
 
@@ -208,7 +235,7 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
     index: ix,
     graph: {
       version: 1, builtAt: ix.builtAt, nodes, edges, coverage, calls,
-      endpoints, outbound, links, unlinked,
+      endpoints, outbound, links, unlinked, topics, sinks,
     },
   };
 }
