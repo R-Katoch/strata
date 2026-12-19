@@ -88,3 +88,41 @@ test("an invalid regex returns null rather than matching nothing silently", () =
   assert.equal(compileBranchPattern("dev_v[0-9"), null);
   assert.equal(compileBranchPattern("   "), null);
 });
+
+test("one branch per line of development — the most recent match", async () => {
+  // A versioned convention leaves its history behind: dev_v3 is live while dev_v2 and dev_v1
+  // still exist and still match `dev_v\d+`. Indexing all three answers about dead branches.
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { liveBranches } = await import("../src/forge.js");
+
+  const base = mkdtempSync(join(tmpdir(), "strata-br-"));
+  const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
+  const up = join(base, "up"), down = join(base, "down");
+  try {
+    execFileSync("git", ["init", "-q", "-b", "master", up], { env });
+    const commit = (branch: string, when: string) => {
+      execFileSync("git", ["-C", up, "checkout", "-q", "-B", branch], { env });
+      writeFileSync(join(up, "a.txt"), branch);
+      execFileSync("git", ["-C", up, "add", "-A"], { env });
+      execFileSync("git", ["-C", up, "commit", "-qm", branch],
+        { env: { ...env, GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when } });
+    };
+    commit("master", "2026-01-01T00:00:00Z");
+    commit("dev_v1", "2026-02-01T00:00:00Z");
+    commit("dev_v16", "2026-03-01T00:00:00Z");   // dead, but the highest number
+    commit("dev_v3", "2026-06-01T00:00:00Z");    // live, a lower number
+    execFileSync("git", ["clone", "-q", up, down], { env });
+
+    const picked = await liveBranches(down, "master", {
+      patterns: { production: "master|main", integration: "dev|develop|dev_v\\d+" },
+    });
+    const refs = picked.map((p) => p.ref);
+    assert.deepEqual(refs.sort(), ["dev_v3", "master"],
+      `expected the newest dev branch only, got ${refs.join(", ")}`);
+    // The version NUMBER must never be the signal: dev_v16 is higher and dead.
+    assert.ok(!refs.includes("dev_v16"), "picked the highest version number instead of the newest commit");
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});

@@ -254,14 +254,6 @@ export async function liveBranches(
   dir: string, defaultBranch: string,
   opts: { max?: number; withinDays?: number; patterns?: { production?: string; integration?: string } } = {},
 ): Promise<Array<{ ref: string; updatedAt: string }>> {
-  // An organisation's own patterns replace the built-in heuristic entirely when supplied.
-  // Mixing them would reintroduce the guesses the patterns exist to remove.
-  const supplied = [opts.patterns?.production, opts.patterns?.integration]
-    .filter((x): x is string => !!x && !!x.trim())
-    .map(compileBranchPattern)
-    .filter((x): x is RegExp => !!x);
-  const accept = (ref: string): boolean =>
-    supplied.length ? supplied.some((re) => re.test(ref)) : isIntegrationBranch(ref);
   // `%(refname)` not `%(refname:short)`: git shortens `refs/remotes/origin/HEAD` to just
   // `origin`, which then survives the prefix strip and enters the config as a branch named
   // "origin" that resolves to nothing.
@@ -269,28 +261,62 @@ export async function liveBranches(
     "for-each-ref", "--sort=-committerdate",
     "--format=%(committerdate:iso-strict)%09%(refname)", "refs/remotes/origin",
   ]);
-  const cutoff = opts.withinDays ? Date.now() - opts.withinDays * 86_400_000 : 0;
-  const rows: Array<{ ref: string; updatedAt: string }> = [];
+
+  const all: Array<{ ref: string; updatedAt: string }> = [];
   for (const line of raw.split("\n")) {
     const [date, name] = line.split("\t");
     if (!date || !name) continue;
     if (name.endsWith("/HEAD")) continue;
     const ref = name.replace(/^refs\/remotes\/origin\//, "");
     if (!ref || ref === "HEAD") continue;
-    if (cutoff && Date.parse(date) < cutoff && ref !== defaultBranch) continue;
-    // Feature branches are excluded here rather than filtered later, so the recency ordering
-    // below ranks integration branches against each other instead of against this week's work.
-    if (!accept(ref) && ref !== defaultBranch) continue;
-    rows.push({ ref, updatedAt: date });
+    all.push({ ref, updatedAt: date });
   }
+  // `for-each-ref --sort=-committerdate` already returns newest first; relied on below.
+
+  const prod = compileBranchPattern(opts.patterns?.production ?? "");
+  const integ = compileBranchPattern(opts.patterns?.integration ?? "");
+
+  if (prod || integ) {
+    /**
+     * ONE branch per line of development — the most recent that matches.
+     *
+     * A versioned convention leaves its history behind: `dev_v3` is live while `dev_v2` and
+     * `dev_v1` still exist and still match `dev_v\d+`. Indexing all of them answers questions
+     * about branches nobody has deployed for a year, and worse, mixes them with the live one
+     * so a reader cannot tell which answer is current. The most recent commit is the only
+     * signal that holds across conventions — and it is why the version NUMBER is never used:
+     * in this estate one repo's `dev_v16` has been dead since June while its `dev_v1` runs.
+     */
+    const picked: Array<{ ref: string; updatedAt: string }> = [];
+    const take = (re: RegExp | null) => {
+      if (!re) return;
+      const hit = all.find((b) => re.test(b.ref));
+      if (hit && !picked.some((p) => p.ref === hit.ref)) picked.push(hit);
+    };
+    take(prod);
+    take(integ);
+
+    // The declared default is kept even when it matches neither, because a repo whose
+    // production branch is named something nobody anticipated is still better indexed than
+    // not indexed at all.
+    if (defaultBranch && !picked.some((p) => p.ref === defaultBranch)) {
+      const d = all.find((b) => b.ref === defaultBranch);
+      if (d) picked.push(d);
+    }
+    return picked;
+  }
+
+  // No patterns supplied: fall back to the built-in heuristic, newest first.
+  const cutoff = opts.withinDays ? Date.now() - opts.withinDays * 86_400_000 : 0;
+  const rows = all.filter((b) => {
+    if (cutoff && Date.parse(b.updatedAt) < cutoff && b.ref !== defaultBranch) return false;
+    return isIntegrationBranch(b.ref) || b.ref === defaultBranch;
+  });
+
   const max = opts.max ?? 4;
-  // The window PRIORITISES recent branches; it must never starve the result. A repo whose last
-  // activity predates the window would otherwise come back with nothing but its declared
-  // default — and a declared default is not always the branch with the code (see below).
-  const pool = rows.length ? rows : [];
-  const picked = pool.slice(0, max);
+  const picked = rows.slice(0, max);
   if (defaultBranch && !picked.some((r) => r.ref === defaultBranch)) {
-    const d = pool.find((r) => r.ref === defaultBranch);
+    const d = rows.find((r) => r.ref === defaultBranch) ?? all.find((r) => r.ref === defaultBranch);
     picked.unshift(d ?? { ref: defaultBranch, updatedAt: "" });
   }
   return picked;

@@ -246,6 +246,29 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
     }
     if (!chosen.length) throw new Error("nothing selected");
 
+    // Clone anything chosen that is not on disk. Without this, a forge-driven init can only
+    // ever index what somebody happened to clone already — which is the blind spot that makes
+    // cross-repo questions wrong in the first place.
+    const targets: DiscoverTarget[] = [];
+    const picked: InitState["repos"] = [];
+    say();
+    // Clone FIRST, every repo, before any branch question is asked. The pattern prompt shows
+    // which branch it would pick, and that preview is the whole reason the prompt exists — on
+    // a forge run nothing is on disk yet, so asking first makes it preview against nothing.
+    const ready: typeof chosen = [];
+    for (const r of chosen) {
+      const dir = r.path ?? join(st.root, r.name);
+      if (!existsSync(join(dir, ".git"))) {
+        if (!r.cloneUrl) { say(`  ${r.name}: not on disk and no clone URL — skipped`); continue; }
+        process.stdout.write(`  cloning ${r.name}… `);
+        const c = await clone(r.cloneUrl, dir);
+        say(c.ok ? "done" : `failed (${c.why}) — skipped`);
+        if (!c.ok) continue;
+      }
+      ready.push(r);
+    }
+    if (!ready.length) throw new Error("no repository could be read");
+
     // Ask how this organisation names its branches, BEFORE resolving any.
     //
     // Asked once for the whole estate rather than per repo, and asked with a preview, because
@@ -253,14 +276,13 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
     // matches turns a silent misconfiguration into an obvious one, at the only moment it is
     // cheap to fix.
     if (!st.branchPatterns) {
-      const sample = chosen[0];
-      let sampleRefs: string[] = [];
+      // Preview against a repo that is already on disk — on a forge run nothing is cloned yet,
+      // so the first CLONED repo is the only one whose branches can be read.
+      const sample = ready.find((r) => existsSync(join(r.path ?? join(st!.root, r.name), ".git")));
+      let sampleRefs: Array<{ ref: string; updatedAt: string }> = [];
       if (sample) {
         const dir = sample.path ?? join(st.root, sample.name);
-        if (existsSync(join(dir, ".git"))) {
-          sampleRefs = (await liveBranches(dir, sample.defaultBranch, { max: 400, withinDays: 0 }))
-            .map((b) => b.ref);
-        }
+        sampleRefs = await liveBranches(dir, sample.defaultBranch, { max: 400, withinDays: 0 });
       }
 
       const askPattern = async (label: string, fallback: string): Promise<string> => {
@@ -270,10 +292,18 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
           const re = compileBranchPattern(answer);
           if (!re) { say(`  "${answer}" is not a valid regular expression — try again.`); continue; }
           if (sampleRefs.length) {
-            const hits = sampleRefs.filter((r) => re.test(r));
-            say(hits.length
-              ? `  matches in ${sample!.name}: ${hits.slice(0, 8).join(", ")}${hits.length > 8 ? ` (+${hits.length - 8})` : ""}`
-              : `  matches NOTHING in ${sample!.name}. That is allowed, but check it is what you meant.`);
+            const hits = sampleRefs.filter((b) => re.test(b.ref));
+            if (!hits.length) {
+              say(`  matches NOTHING in ${sample!.name}. That is allowed, but check it is what you meant.`);
+            } else {
+              // The CHOSEN branch is stated, not just the matches. Only one is indexed per
+              // line of development, and which one is the decision being confirmed here.
+              const chosenRef = hits[0]!;
+              say(`  ${sample!.name}: will index ${chosenRef.ref} (${chosenRef.updatedAt.slice(0, 10)})` +
+                (hits.length > 1
+                  ? ` — most recent of ${hits.length}; ignoring ${hits.slice(1, 4).map((h) => h.ref).join(", ")}`
+                  : ""));
+            }
           }
           return answer;
         }
@@ -287,21 +317,8 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
       saveState(cfgPath, st);
     }
 
-    // Clone anything chosen that is not on disk. Without this, a forge-driven init can only
-    // ever index what somebody happened to clone already — which is the blind spot that makes
-    // cross-repo questions wrong in the first place.
-    const targets: DiscoverTarget[] = [];
-    const picked: InitState["repos"] = [];
-    say();
-    for (const r of chosen) {
+    for (const r of ready) {
       const dir = r.path ?? join(st.root, r.name);
-      if (!existsSync(join(dir, ".git"))) {
-        if (!r.cloneUrl) { say(`  ${r.name}: not on disk and no clone URL — skipped`); continue; }
-        process.stdout.write(`  cloning ${r.name}… `);
-        const c = await clone(r.cloneUrl, dir);
-        say(c.ok ? "done" : `failed (${c.why}) — skipped`);
-        if (!c.ok) continue;
-      }
       // The forge's declared default is a claim, not a fact — check it before trusting it.
       const suspect = await suspectDefault(dir, r.defaultBranch);
       const defaultBranch = suspect ? suspect.better : r.defaultBranch;
