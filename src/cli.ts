@@ -215,7 +215,8 @@ async function main(): Promise<number> {
         .map(([ext, c]) => `${ext} ${c.parsed}/${c.files}`).join(", ");
       const c = graph.calls;
       console.error(`${graph.nodes.length} symbols · ${graph.edges.length} edges · parsed ${cov}`);
-      console.error(`calls: ${c.resolved} resolved, ${c.ambiguous} ambiguous (a real blind spot), ` +
+      console.error(`calls: ${c.resolved} resolved (${c.crossRepo} across repos), ` +
+        `${c.ambiguous} ambiguous (a real blind spot), ` +
         `${c.external} external (libraries and builtins — expected)`);
     }
     console.error(

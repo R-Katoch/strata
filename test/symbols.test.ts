@@ -207,3 +207,52 @@ test("a function assigned as an object property is a function", () => {
   assert.ok(sqlLine >= fulfill.line && sqlLine <= fulfill.endLine,
     `the query at line ${sqlLine} falls outside fulfill() (${fulfill.line}-${fulfill.endLine})`);
 });
+
+test("a call through an injected client resolves to the class it was imported from", () => {
+  // `this.alertClient.raise(...)` recorded the bare name `raise`, which five repositories
+  // define, so it resolved to none of them and the cross-repo edge was lost entirely.
+  // The declared type qualifies it; the import decides WHICH class when the name is shared.
+  const alerts = extractSymbols("alerts", "master", "/r", "libs/alert-client/src/client.ts",
+    "export class AlertClient { async raise(c: unknown) { return 1; } }\n");
+  const trace = extractSymbols("trace_backend", "master", "/r", "libs/alert/src/alert.client.ts",
+    "export class AlertClient { async raise(c: unknown) { return 2; } }\n");
+  const caller = extractSymbols("dd-int", "master", "/r", "svc.ts", [
+    "import { AlertClient } from '@pidge/alert-client';",
+    "export class S {",
+    "  constructor(private readonly alertClient: AlertClient) {}",
+    "  async go() { return this.alertClient.raise({}); }",
+    "}",
+  ].join("\n"));
+
+  const edge = caller.edges.find((e) => e.kind === "calls" && e.raw === "AlertClient.raise");
+  assert.ok(edge, "the call was not qualified with the receiver's declared type");
+  assert.equal(edge.via, "@pidge/alert-client", "the import specifier was not recorded");
+
+  const r = resolveEdges([...alerts.nodes, ...trace.nodes, ...caller.nodes],
+                         [...alerts.edges, ...trace.edges, ...caller.edges]);
+  const hit = r.edges.find((e) => e.raw === "AlertClient.raise" && e.to);
+  assert.ok(hit, "a qualified cross-repo call stayed unresolved");
+  assert.ok(hit.to.startsWith("alerts:"), `resolved to the wrong class: ${hit.to}`);
+  assert.equal(r.crossRepo, 1, "the edge was not counted as crossing a repository");
+});
+
+test("a bare name is never resolved across repositories", () => {
+  // `handler` means nothing across repos; matching it globally would invent edges wholesale.
+  const a = extractSymbols("repo-a", "master", "/r", "a.ts", "export function handler() {}\n");
+  const b = extractSymbols("repo-b", "master", "/r", "b.ts",
+    "export function go() { return handler(); }\n");
+  const r = resolveEdges([...a.nodes, ...b.nodes], [...a.edges, ...b.edges]);
+  assert.equal(r.crossRepo, 0, "a bare name was matched across repositories");
+  assert.ok(!r.edges.some((e) => e.raw === "handler" && e.to), "invented a cross-repo edge");
+});
+
+test("an ambiguous qualified name with no import stays unresolved", () => {
+  const a = extractSymbols("repo-a", "master", "/r", "x/a.ts", "export class C { go() {} }\n");
+  const b = extractSymbols("repo-b", "master", "/r", "y/b.ts", "export class C { go() {} }\n");
+  const caller = extractSymbols("repo-c", "master", "/r", "c.ts",
+    "export class S { constructor(private c: C) {} run() { return this.c.go(); } }\n");
+  const r = resolveEdges([...a.nodes, ...b.nodes, ...caller.nodes],
+                         [...a.edges, ...b.edges, ...caller.edges]);
+  assert.ok(!r.edges.some((e) => e.raw === "C.go" && e.to), "picked one of two equal candidates");
+  assert.ok(r.ambiguous >= 1, "the ambiguity was not counted");
+});

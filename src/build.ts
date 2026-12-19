@@ -56,7 +56,7 @@ export interface SymbolGraph {
   /** Per-language file counts, so a repo that parsed nothing says so instead of looking fine. */
   coverage: Record<string, { files: number; parsed: number; calls: number }>;
   /** Call sites by how they resolved. Never guessed — see `resolveEdges`. */
-  calls: { resolved: number; ambiguous: number; external: number };
+  calls: { resolved: number; ambiguous: number; external: number; crossRepo: number };
   /** Routes each service serves. */
   endpoints: Endpoint[];
   /** HTTP calls each service makes. */
@@ -219,11 +219,11 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
     }
   }
 
-  let calls = { resolved: 0, ambiguous: 0, external: 0 };
+  let calls = { resolved: 0, ambiguous: 0, external: 0, crossRepo: 0 };
   if (wantSymbols) {
     const r = resolveEdges(nodes, edges);
     edges = r.edges;
-    calls = { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external };
+    calls = { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external, crossRepo: r.crossRepo };
     linkUsages(ix, nodes);
   }
 

@@ -319,7 +319,7 @@ export function applyTicketGraph(base: SymbolGraph, tg: TicketGraph): SymbolGrap
     ...base,
     nodes,
     edges: r.edges,
-    calls: { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external },
+    calls: { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external, crossRepo: r.crossRepo },
   };
 }
 

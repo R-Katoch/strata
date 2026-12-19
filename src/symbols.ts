@@ -52,6 +52,14 @@ export interface Edge {
   ref: string;
   /** Unresolved targets keep their raw text, so a later pass can still match them. */
   raw?: string;
+  /**
+   * The module the receiver's type was imported from — `@pidge/alert-client`.
+   *
+   * This is the evidence that decides WHICH definition a call reaches when a class name is
+   * used in more than one repository. `AlertClient` is declared in two repos here; only the
+   * import says which one this file means.
+   */
+  via?: string;
 }
 
 export interface Extracted {
@@ -86,6 +94,66 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
   const nodes: SymbolNode[] = [];
   const edges: Edge[] = [];
   const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
+
+  /**
+   * What type is each name in this file?
+   *
+   * Without it, `this.alertClient.raise(...)` records a call to the bare name `raise`, which
+   * five repositories here define — so it resolves to none of them and the edge is lost. With
+   * it, the call records `AlertClient.raise`, which exactly one class defines, and the edge
+   * crosses the repository boundary to where that class actually lives.
+   *
+   * This is the single largest source of unresolved calls in a dependency-injected codebase,
+   * because every service reaches its collaborators through a constructor-injected field.
+   *
+   * Only DECLARED types are used — an annotation someone wrote, or a `new X()`. Nothing is
+   * inferred, so a name whose type is genuinely unknown stays unresolved rather than guessed.
+   */
+  const typeOf = new Map<string, string>();
+
+  /** Imported type name → the module it came from. The disambiguator for a shared class name. */
+  const importedFrom = new Map<string, string>();
+
+  /** The named type of an annotation, when it is a plain reference. */
+  const typeName = (t: ts.TypeNode | undefined): string => {
+    if (!t) return "";
+    if (ts.isTypeReferenceNode(t)) {
+      const n = t.typeName;
+      return ts.isIdentifier(n) ? n.text : n.right.text;
+    }
+    // `Model<Order>` and `Promise<X>` carry their meaning in the argument, but a call on them
+    // is a call on the wrapper, so the wrapper is the right answer here.
+    return "";
+  };
+
+  const noteType = (name: string, t: ts.TypeNode | undefined, init?: ts.Expression): void => {
+    if (!name) return;
+    const declared = typeName(t);
+    if (declared) { typeOf.set(name, declared); return; }
+    if (init && ts.isNewExpression(init) && ts.isIdentifier(init.expression)) {
+      typeOf.set(name, init.expression.text);
+    }
+  };
+
+  // Collect types first, so a call earlier in the file than its declaration still resolves.
+  const collectTypes = (n: ts.Node): void => {
+    if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
+      const spec = n.moduleSpecifier.text;
+      const named = n.importClause?.namedBindings;
+      if (named && ts.isNamedImports(named)) {
+        for (const el of named.elements) importedFrom.set(el.name.text, spec);
+      }
+      if (n.importClause?.name) importedFrom.set(n.importClause.name.text, spec);
+    }
+    // `constructor(private readonly alertClient: AlertClient)` — the NestJS shape.
+    if (ts.isParameter(n) && ts.isIdentifier(n.name)) noteType(n.name.text, n.type, n.initializer);
+    // `private alertClient: AlertClient;`
+    if (ts.isPropertyDeclaration(n) && ts.isIdentifier(n.name)) noteType(n.name.text, n.type, n.initializer);
+    // `const client: AlertClient = …` / `const client = new AlertClient()`
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) noteType(n.name.text, n.type, n.initializer);
+    n.forEachChild(collectTypes);
+  };
+  collectTypes(sf);
 
   /** Declarations in scope, innermost last — a call is attributed to the one enclosing it. */
   const scope: string[] = [];
@@ -195,10 +263,27 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
       const from = self();
       if (from) {
         const e = n.expression;
-        // `a.b()` is attributed to `b`, which is what a reader means by "who calls b".
-        const name = ts.isPropertyAccessExpression(e) ? e.name.text
-          : ts.isIdentifier(e) ? e.text : "";
-        if (name) edges.push({ from, to: "", kind: "calls", repo, ref, raw: name });
+        if (ts.isPropertyAccessExpression(e)) {
+          const method = e.name.text;
+          // Qualify the call with the receiver's declared type when it is known:
+          // `this.alertClient.raise` becomes `AlertClient.raise`, which one class defines,
+          // instead of `raise`, which five repositories define.
+          const recv = e.expression;
+          let holder = "";
+          if (ts.isPropertyAccessExpression(recv) && recv.expression.kind === ts.SyntaxKind.ThisKeyword) {
+            holder = typeOf.get(recv.name.text) ?? "";
+          } else if (ts.isIdentifier(recv)) {
+            holder = typeOf.get(recv.text) ?? "";
+          }
+          const via = holder ? importedFrom.get(holder) : undefined;
+          edges.push({
+            from, to: "", kind: "calls", repo, ref,
+            raw: holder ? `${holder}.${method}` : method,
+            ...(via ? { via } : {}),
+          });
+        } else if (ts.isIdentifier(e)) {
+          edges.push({ from, to: "", kind: "calls", repo, ref, raw: e.text });
+        }
       }
     }
     n.forEachChild(walk);
@@ -282,6 +367,8 @@ export interface Resolution {
   ambiguous: number;
   /** No definition in scope at all: a library, a builtin, a runtime method. Expected. */
   external: number;
+  /** Resolved by a qualified name to a definition in ANOTHER repository. */
+  crossRepo: number;
 }
 
 export function resolveEdges(nodes: SymbolNode[], edges: Edge[]): Resolution {
@@ -301,13 +388,61 @@ export function resolveEdges(nodes: SymbolNode[], edges: Edge[]): Resolution {
   // a call to `console.log` has no target in the repo and never will, while a call to a name
   // defined in three places is a real hole in the blast radius. Reporting them together makes
   // an expected 85% look like a broken index.
-  let resolved = 0, ambiguous = 0, external = 0;
+  /**
+   * Qualified names, indexed across the WHOLE estate.
+   *
+   * `AlertClient.raise` names one class, and that class lives in whichever repository owns it
+   * — which is precisely the edge worth having, because it crosses a repository boundary that
+   * nothing else in the graph crosses. A bare name stays repo-scoped: `handler` means nothing
+   * across repositories and matching it globally would invent edges wholesale.
+   */
+  const qualified = new Map<string, Array<{ id: string; ref: string; site: string }>>();
+  for (const n of nodes) {
+    if (!n.name.includes(".")) continue;
+    const list = qualified.get(n.name);
+    const entry = { id: n.id, ref: n.ref, site: `${n.repo}/${n.path}` };
+    if (list) list.push(entry); else qualified.set(n.name, [entry]);
+  }
+
+  let resolved = 0, ambiguous = 0, external = 0, crossRepo = 0;
   const out = edges.map((e) => {
     if (e.to || !e.raw) return e;
+
     const hits = byScope.get(`${e.repo}|${e.ref}`)?.get(e.raw);
     if (hits?.length === 1) { resolved++; return { ...e, to: hits[0]! }; }
+
+    // Same-scope lookup failed or was ambiguous. A qualified name gets a second chance across
+    // the estate, but only when ONE definition site owns it — several sites means several
+    // answers, and the rule against guessing holds exactly as it does everywhere else.
+    if (e.raw.includes(".")) {
+      let all = qualified.get(e.raw) ?? [];
+
+      // Several definitions of the same class name: the IMPORT decides. A specifier's last
+      // segment (`@scope/alert-client` -> `alert-client`) is matched against the defining
+      // file's path, which is where a package of that name lives in a monorepo. Without this
+      // the choice would be a coin toss between two real classes.
+      if (all.length > 1 && e.via) {
+        const seg = e.via.replace(/^@[^/]+\//, "").replace(/^\.+\//, "").split("/")[0] ?? "";
+        if (seg.length > 2) {
+          const narrowed = all.filter((x) => x.site.toLowerCase().includes(seg.toLowerCase()));
+          if (narrowed.length) all = narrowed;
+        }
+      }
+
+      const sites = [...new Set(all.map((x) => x.site))];
+      if (sites.length === 1 && all.length) {
+        // Prefer the definition on the caller's own branch; fall back to any, since a library
+        // repo need not have a branch named the same as its consumer's.
+        const pick = all.find((x) => x.ref === e.ref) ?? all[0]!;
+        resolved++;
+        crossRepo++;
+        return { ...e, to: pick.id };
+      }
+      if (sites.length > 1) { ambiguous++; return e; }
+    }
+
     if (hits && hits.length > 1) ambiguous++; else external++;
     return e;
   });
-  return { edges: out, resolved, ambiguous, external };
+  return { edges: out, resolved, ambiguous, external, crossRepo };
 }

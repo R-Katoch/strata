@@ -238,6 +238,21 @@ Three things are counted and never guessed at:
 an organisational fact — the variable name is chosen by whoever wrote the deployment, and
 nothing in the calling code reveals which service responds.
 
+### Calls through injected clients
+
+`this.alertClient.raise(...)` used to record the bare name `raise`, which five repositories
+here define — so it resolved to none of them and the edge was lost. Two declarations fix it,
+and both are evidence rather than inference:
+
+- the **declared type** of the receiver (`private readonly alertClient: AlertClient`) qualifies
+  the call as `AlertClient.raise`;
+- the **import** (`from '@pidge/alert-client'`) decides which class that is when the name is
+  used in more than one repository — which it is here: `AlertClient` exists in two.
+
+A qualified name may then resolve ACROSS repositories, because a class lives in exactly one
+place and that edge is the one nothing else in the graph can see. A bare name never crosses a
+repository: `handler` means nothing outside its own codebase.
+
 ### Call resolution is reported honestly
 
 A call site resolves three ways and they are counted separately, because lumping them together
@@ -261,9 +276,8 @@ half-right call graph is worse than none.
 - **Map workflows that branch on a configuration value.** The config collection itself is now
   indexed — `strata touches smart_allocation_config` names the eight functions that read it —
   but which PATH each value selects is not modelled.
-- **Resolve a call through an injected client.** `this.alertClient.raise(...)` records the bare
-  name `raise`, which several repos define, so it stays unresolved. Using the import graph and
-  declared types would fix most of the ambiguous call sites.
+- **Resolve a call whose receiver has no declared type.** Plain JavaScript and `any` leave
+  nothing to qualify the call with, so those sites stay repo-scoped and often ambiguous.
 
 Each is a planned phase, not an oversight. Nothing in the index is invented to cover them.
 
