@@ -60,8 +60,16 @@ export interface RefState {
   ref: string;
   /** The commit indexed. */
   sha: string;
-  /** Where the remote was when last checked; "" if it was not asked. */
+  /** Where the remote was when last checked; "" if it was not asked or could not be reached. */
   remoteSha: string;
+  /**
+   * Whether the remote was ASKED at all.
+   *
+   * Without this, an offline build and a failed network call are the same empty string, and
+   * both get reported as "the remote was not reachable" — which tells the reader to check
+   * their network when the real answer is "you passed --offline, run it again without".
+   */
+  remoteChecked: boolean;
   /** Commits the remote is ahead; -1 when it could not be worked out. */
   behind: number;
   files: number;
@@ -113,7 +121,11 @@ export function staleness(ix: Index, repo: string, ref: string): string {
   if (!st) return `${repo}@${ref} is NOT indexed`;
   const at = st.sha.slice(0, 9);
   if (st.behind > 0) return `${repo}@${ref} indexed at ${at}, ${st.behind} commit(s) behind the remote`;
-  if (!st.remoteSha) return `${repo}@${ref} indexed at ${at} — the remote was not reachable, so currency is unverified`;
+  if (!st.remoteSha) {
+    return st.remoteChecked
+      ? `${repo}@${ref} indexed at ${at} — the remote could not be reached, so currency is unverified`
+      : `${repo}@${ref} indexed at ${at} — the remote was not checked (offline build); run \`strata build --fetch\``;
+  }
   // The remote moved to a commit this clone has never fetched. "Unknown distance" would read
   // as "we could not check"; the truth is the opposite — we checked, and it IS behind. The
   // number is unavailable only because the commits are not local. Saying so tells the reader

@@ -170,6 +170,7 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
       ix.refs.push({
         repo: repo.name, ref, sha,
         remoteSha: rs,
+        remoteChecked: !!opts.checkRemote,
         behind: rs ? await behindBy(dir, sha, rs) : -1,
         files: trees.get(ref)?.length ?? 0,
         indexedAt: new Date().toISOString(),
