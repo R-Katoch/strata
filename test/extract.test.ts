@@ -139,10 +139,10 @@ test("an interpolated table name does not make its alias the table", () => {
 test("a quoted literal is blanked without shifting the lines after it", () => {
   const src = [
     "const q = `",
-    "  SELECT a.x FROM t a",
-    "  WHERE a.label = 'multi word literal'",
-    "    AND a.y = 2",
+    "  SELECT ra.name FROM riders ra",
+    "  WHERE ra.label = 'multi word literal'",
+    "    AND ra.status = 2",
     "`;",
   ].join("\n");
-  assert.equal(extractSql(src).hits.find((h) => h.column === "y")?.line, 4);
+  assert.equal(extractSql(src).hits.find((h) => h.column === "status")?.line, 4);
 });

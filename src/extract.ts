@@ -500,12 +500,17 @@ export function extractSql(src: string): Extraction {
       // driver fills — reporting them as columns invents fields no table has.
       .replace(/[:@][A-Za-z_][A-Za-z0-9_]*|\$\d+/g, blank);
     const tables = tablesIn(sql, fileCtes);
-    if (!tables.length) continue;
-
     // SQL this extractor cannot be trusted on. Said plainly rather than half-read.
+    //
+    // Checked BEFORE abandoning a fragment with no resolvable table, because that is exactly
+    // the case this reports: when the ONLY table is interpolated there is nothing to resolve,
+    // and skipping first dropped the gap silently — the query vanished from the index with no
+    // trace, which is the one outcome this tool is built to prevent.
     if (/\b(from|join|into|update)\s+\$\{/i.test(frag.text)) {
       unsure.push({ line: frag.line, why: "the table name is interpolated at runtime", evidence: frag.text.trim().slice(0, 140) });
     }
+
+    if (!tables.length) continue;
 
     if (/\bselect\s+(?:distinct\s+)?\*/i.test(sql)) {
       for (const t of tables) {
