@@ -236,3 +236,22 @@ test("one source per engine per file, however the connector is spelled", () => {
   const out = extractPipeline("p", "develop", "x.py", src, CDC);
   assert.equal(out.sources.filter((s) => s.engine === "mongodb").length, 1);
 });
+
+test("change-data-capture naming is detected from evidence, not assumed", async () => {
+  const { looksLikeCdc } = await import("../src/pipeline.js");
+  const t = (topic: string) => ({ repo: "r", ref: "m", topic, role: "consumes" as const, file: "f", line: 1 });
+
+  // The shape: most topics have three dot-separated parts.
+  assert.ok(looksLikeCdc([t("dev.public.orders"), t("dev.public.riders"), t("dev.public.trips")]));
+
+  // Not a convention, just names. Guessing here would invent source tables for every topic.
+  assert.ok(!looksLikeCdc([t("notification"), t("unified_status"), t("rider_app_events")]));
+  // One dotted name among many proves nothing.
+  assert.ok(!looksLikeCdc([t("a.b.c"), t("notification"), t("orders"), t("alerts"), t("x")]));
+  // Too few to be a convention at all.
+  assert.ok(!looksLikeCdc([t("dev.public.orders"), t("dev.public.riders")]));
+  assert.ok(!looksLikeCdc([]));
+
+  // A different depth is a different convention and must not be read as Debezium.
+  assert.ok(!looksLikeCdc([t("a.b.c.d"), t("e.f.g.h"), t("i.j.k.l")]));
+});

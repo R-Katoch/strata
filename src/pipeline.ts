@@ -308,3 +308,26 @@ function tsPipeline(
   sf.forEachChild(walk);
   return { topics, sinks };
 }
+
+
+/**
+ * Does this estate's topic naming look like change-data-capture?
+ *
+ * Asked of the topics actually found, not of the reader. A new organisation has no reason to
+ * know that a `{server}.{schema}.{table}` template is what connects a warehouse table back to
+ * its source — and without it the lineage layer silently answers half the question: the sink
+ * is reported, the topic and the source table are not.
+ *
+ * Deliberately conservative. Three segments, lower-case, and enough of them to be a convention
+ * rather than a coincidence; a single three-part topic name proves nothing.
+ */
+export function looksLikeCdc(topics: Topic[]): boolean {
+  const names = [...new Set(topics.map((t) => t.topic))];
+  if (names.length < 3) return false;
+  const threePart = names.filter((n) => /^[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+$/i.test(n));
+  // A majority, and at least three. One service using dots is a style; most of them is a shape.
+  return threePart.length >= 3 && threePart.length * 2 >= names.length;
+}
+
+/** The Debezium default, which is what `looksLikeCdc` recognises. */
+export const DEBEZIUM_TEMPLATE = "{server}.{schema}.{table}";

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { resolve, dirname, join } from "node:path";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, readFileSync, writeFileSync } from "node:fs";
 import { loadConfig, findConfigWithSource, rememberConfig, type GraphConfig } from "./config.js";
 import { buildAll, saveIndex, saveGraph, loadIndex, loadGraph } from "./build.js";
 import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
@@ -12,6 +12,7 @@ import {
   saveTicket, loadTicket, listTickets, applyTicketGraph,
 } from "./overlay.js";
 import { emitSkills } from "./emit.js";
+import { looksLikeCdc, DEBEZIUM_TEMPLATE } from "./pipeline.js";
 import { readCatalog, saveCatalog, loadCatalog, envFor, envFile, LIMITS } from "./catalog.js";
 import { endpoints, serviceGraph, endpointCallers, didYouMean, lineage, pipelineSummary, streamGraph, branches } from "./query-api.js";
 
@@ -180,6 +181,24 @@ async function main(): Promise<number> {
     rememberConfig(configPath);
     console.log(`\n${ix.refs.length} branch(es) across ${new Set(ix.refs.map((r) => r.repo)).size} repo(s) · ` +
       `${ix.usages.length} usages · ${ix.gaps.length} gaps · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+
+    // The lineage layer needs to know how topics are named, and a new organisation has no
+    // reason to know that. Detected from the topics actually found rather than asked about,
+    // and stated plainly so it can be corrected.
+    if (!cfg.patterns.cdcTopic && looksLikeCdc(graph.topics)) {
+      const text = readFileSync(configPath, "utf8");
+      writeFileSync(configPath, text.replace(/^patterns:$/m,
+        `patterns:\n  # Detected: most topic names have three dot-separated parts, which is the\n` +
+        `  # change-data-capture shape. This is what links a warehouse table back to the source\n` +
+        `  # table it mirrors — the connection exists in no codebase, only in the topic name.\n` +
+        `  cdcTopic: "${DEBEZIUM_TEMPLATE}"`));
+      console.log(`\nTopic names look like change-data-capture — set cdcTopic in ${configPath}.`);
+      console.log(`Re-indexing so warehouse tables trace back to their source…`);
+      const again = await buildAll(loadConfig(configPath), { checkRemote: false });
+      saveIndex(loadConfig(configPath), again.index);
+      saveGraph(loadConfig(configPath), again.graph);
+      console.log(`  ${again.graph.topics.filter((t) => t.source).length} topic(s) now decode to a source table.`);
+    }
 
     const root = dirname(configPath);
     const out = emitSkills(cfg, ix, root, configPath);
