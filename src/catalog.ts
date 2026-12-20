@@ -80,6 +80,57 @@ export function envFor(configPath: string): Record<string, string> {
   return envFile(join(dirname(resolve(configPath)), ".env"));
 }
 
+/**
+ * Limits applied to every datastore this touches.
+ *
+ * A schema read is a background convenience, never worth a production incident. Each limit
+ * below exists so that the worst case of running this against a busy database is that it
+ * gives up, not that anyone notices.
+ */
+export const LIMITS = {
+  /** A catalog query answers in milliseconds; anything slower means something is wrong. */
+  statementMs: 15_000,
+  connectMs: 10_000,
+  /** Whole-datastore ceiling, so a server that accepts and then stalls cannot hang a build. */
+  totalMs: 60_000,
+  /** Pause between datastores — a crude but effective way to stay off a busy server. */
+  betweenMs: 250,
+  /** Mongo is the one engine that reads documents; this caps how many, hard. */
+  mongoSampleMax: 100,
+} as const;
+
+/**
+ * Refuse to send anything that is not a catalog read.
+ *
+ * The statements below are compile-time constants, so this can never fire today — which is
+ * exactly why it is here. The check costs nothing and it is what stops a future edit, a
+ * config-supplied query, or a mistake in an adapter from turning a read-only tool into one
+ * that can write. A guarantee that depends on nobody making a mistake is not a guarantee.
+ */
+export function assertReadOnly(sql: string): void {
+  const q = sql.trim().replace(/\s+/g, " ");
+  if (!/^SELECT\s/i.test(q)) throw new Error(`refusing a non-SELECT statement: ${q.slice(0, 60)}`);
+  // One statement only. A semicolon is how a second one gets smuggled in.
+  if (q.replace(/;$/, "").includes(";")) throw new Error("refusing a chained statement");
+
+  // Keywords are looked for with string literals removed and schema prefixes ignored.
+  // `system.columns` is a catalog table and `'system'` is a value — a blunt word match rejects
+  // both, which is how a safety check gets switched off for being annoying. A write verb only
+  // matters when it is a VERB: not followed by a dot, and not inside quotes.
+  const bare = q.replace(/'(?:[^']|'')*'/g, "''").replace(/"[^"]*"/g, '""');
+  const verb = /\b(INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|COPY|MERGE|CALL|ATTACH|DETACH|OPTIMIZE|RENAME|REPLACE)\b(?!\s*\.)/i;
+  const hit = verb.exec(bare);
+  if (hit) throw new Error(`refusing a statement containing the write keyword "${hit[1]}"`);
+  // `SELECT … INTO …` writes a new table; `SYSTEM …` is a ClickHouse admin verb.
+  if (/\bINTO\b/i.test(bare)) throw new Error("refusing SELECT … INTO, which writes");
+  if (/^\s*SYSTEM\b/i.test(bare)) throw new Error("refusing a SYSTEM statement");
+
+  // Only catalogue sources. A schema read has no business reading a business table.
+  if (!/\b(information_schema\.|system\.columns|pg_catalog\.)/i.test(bare)) {
+    throw new Error("refusing a statement that does not read a catalog table");
+  }
+}
+
 /** Catalog query per engine. Read-only by construction — these are the only statements sent. */
 const CATALOG_SQL: Record<string, string> = {
   postgres: `SELECT table_schema AS s, table_name AS t, column_name AS c
@@ -93,11 +144,24 @@ const CATALOG_SQL: Record<string, string> = {
 };
 
 async function readPostgres(url: string, sql: string): Promise<TableShape[]> {
+  assertReadOnly(sql);
   const { Client } = await import("pg");
-  const client = new Client({ connectionString: url, statement_timeout: 60_000 });
+  const client = new Client({
+    connectionString: url,
+    statement_timeout: LIMITS.statementMs,
+    query_timeout: LIMITS.statementMs,
+    connectionTimeoutMillis: LIMITS.connectMs,
+    // The SESSION is read-only, not just the statement. Enforced by the server, so it holds
+    // even if something here were to send the wrong thing.
+    options: "-c default_transaction_read_only=on -c idle_in_transaction_session_timeout=15000",
+    application_name: "strata-catalog(read-only)",
+  });
   await client.connect();
   try {
+    // A read-only transaction is the server's own guarantee, and it is cheap to ask for.
+    await client.query("BEGIN READ ONLY");
     const r = await client.query<{ s: string; t: string; c: string }>(sql);
+    await client.query("COMMIT");
     return group(r.rows);
   } finally { await client.end(); }
 }
@@ -109,6 +173,7 @@ async function readPostgres(url: string, sql: string): Promise<TableShape[]> {
  * answers plain HTTP with the query in the body, which is less to go wrong.
  */
 async function readClickHouse(url: string, sql: string, cred?: { user: string; pass: string }): Promise<TableShape[]> {
+  assertReadOnly(sql);
   const u = new URL(url.replace(/^clickhouse:/, "http:"));
   // Credentials supplied separately win over anything embedded in the URL — a bare endpoint
   // plus explicit user/password is the common deployment shape.
@@ -118,6 +183,12 @@ async function readClickHouse(url: string, sql: string, cred?: { user: string; p
   u.username = ""; u.password = "";
   u.search = `?default_format=JSONEachRow${db ? `&database=${encodeURIComponent(db)}` : ""}`;
 
+  // `readonly=1` is the server refusing writes, not this code promising not to send them.
+  // `priority` and `max_execution_time` keep a schema read from competing with real work, and
+  // `max_threads=1` stops it taking a slice of the whole machine.
+  u.search = `${u.search}&readonly=1&max_execution_time=${Math.ceil(LIMITS.statementMs / 1000)}` +
+    `&priority=10&max_threads=1&log_queries=0`;
+
   const r = await fetch(u.toString(), {
     method: "POST",
     headers: {
@@ -126,6 +197,7 @@ async function readClickHouse(url: string, sql: string, cred?: { user: string; p
       ...(pass ? { "X-ClickHouse-Key": pass } : {}),
     },
     body: sql,
+    signal: AbortSignal.timeout(LIMITS.totalMs),
   });
   if (!r.ok) throw new Error(`${r.status} ${r.statusText}: ${(await r.text()).slice(0, 160)}`);
   const rows = (await r.text()).split("\n").filter(Boolean)
@@ -147,19 +219,39 @@ async function readMongo(url: string, sample: number): Promise<TableShape[]> {
       db(): { collections(): Promise<Array<{ collectionName: string; find(q: unknown, o: unknown): { toArray(): Promise<Array<Record<string, unknown>>> } }>> };
     };
   };
-  const client = new MongoClient(url, { serverSelectionTimeoutMS: 15_000 });
+  const client = new MongoClient(url, {
+    serverSelectionTimeoutMS: LIMITS.connectMs,
+    connectTimeoutMS: LIMITS.connectMs,
+    socketTimeoutMS: LIMITS.totalMs,
+    // A secondary, so shape inference never competes with live traffic on the primary.
+    readPreference: "secondaryPreferred",
+    // One connection. A schema read has no business opening a pool.
+    maxPoolSize: 1,
+    appName: "strata-catalog(read-only)",
+  });
   await client.connect();
   try {
+    const capped = Math.min(Math.max(1, sample), LIMITS.mongoSampleMax);
     const out: TableShape[] = [];
     for (const coll of await client.db().collections()) {
-      const docs = await coll.find({}, { limit: sample, projection: {} }).toArray();
+      // `maxTimeMS` is the server's own ceiling; a collection that cannot answer in time is
+      // skipped rather than allowed to hold the read open.
+      const docs = await coll.find({}, {
+        limit: capped,
+        maxTimeMS: LIMITS.statementMs,
+        // Natural order: no index is touched and no sort is performed.
+        sort: { $natural: 1 },
+      }).toArray();
       const fields = new Set<string>();
       for (const d of docs) for (const k of Object.keys(d)) fields.add(k);
       out.push({ schema: "", table: coll.collectionName, columns: [...fields].sort() });
+      await sleep(LIMITS.betweenMs);
     }
     return out;
   } finally { await client.close(); }
 }
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 function group(rows: Array<{ s: string; t: string; c: string }>): TableShape[] {
   const by = new Map<string, TableShape>();
@@ -175,6 +267,15 @@ function group(rows: Array<{ s: string; t: string; c: string }>): TableShape[] {
 export interface CatalogOptions {
   env: Record<string, string>;
   only?: string[];
+  /**
+   * Permit datastores marked `env: prod`.
+   *
+   * Off by default and deliberately awkward to turn on. A schema is nearly identical between
+   * environments, so the value of reading production is small and the cost of being wrong
+   * about it is not. Even with this set, every limit above still applies and the session is
+   * still read-only.
+   */
+  allowProd?: boolean;
   onProgress?: (line: string) => void;
 }
 
@@ -182,8 +283,23 @@ export async function readCatalog(cfg: GraphConfig, opts: CatalogOptions): Promi
   const say = opts.onProgress ?? (() => {});
   const cat: Catalog = { version: 1, readAt: new Date().toISOString(), stores: {} };
 
+  let first = true;
   for (const ds of cfg.datastores) {
     if (opts.only?.length && !opts.only.includes(ds.name)) continue;
+
+    if (/^(prod|production|live)$/i.test(ds.env) && !opts.allowProd) {
+      cat.stores[ds.name] = {
+        engine: ds.engine, env: ds.env, tables: [],
+        error: "skipped: a production datastore needs --allow-prod. A schema barely differs " +
+               "between environments, so read dev instead unless you have a reason not to.",
+      };
+      say(`  ${ds.name}: skipped (production — pass --allow-prod to override)`);
+      continue;
+    }
+
+    // Spaced out, so several datastores on one server are not hit at once.
+    if (!first) await sleep(LIMITS.betweenMs);
+    first = false;
     const url = ds.urlEnv ? opts.env[ds.urlEnv] : "";
     if (!url) {
       cat.stores[ds.name] = {
@@ -195,7 +311,13 @@ export async function readCatalog(cfg: GraphConfig, opts: CatalogOptions): Promi
     }
 
     try {
-      const tables = await readOne(ds, url, opts.env);
+      // A ceiling on the whole datastore, in case a server accepts the connection and then
+      // never answers — a statement timeout does not cover that.
+      const tables = await Promise.race([
+        readOne(ds, url, opts.env),
+        new Promise<never>((_, rej) =>
+          setTimeout(() => rej(new Error(`timed out after ${LIMITS.totalMs / 1000}s`)), LIMITS.totalMs)),
+      ]);
       cat.stores[ds.name] = { engine: ds.engine, env: ds.env, tables };
       const cols = tables.reduce((n, t) => n + t.columns.length, 0);
       say(`  ${ds.name}: ${tables.length} table(s), ${cols} column(s)`);

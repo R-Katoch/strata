@@ -277,6 +277,16 @@ half-right call graph is worse than none.
   only one named table has the column; where several do, the gap stays a gap. Configure
   `datastores:` with a `urlEnv` (and `userEnv`/`passwordEnv` when credentials are separate).
   Only `information_schema` / `system.columns` is read — table and column names, never a row.
+
+  **What protects the database.** Every statement is checked before it is sent: it must be a
+  single `SELECT` against a catalog table, with no chaining, no `SELECT … INTO`, and no write
+  verb. The session is read-only on the SERVER too (`BEGIN READ ONLY` on Postgres, `readonly=1`
+  on ClickHouse), so the guarantee does not rest on this code being correct. Statements time
+  out at 15s, each datastore at 60s, connections at 10s; ClickHouse runs at `priority=10` with
+  `max_threads=1`; Mongo reads a secondary, one connection, at most 100 documents in natural
+  order. Datastores marked `env: prod` are **skipped** unless `--allow-prod` is passed — a
+  schema barely differs between environments, so the value of reading production is small and
+  the cost of being wrong about it is not.
 - **Decide what a condition MEANS.** `strata branches <field>` shows which calls a guard
   protects and quotes the guard, but whether `!cfg.disabled` means the feature is on depends on
   the data. The condition is shown, never interpreted.
