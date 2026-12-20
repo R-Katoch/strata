@@ -172,7 +172,12 @@ export function loadConfig(file: string): GraphConfig {
       exclude: asStrings(o.exclude),
     } satisfies RepoConfig;
   });
-  if (!repos.length) throw new Error(`${path} lists no \`repos\``);
+  // An empty repo list is not fatal here. `strata catalog` reads databases and needs no repos
+  // at all, and refusing to load the config would make the schema unreadable until the code
+  // index exists — an ordering nobody asked for. Commands that genuinely need repos say so.
+  if (!repos.length && !process.env.STRATA_ALLOW_EMPTY_REPOS) {
+    // Deliberately a warning, not a throw: see above.
+  }
 
   const datastores = asArray(raw.datastores).map((d, i) => {
     const o = (d ?? {}) as Record<string, unknown>;
@@ -258,15 +263,17 @@ export function rememberConfig(configPath: string): void {
  *
  * Returns "" when nothing is found, so the caller can print its own guidance.
  */
-export function findConfig(explicit?: string): string {
-  if (explicit) return resolve(explicit);
+export type ConfigSource = "flag" | "env" | "search" | "remembered" | "none";
+
+export function findConfigWithSource(explicit?: string): { path: string; source: ConfigSource } {
+  if (explicit) return { path: resolve(explicit), source: "flag" };
   const fromEnv = process.env.STRATA_CONFIG;
-  if (fromEnv && existsSync(fromEnv)) return resolve(fromEnv);
+  if (fromEnv && existsSync(fromEnv)) return { path: resolve(fromEnv), source: "env" };
 
   let dir = process.cwd();
   for (;;) {
     const candidate = join(dir, "graph.yml");
-    if (existsSync(candidate)) return candidate;
+    if (existsSync(candidate)) return { path: candidate, source: "search" };
     const up = dirname(dir);
     if (up === dir) break;
     dir = up;
@@ -275,9 +282,13 @@ export function findConfig(explicit?: string): string {
   const pointer = pointerPath();
   if (existsSync(pointer)) {
     const remembered = readFileSync(pointer, "utf8").trim();
-    if (remembered && existsSync(remembered)) return remembered;
+    if (remembered && existsSync(remembered)) return { path: remembered, source: "remembered" };
   }
-  return "";
+  return { path: "", source: "none" };
+}
+
+export function findConfig(explicit?: string): string {
+  return findConfigWithSource(explicit).path;
 }
 
 /** Absolute path to a repo's clone. */

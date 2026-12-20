@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { resolve, dirname, join } from "node:path";
 import { existsSync, realpathSync } from "node:fs";
-import { loadConfig, findConfig, rememberConfig, type GraphConfig } from "./config.js";
+import { loadConfig, findConfigWithSource, rememberConfig, type GraphConfig } from "./config.js";
 import { buildAll, saveIndex, saveGraph, loadIndex, loadGraph } from "./build.js";
 import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
 import { staleness, type Index } from "./index-model.js";
@@ -141,8 +141,8 @@ async function main(): Promise<number> {
 
   // `init` is the one command that may CREATE a config, so it falls back to the current
   // directory; everything else searches (see findConfig) and fails with guidance.
-  const found = findConfig(arg(argv, "config"));
-  const configPath = cmd === "init" ? (found || resolve("graph.yml")) : found;
+  const found = findConfigWithSource(arg(argv, "config"));
+  const configPath = cmd === "init" ? (found.path || resolve("graph.yml")) : found.path;
   const json = flag(argv, "json");
 
   // ------------------------------------------------------------------- init
@@ -200,8 +200,23 @@ async function main(): Promise<number> {
   }
   const cfg = loadConfig(configPath);
 
+  // Say WHICH organisation is answering when the config was not found from here.
+  //
+  // The remembered config is a convenience that becomes a hazard the moment someone works on
+  // more than one estate: standing in an unrelated directory, every question is silently
+  // answered about whichever organisation was indexed last. Naming it costs one line and
+  // makes a wrong answer impossible to mistake for a right one.
+  if (found.source === "remembered" && !json && cmd !== "mcp") {
+    console.error(`[${cfg.organisation} — using the last config built on this machine: ${configPath}]`);
+  }
+
   // ------------------------------------------------------------------ build
   if (cmd === "build") {
+    if (!cfg.repos.length) {
+      console.error(`${configPath} lists no repos — nothing to index. Run \`strata init\`, or add`);
+      console.error(`a \`repos:\` entry with the branches to index.`);
+      return 2;
+    }
     const only = args(argv, "repo");
     console.error(`building ${cfg.organisation}…`);
     const t0 = Date.now();
