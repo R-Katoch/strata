@@ -1,5 +1,6 @@
 import ts from "typescript";
-import { extOf, symbolId } from "./symbols.js";
+import { symbolId } from "./symbols.js";
+import { languageOf, supports } from "./languages.js";
 
 /**
  * The API layer: what each service EXPOSES, what it CALLS, and which calls reach which service.
@@ -100,10 +101,9 @@ function joinPath(base: string, sub: string): string {
 export function extractApi(
   repo: string, ref: string, path: string, src: string,
 ): ApiExtract {
-  const ext = extOf(path);
-  if (ext === ".py") return { endpoints: pythonRoutes(repo, ref, path, src), outbound: pythonCalls(repo, ref, path, src) };
-  if (![".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"].includes(ext)) {
-    return { endpoints: [], outbound: [] };
+  if (!supports(path, "api")) return { endpoints: [], outbound: [] };
+  if (languageOf(path)?.name === "Python") {
+    return { endpoints: pythonRoutes(repo, ref, path, src), outbound: pythonCalls(repo, ref, path, src) };
   }
   return tsApi(repo, ref, path, src);
 }

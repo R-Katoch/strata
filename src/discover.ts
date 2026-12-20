@@ -1,5 +1,6 @@
 import { extname } from "node:path";
 import { listTree, readBlobs, resolveRefs } from "./git.js";
+import { PARSEABLE_EXTENSIONS } from "./languages.js";
 
 /**
  * What accesses does this organisation's code actually need?
@@ -29,7 +30,10 @@ export interface DiscoveredVar {
   count: number;
 }
 
-const CODE = new Set([".ts", ".js", ".tsx", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rb", ".java"]);
+// Code extensions come from the language table; a few extras are read ONLY for environment
+// variable names, which needs no parser — a Go or Ruby service still declares its database URL
+// somewhere, and refusing to look because there is no extractor would hide a real access.
+const CODE = new Set([...PARSEABLE_EXTENSIONS, ".go", ".rb", ".java", ".kt", ".cs", ".php"]);
 const MANIFEST = new Set([".yaml", ".yml", ".tpl", ".env", ".example", ".tf"]);
 
 /** How the common runtimes spell "read an environment variable". */

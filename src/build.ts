@@ -1,4 +1,4 @@
-import { writeFileSync, mkdirSync, readFileSync, existsSync } from "node:fs";
+import { writeFileSync, mkdirSync, readFileSync, existsSync, statSync } from "node:fs";
 import { join, resolve, extname } from "node:path";
 import type { GraphConfig } from "./config.js";
 import { repoPath } from "./config.js";
@@ -28,7 +28,10 @@ export type { SymbolGraph } from "./graph.js";
  * build costs CPU and a handful of subprocesses, not tokens.
  */
 
-export const PARSEABLE = new Set([".ts", ".js", ".tsx", ".jsx", ".mjs", ".cjs", ".sql", ".py"]);
+import { PARSEABLE_EXTENSIONS } from "./languages.js";
+
+/** Kept as this module's name for the set, now sourced from the one language table. */
+export const PARSEABLE = PARSEABLE_EXTENSIONS;
 
 export interface BuildOptions {
   /** Repos to build; empty means all of them. */
@@ -340,26 +343,49 @@ export function saveGraph(cfg: GraphConfig, g: SymbolGraph): string {
   const file = graphFile(cfg);
   mkdirSync(join(file, ".."), { recursive: true });
   writeFileSync(file, JSON.stringify(g));
+  cache.delete(file);
   return file;
 }
 
 export function loadGraph(cfg: GraphConfig): SymbolGraph | null {
   const file = graphFile(cfg);
   if (!existsSync(file)) return null;
-  return JSON.parse(readFileSync(file, "utf8")) as SymbolGraph;
+  return loadCached<SymbolGraph>(file, "symbol layer");
 }
 
 export function saveIndex(cfg: GraphConfig, ix: Index): string {
   const file = indexFile(cfg);
   mkdirSync(join(file, ".."), { recursive: true });
   writeFileSync(file, JSON.stringify(ix));
+  cache.delete(file);
   return file;
 }
 
+/**
+ * Parsed indexes, keyed by file and modification time.
+ *
+ * The MCP server is a long-lived process answering many questions, and it was re-reading and
+ * re-parsing up to 120MB of JSON for EVERY tool call. An agent asking four questions paid for
+ * four full parses and the garbage collection that follows.
+ *
+ * Keyed on mtime rather than held forever, so a rebuild in another terminal is picked up on
+ * the next question instead of serving a stale answer until the server restarts — which would
+ * trade one bug for a worse one.
+ */
+const cache = new Map<string, { mtimeMs: number; size: number; value: unknown }>();
+
+function loadCached<T>(file: string, what: string): T {
+  if (!existsSync(file)) throw new Error(`no ${what} at ${file} — run \`strata build\` first`);
+  const st = statSync(file);
+  const hit = cache.get(file);
+  // Size as well as mtime: two writes inside the same millisecond are possible, and a
+  // same-mtime different-size file is certainly not the one that was parsed.
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.value as T;
+  const value = JSON.parse(readFileSync(file, "utf8")) as T;
+  cache.set(file, { mtimeMs: st.mtimeMs, size: st.size, value });
+  return value;
+}
+
 export function loadIndex(cfg: GraphConfig): Index {
-  const file = indexFile(cfg);
-  if (!existsSync(file)) {
-    throw new Error(`no index at ${file} — run \`strata build\` first`);
-  }
-  return JSON.parse(readFileSync(file, "utf8")) as Index;
+  return loadCached<Index>(indexFile(cfg), "index");
 }

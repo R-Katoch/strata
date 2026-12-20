@@ -1,0 +1,79 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { LANGUAGES, PARSEABLE_EXTENSIONS, languageOf, supports, hasCallGraph } from "../src/languages.js";
+
+/**
+ * One table decides which files this tool reads.
+ *
+ * Extension lists had grown independently in five modules, so adding a language meant finding
+ * all five and getting all five right — and missing one fails silently: files are read for
+ * symbols but not for routes, and nothing says so. These tests exist to keep it that way.
+ */
+
+test("every declared language is reachable from a path", () => {
+  for (const lang of LANGUAGES) {
+    for (const ext of lang.extensions) {
+      assert.equal(languageOf(`some/file${ext}`)?.name, lang.name, `${ext} did not resolve`);
+      assert.ok(PARSEABLE_EXTENSIONS.has(ext), `${ext} missing from the parseable set`);
+    }
+  }
+});
+
+test("capabilities are answered from the table, not guessed per module", () => {
+  assert.ok(supports("a.ts", "symbols"));
+  assert.ok(supports("a.ts", "api"));
+  assert.ok(supports("a.ts", "pipeline"));
+  assert.ok(hasCallGraph("a.ts"));
+
+  // Python contributes declarations and routes but NO call edges. A half-right call graph
+  // reports a blast radius that is confidently incomplete.
+  assert.ok(supports("a.py", "symbols"));
+  assert.ok(!hasCallGraph("a.py"), "python must not claim a call graph");
+
+  // SQL files carry data facts only.
+  assert.ok(supports("a.sql", "sql"));
+  assert.ok(!supports("a.sql", "symbols"));
+  assert.ok(!supports("a.sql", "api"));
+
+  // An unknown extension supports nothing, and says so rather than throwing.
+  assert.equal(languageOf("a.rs"), undefined);
+  assert.ok(!supports("a.rs", "sql"));
+});
+
+test("extensions are lower-case, dotted, and unique across languages", () => {
+  const seen = new Set<string>();
+  for (const lang of LANGUAGES) {
+    assert.ok(lang.extensions.length, `${lang.name} declares no extensions`);
+    for (const ext of lang.extensions) {
+      assert.match(ext, /^\.[a-z0-9]+$/, `${ext} is not a lower-case dotted extension`);
+      assert.ok(!seen.has(ext), `${ext} is claimed by two languages`);
+      seen.add(ext);
+    }
+  }
+});
+
+test("a path is matched on its extension, not on a substring of its name", () => {
+  // `report.ts.bak` is not TypeScript, and `my.python.notes` is not Python.
+  assert.equal(languageOf("report.ts.bak"), undefined);
+  assert.equal(languageOf("my.python.notes"), undefined);
+  assert.equal(languageOf("dir.py/file.txt"), undefined, "a directory extension is not a file one");
+  assert.equal(languageOf("UPPER.TS")?.name, "TypeScript/JavaScript", "extensions are case-insensitive");
+});
+
+test("no module keeps its own extension list any more", () => {
+  // The whole point of the table. A hard-coded list elsewhere is the bug class this prevents,
+  // so it is asserted rather than trusted — a reviewer will not spot a sixth copy.
+  const dir = join(import.meta.dirname, "..", "src");
+  const offenders: string[] = [];
+  for (const file of readdirSync(dir)) {
+    if (!file.endsWith(".ts") || file === "languages.ts" || file === "discover.ts") continue;
+    const text = readFileSync(join(dir, file), "utf8");
+    // A list is two or more quoted dotted extensions near each other.
+    const sets = text.match(/"\.[a-z]{1,4}"\s*,\s*"\.[a-z]{1,4}"/g) ?? [];
+    if (sets.length) offenders.push(`${file}: ${sets[0]}`);
+  }
+  assert.deepEqual(offenders, [],
+    `these modules still hard-code extensions instead of asking languages.ts:\n  ${offenders.join("\n  ")}`);
+});

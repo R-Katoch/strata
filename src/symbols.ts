@@ -1,5 +1,5 @@
 import ts from "typescript";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 
 /**
  * The symbol layer: functions, classes, calls, imports.
@@ -83,22 +83,22 @@ export interface Extracted {
   calls: boolean;
 }
 
-const TS_EXT = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
+import { languageOf, extensionOf } from "./languages.js";
 
-export function extOf(p: string): string {
-  const b = basename(p);
-  const i = b.lastIndexOf(".");
-  return i < 0 ? "" : b.slice(i);
-}
+/** Kept as the module's own name for an extension, now answered in one place. */
+export const extOf = extensionOf;
 
 export const symbolId = (repo: string, path: string, name: string): string => `${repo}:${path}:${name}`;
 
 export function extractSymbols(
   repo: string, ref: string, root: string, relPath: string, text: string,
 ): Extracted {
-  if (TS_EXT.has(extOf(relPath))) return extractTs(repo, ref, root, relPath, text);
-  if (extOf(relPath) === ".py") return extractPython(repo, ref, relPath, text);
-  return { nodes: [], edges: [], parsed: false, calls: false };
+  // Which extractor to use is the language table's answer, not a list repeated here.
+  switch (languageOf(relPath)?.symbols) {
+    case "calls": return extractTs(repo, ref, root, relPath, text);
+    case "declarations": return extractPython(repo, ref, relPath, text);
+    default: return { nodes: [], edges: [], parsed: false, calls: false };
+  }
 }
 
 function extractTs(repo: string, ref: string, root: string, relPath: string, text: string): Extracted {

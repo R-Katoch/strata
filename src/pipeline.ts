@@ -1,5 +1,5 @@
 import ts from "typescript";
-import { extOf } from "./symbols.js";
+import { languageOf, supports } from "./languages.js";
 
 /**
  * The pipeline layer: Kafka topics, and where a stream lands.
@@ -116,12 +116,9 @@ function engineFrom(context: string): string {
 export function extractPipeline(
   repo: string, ref: string, file: string, src: string, cdcTemplate = "",
 ): PipelineExtract {
-  const ext = extOf(file);
-  if (ext === ".py") return pythonPipeline(repo, ref, file, src, cdcTemplate);
-  if ([".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"].includes(ext)) {
-    return { ...tsPipeline(repo, ref, file, src, cdcTemplate), sources: [] };
-  }
-  return { topics: [], sinks: [], sources: [] };
+  if (!supports(file, "pipeline")) return { topics: [], sinks: [], sources: [] };
+  if (languageOf(file)?.name === "Python") return pythonPipeline(repo, ref, file, src, cdcTemplate);
+  return { ...tsPipeline(repo, ref, file, src, cdcTemplate), sources: [] };
 }
 
 /**
