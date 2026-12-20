@@ -109,8 +109,12 @@ link spans that gap.
 
 \`\`\`
 strata lineage <table>     # source -> topic -> consumer -> warehouse table
-strata pipeline            # every topic and warehouse sink found
+strata streams             # which services a Kafka topic joins
+strata pipeline            # every topic, sink and batch source found
 \`\`\`
+
+Not every table arrives by stream. A scheduled job reading one database and writing another is
+the other half, and \`lineage\` reports it as a batch job with the source it reads.
 
 A change-data-capture topic carries its source table in its NAME, which is the only place that
 relationship is recorded. If \`lineage\` returns nothing for a table you know is loaded, check
@@ -150,6 +154,17 @@ strata endpoints --repo <service>        # a service's whole API surface
 Check \`strata endpoint <path>\` first. A caller in another repository means the change is a
 coordinated release, not a local edit: the two deploy separately, so the old route has to keep
 answering until the caller has shipped.
+
+## When behaviour differs per business or per flag
+
+\`\`\`
+strata branches <field>    # what runs only when a config value is set
+\`\`\`
+
+A call graph shows both sides of an \`if\` as edges from the same function, so a workflow that
+routes one way with a flag on and another way with it off looks like one workflow that does
+everything. The condition is QUOTED, never evaluated — whether a guard means the feature is on
+depends on data this index does not hold, so read the line and judge it.
 
 ## The limits, which must be stated with any answer
 

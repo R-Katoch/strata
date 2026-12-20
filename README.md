@@ -173,7 +173,7 @@ index** so every repo and table named in them exists and every command can be ru
 | `ticket-graph` | working on a branch that touches database access |
 | `cross-repo-search` | a search in one repository came up empty |
 
-The MCP server exposes thirteen tools shaped as questions rather than a query language — an agent
+The MCP server exposes fifteen tools shaped as questions rather than a query language — an agent
 handed nodes and edges spends its first turns learning the schema, and a wrong guess looks
 exactly like a real result. Freshness and blind spots are in the **text** of every reply, not in
 a field a caller has to think to read.

@@ -77,3 +77,20 @@ test("no module keeps its own extension list any more", () => {
   assert.deepEqual(offenders, [],
     `these modules still hard-code extensions instead of asking languages.ts:\n  ${offenders.join("\n  ")}`);
 });
+
+test("every question-shaped command is reachable from a skill", () => {
+  // A capability no skill mentions is one an agent never reaches for, which makes building it
+  // pointless. Housekeeping commands are excluded: a person runs those, not an agent mid-task.
+  const dir = join(import.meta.dirname, "..", "src");
+  const cli = readFileSync(join(dir, "cli.ts"), "utf8");
+  const emit = readFileSync(join(dir, "emit.ts"), "utf8");
+
+  const housekeeping = new Set(["init", "build", "mcp", "skills", "check", "catalog", "tickets", "ticket"]);
+  const commands = [...new Set(
+    [...cli.matchAll(/^\s+strata ([a-z-]+)/gm)].map((m) => m[1]!),
+  )].filter((c) => !housekeeping.has(c));
+
+  const missing = commands.filter((c) => !new RegExp(`strata ${c}\\b`).test(emit));
+  assert.deepEqual(missing, [],
+    `these answer questions but no generated skill mentions them, so an agent will not use them: ${missing.join(", ")}`);
+});

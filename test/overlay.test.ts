@@ -125,3 +125,48 @@ test("liveBranches never returns origin/HEAD as a branch", async () => {
     assert.ok(refs.includes("main"));
   } finally { clean(); }
 });
+
+test("a ticket's new endpoint appears, and a removed one disappears", async () => {
+  // Without carrying API facts, `--ticket` answered about routes from the BASE while claiming
+  // to describe the branch: a ticket that adds an endpoint showed nothing, and one that
+  // deletes an endpoint still showed it.
+  const { buildTicket, applyTicketGraph } = await import("../src/overlay.js");
+  const { endpoints: listEndpoints } = await import("../src/query-api.js");
+  const { buildAll } = await import("../src/build.js");
+
+  const base = mkdtempSync(join(tmpdir(), "strata-tkt-"));
+  const clones = join(base, "clones");
+  mkdirSync(clones, { recursive: true });
+  try {
+    const up = join(base, "up", "svc");
+    mkdirSync(up, { recursive: true });
+    execFileSync("git", ["init", "-q", "-b", "main", up], { env: ENV });
+    writeFileSync(join(up, "routes.js"),
+      `module.exports = [{ method: 'GET', path: '/old', options: { handler: h } }]\n`);
+    sh(up, "add", "-A"); sh(up, "commit", "-qm", "one");
+    execFileSync("git", ["clone", "-q", up, join(clones, "svc")], { env: ENV });
+
+    const cfg: GraphConfig = {
+      organisation: "T", root: clones, refs: ["main"],
+      repos: [{ name: "svc", refs: ["main"], exclude: [] }],
+      datastores: [], patterns: { internalPackages: [], exclude: [] }, out: ".strata", checks: [],
+    };
+    const { index, graph } = await buildAll(cfg, { checkRemote: false });
+    assert.deepEqual(listEndpoints(graph).result.map((e) => e.path), ["/old"]);
+
+    // The branch replaces the route.
+    const wt = join(base, "wt");
+    sh(join(clones, "svc"), "worktree", "add", "-q", "-b", "feature/T-9", wt, "origin/main");
+    writeFileSync(join(wt, "routes.js"),
+      `module.exports = [{ method: 'GET', path: '/new', options: { handler: h } }]\n`);
+
+    const tg = await buildTicket(cfg, index, "T-9", [{ repo: "svc", path: wt }]);
+    const merged = applyTicketGraph(graph, tg);
+    const paths = listEndpoints(merged).result.map((e) => e.path);
+
+    assert.ok(paths.includes("/new"), `the ticket's new route is missing: ${paths.join(", ")}`);
+    assert.ok(!paths.includes("/old"), `a route the ticket deleted is still reported: ${paths.join(", ")}`);
+    // The base must be untouched — two tickets have to coexist.
+    assert.deepEqual(listEndpoints(graph).result.map((e) => e.path), ["/old"], "applyTicketGraph mutated the base");
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});

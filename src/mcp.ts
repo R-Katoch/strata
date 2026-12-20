@@ -2,7 +2,8 @@ import { createInterface } from "node:readline";
 import type { GraphConfig } from "./config.js";
 import { loadIndex, loadGraph } from "./build.js";
 import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
-import { endpoints as apiEndpoints, serviceGraph, endpointCallers, didYouMean, lineage, streamGraph, branches } from "./query-api.js";
+import { endpoints as apiEndpoints, serviceGraph, endpointCallers, didYouMean, lineage, streamGraph, branches, pipelineSummary } from "./query-api.js";
+import { loadTicket, applyTicket, ticketImpact, listTickets } from "./overlay.js";
 import { staleness } from "./index-model.js";
 
 /**
@@ -186,6 +187,27 @@ const TOOLS = [
       },
       required: ["field"],
     },
+  },
+  {
+    name: "strata_ticket_impact",
+    description:
+      "What an in-flight ticket ADDS to or REMOVES from the organisation's data dependencies, " +
+      "and who already stands on them. Use while working on a branch that touches database " +
+      "access, and before raising a pull request. Build the ticket graph first with " +
+      "`strata ticket <id>` on the command line.",
+    inputSchema: {
+      type: "object",
+      properties: { ticket: { type: "string", description: "Ticket id, e.g. PIDGE-14358" } },
+      required: ["ticket"],
+    },
+  },
+  {
+    name: "strata_pipeline",
+    description:
+      "Every Kafka topic, warehouse sink and batch source found. Use for an overview of how " +
+      "data moves, or when a specific lineage query returns nothing and you need to see what " +
+      "the index does know.",
+    inputSchema: { type: "object", properties: {} },
   },
   {
     name: "strata_status",
@@ -388,6 +410,63 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
          ...a.result.map((h) => `  ${h.stage}: ${h.what}` +
            `${h.detail ? ` (${h.detail})` : ""}${h.where ? `\n      ${h.where}` : ""}`)].join("\n")
       : `No pipeline path found for ${args.table}.`;
+    return text(body + footer(a));
+  }
+
+  if (name === "strata_ticket_impact") {
+    const id = String(args.ticket ?? "");
+    let tg;
+    try { tg = loadTicket(cfg, id); } catch {
+      const have = listTickets(cfg);
+      return text(`No graph for "${id}". Build it first:  strata ticket ${id}\n` +
+        (have.length ? `Ticket graphs that exist: ${have.join(", ")}` : `No ticket graphs exist yet.`));
+    }
+    const merged = applyTicket(ix, tg);
+    const rows = ticketImpact(ix, merged, tg);
+    const lines = [`${id} — ${tg.worktrees.map((w) => `${w.repo}@${w.branch}`).join(", ")}`];
+    for (const w of tg.worktrees) {
+      lines.push(w.warning
+        ? `  ${w.repo}: SKIPPED — ${w.warning}`
+        : `  ${w.repo}: ${w.changed.length} file(s) changed vs ${w.baseRef}` +
+          `${w.dirty ? ", including uncommitted work" : ""}`);
+    }
+    if (tg.baseBuiltAt !== ix.builtAt) {
+      lines.push(`  [the base index was rebuilt after this ticket graph — re-run \`strata ticket ${id}\`]`);
+    }
+    if (!rows.length) {
+      lines.push(``, `No change to data dependencies: this branch reads and writes exactly what`,
+        `its base already did. That is a finding, not an error.`);
+      return text(lines.join("\n"));
+    }
+    const shared = rows.filter((r) => r.alsoTouchedBy.length);
+    lines.push(``, `${rows.length} change(s), ${shared.length} on columns other services already use:`);
+    for (const r of rows.slice(0, 60)) {
+      lines.push(`  ${r.change === "added" ? "+" : "-"} ${r.kind} ${r.table}.${r.column}  (${r.sites.join(" ")})`);
+      if (r.alsoTouchedBy.length) {
+        lines.push(`      also touched by: ${r.alsoTouchedBy.slice(0, 5)
+          .map((o) => `${o.repo} (${o.strongest}, ${o.sites})`).join(", ")}`);
+      }
+    }
+    if (shared.length) {
+      lines.push(``, `The "also touched by" lines are the ones to raise before merging — nothing`,
+        `in the pull request diff shows a dependency in another repository.`);
+    }
+    return text(lines.join("\n"));
+  }
+
+  if (name === "strata_pipeline") {
+    const g = loadGraph(cfg);
+    if (!g) return text(`No pipeline layer in this index. Run \`strata build\`.`);
+    const a = pipelineSummary(g);
+    const t = a.result.topics, sk = a.result.sinks;
+    const body = [
+      `${t.length} topic reference(s), ${sk.length} warehouse sink(s), ${g.sources.length} batch source(s):`,
+      ``,
+      ...[...new Set(t.map((x) => `  ${x.role === "consumes" ? "<-" : "->"} ${x.topic}` +
+        `${x.source ? `   (mirrors ${x.source.schema}.${x.source.table})` : ""}   ${x.repo}`))].sort(),
+      ``,
+      ...[...new Set(sk.map((x) => `  => ${x.target}  [${x.engine}]  ${x.repo}/${x.file}:${x.line}`))].sort(),
+    ].join("\n");
     return text(body + footer(a));
   }
 

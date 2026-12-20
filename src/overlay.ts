@@ -5,6 +5,8 @@ import type { GraphConfig } from "./config.js";
 import { keep } from "./build.js";
 import { extractSql, extractDefinitions, KIND_RANK, type Kind } from "./extract.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
+import { extractApi, linkCalls, type Endpoint, type Outbound } from "./api.js";
+import { extractPipeline, type Topic, type Sink, type Source } from "./pipeline.js";
 import type { SymbolGraph } from "./graph.js";
 import type { Index, Usage, Gap } from "./index-model.js";
 
@@ -71,6 +73,19 @@ export interface TicketGraph {
   /** Symbols from the changed files, tagged with the base ref they replace. */
   symbols: SymbolNode[];
   symbolEdges: Edge[];
+  /**
+   * The API and pipeline facts of the changed files.
+   *
+   * Carried for the same reason as the symbols: without them, `--ticket` answers questions
+   * about routes and streams from the BASE while claiming to describe the branch. A ticket
+   * that adds an endpoint shows nothing new, and one that deletes an endpoint still shows it
+   * — a confident answer about code that will not exist.
+   */
+  endpoints: Endpoint[];
+  outbound: Outbound[];
+  topics: Topic[];
+  sinks: Sink[];
+  sources: Source[];
   /** `repo ref path` whose base facts this overlay supersedes. */
   supersedes: string[];
 }
@@ -189,7 +204,8 @@ export async function buildTicket(
 ): Promise<TicketGraph> {
   const tg: TicketGraph = {
     version: 1, ticket, builtAt: new Date().toISOString(), baseBuiltAt: base.builtAt,
-    worktrees: [], added: [], gaps: [], symbols: [], symbolEdges: [], supersedes: [],
+    worktrees: [], added: [], gaps: [], symbols: [], symbolEdges: [],
+    endpoints: [], outbound: [], topics: [], sinks: [], sources: [], supersedes: [],
   };
 
   for (const wt of worktrees) {
@@ -239,6 +255,15 @@ export async function buildTicket(
       tg.symbols.push(...sym.nodes);
       tg.symbolEdges.push(...sym.edges);
 
+      const api = extractApi(wt.repo, bse.ref, path, src);
+      tg.endpoints.push(...api.endpoints);
+      tg.outbound.push(...api.outbound);
+
+      const pipe = extractPipeline(wt.repo, bse.ref, path, src, cfg.patterns.cdcTopic ?? "");
+      tg.topics.push(...pipe.topics);
+      tg.sinks.push(...pipe.sinks);
+      tg.sources.push(...pipe.sources);
+
       const sql = extractSql(src);
       const defs = extname(path) === ".sql" || /migration|model|entit/i.test(path)
         ? extractDefinitions(src, path) : [];
@@ -262,6 +287,12 @@ export async function buildTicket(
       tg.added = tg.added.filter((u) => u.repo !== wt.repo || u.ref !== bse.ref);
       tg.symbols = tg.symbols.filter((n) => n.repo !== wt.repo || n.ref !== bse.ref);
       tg.symbolEdges = tg.symbolEdges.filter((e) => e.repo !== wt.repo || e.ref !== bse.ref);
+      const mine = (x: { repo: string; ref: string }) => x.repo !== wt.repo || x.ref !== bse.ref;
+      tg.endpoints = tg.endpoints.filter(mine);
+      tg.outbound = tg.outbound.filter(mine);
+      tg.topics = tg.topics.filter(mine);
+      tg.sinks = tg.sinks.filter(mine);
+      tg.sources = tg.sources.filter(mine);
       tg.supersedes = tg.supersedes.filter((x) => !x.startsWith(`${wt.repo} ${bse.ref} `));
     }
     tg.worktrees.push({
@@ -310,6 +341,18 @@ export function applyTicketGraph(base: SymbolGraph, tg: TicketGraph): SymbolGrap
     !touched.has(`${repo} ${ref}`) || !dead.has(`${repo} ${ref} ${path}`);
 
   const nodes = [...base.nodes.filter((n) => live(n.repo, n.ref, n.path)), ...tg.symbols];
+
+  // API and pipeline facts are replaced file by file, exactly like the symbols. Anything the
+  // branch did not touch is kept; anything it did is taken from the branch.
+  const endpoints = [...base.endpoints.filter((e) => live(e.repo, e.ref, e.file)), ...tg.endpoints];
+  const outbound = [...base.outbound.filter((o) => live(o.repo, o.ref, o.file)), ...tg.outbound];
+  const topics = [...base.topics.filter((t) => live(t.repo, t.ref, t.file)), ...tg.topics];
+  const sinks = [...base.sinks.filter((k) => live(k.repo, k.ref, k.file)), ...tg.sinks];
+  const sources = [...base.sources.filter((x) => live(x.repo, x.ref, x.file)), ...tg.sources];
+
+  // Re-linked, not carried over: a route the branch ADDS has to become reachable by calls that
+  // already existed, and one it removes has to stop being reachable.
+  const relinked = linkCalls(endpoints, outbound, {});
   // An edge belongs to the file its SOURCE is in, which is encoded in the node id.
   const pathOf = (id: string) => { const i = id.indexOf(":"); const j = id.indexOf(":", i + 1); return id.slice(i + 1, j); };
   const kept = base.edges.filter((e) => live(e.repo, e.ref, pathOf(e.from)));
@@ -320,6 +363,9 @@ export function applyTicketGraph(base: SymbolGraph, tg: TicketGraph): SymbolGrap
     nodes,
     edges: r.edges,
     calls: { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external, crossRepo: r.crossRepo },
+    endpoints, outbound, topics, sinks, sources,
+    links: relinked.links,
+    unlinked: relinked.unlinked,
   };
 }
 
