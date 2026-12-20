@@ -226,3 +226,123 @@ export function pipelineSummary(g: SymbolGraph): Answer<{ topics: Topic[]; sinks
        `link warehouse tables back to their source tables`],
   };
 }
+
+
+export interface StreamEdge {
+  from: string;
+  to: string;
+  topic: string;
+  /** Where the produce and the consume were found. */
+  producedAt: string;
+  consumedAt: string;
+}
+
+/**
+ * Which services are joined by a Kafka topic.
+ *
+ * The produce and the consume are two independent facts in two repositories that never
+ * reference each other; the topic NAME is the only thing they share, and matching on it is the
+ * only way this edge can be recovered. It is also the hop that carries most asynchronous work
+ * in a service estate, so without it the dependency graph stops at every queue.
+ *
+ * A topic with producers but no consumer, or the reverse, is reported rather than dropped: it
+ * usually means the other side is a connector, a service outside the index, or a dead topic —
+ * all three are findings.
+ */
+export function streamGraph(g: SymbolGraph, opts: { repo?: string } = {}): Answer<StreamEdge[]> {
+  const producers = new Map<string, Topic[]>();
+  const consumers = new Map<string, Topic[]>();
+  for (const t of g.topics) {
+    const m = t.role === "produces" ? producers : consumers;
+    const list = m.get(t.topic);
+    if (list) list.push(t); else m.set(t.topic, [t]);
+  }
+
+  const seen = new Set<string>();
+  const result: StreamEdge[] = [];
+  for (const [topic, prods] of producers) {
+    for (const p of prods) {
+      for (const c of consumers.get(topic) ?? []) {
+        // A service reading its own topic is a queue, not a dependency between services.
+        if (p.repo === c.repo) continue;
+        if (opts.repo && p.repo !== opts.repo && c.repo !== opts.repo) continue;
+        const k = `${p.repo}|${c.repo}|${topic}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        result.push({
+          from: p.repo, to: c.repo, topic,
+          producedAt: `${p.repo}/${p.file}:${p.line}`,
+          consumedAt: `${c.repo}/${c.file}:${c.line}`,
+        });
+      }
+    }
+  }
+  result.sort((a, b) => a.from.localeCompare(b.from) || a.topic.localeCompare(b.topic));
+
+  const orphanProduced = [...producers.keys()].filter((t) => !consumers.has(t));
+  const orphanConsumed = [...consumers.keys()].filter((t) => !producers.has(t));
+  const blindSpots: string[] = [];
+  if (orphanProduced.length) {
+    blindSpots.push(`${orphanProduced.length} topic(s) are produced but consumed by nothing indexed ` +
+      `— a consumer outside these repos, or a dead topic: ${orphanProduced.slice(0, 5).join(", ")}`);
+  }
+  if (orphanConsumed.length) {
+    blindSpots.push(`${orphanConsumed.length} topic(s) are consumed but produced by nothing indexed ` +
+      `— usually a change-data-capture connector, which has no code here: ` +
+      `${orphanConsumed.slice(0, 5).join(", ")}`);
+  }
+  return { result, freshness: [`pipeline layer built ${g.builtAt}`], blindSpots };
+}
+
+
+export interface BranchRow {
+  /** The condition, as written. */
+  when: string;
+  /** What is called only when it holds. */
+  calls: string;
+  repo: string;
+  ref: string;
+  resolved: boolean;
+}
+
+/**
+ * What happens only when a configuration value is set.
+ *
+ * A call graph shows both branches of an `if` as edges from the same function, so a workflow
+ * that routes one way with a flag on and another way with it off looks like one workflow that
+ * does everything. Matching the recorded guard against a field name separates them.
+ *
+ * The condition is quoted rather than interpreted. Whether `!cfg.disabled` means the feature is
+ * on depends on the data, and inventing an answer to that would be worse than showing the
+ * reader the line and letting them judge.
+ */
+export function branches(
+  g: SymbolGraph, field: string, opts: { repo?: string } = {},
+): Answer<BranchRow[]> {
+  const needle = field.toLowerCase();
+  const byId = new Map(g.nodes.map((n) => [`${n.ref}\u0000${n.id}`, n]));
+  const result: BranchRow[] = [];
+  const seen = new Set<string>();
+
+  for (const e of g.edges) {
+    if (e.kind !== "calls" || !e.when) continue;
+    if (!e.when.toLowerCase().includes(needle)) continue;
+    if (opts.repo && e.repo !== opts.repo) continue;
+    const target = e.to ? byId.get(`${e.ref}\u0000${e.to}`)?.name ?? e.to : e.raw ?? "?";
+    const k = `${e.repo}|${e.ref}|${e.when}|${target}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    result.push({ when: e.when, calls: target, repo: e.repo, ref: e.ref, resolved: !!e.to });
+  }
+  result.sort((a, b) => a.repo.localeCompare(b.repo) || a.when.localeCompare(b.when));
+
+  const blindSpots: string[] = [];
+  if (!result.length) {
+    blindSpots.push(`no call is guarded by a condition mentioning "${field}". It may be read ` +
+      `into a variable first, checked in a helper, or used to pick a strategy by name rather ` +
+      `than in an if — none of which this records.`);
+  }
+  blindSpots.push(`conditions are quoted, not evaluated: whether a guard means the feature is ` +
+    `ON depends on the value, which is data this index does not hold`);
+  return { result, freshness: [`symbol layer built ${g.builtAt}`], blindSpots };
+}

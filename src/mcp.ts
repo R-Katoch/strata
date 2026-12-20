@@ -2,7 +2,7 @@ import { createInterface } from "node:readline";
 import type { GraphConfig } from "./config.js";
 import { loadIndex, loadGraph } from "./build.js";
 import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
-import { endpoints as apiEndpoints, serviceGraph, endpointCallers, didYouMean, lineage } from "./query-api.js";
+import { endpoints as apiEndpoints, serviceGraph, endpointCallers, didYouMean, lineage, streamGraph, branches } from "./query-api.js";
 import { staleness } from "./index-model.js";
 
 /**
@@ -162,6 +162,29 @@ const TOOLS = [
       type: "object",
       properties: { table: { type: "string", description: "Table name, with or without its database prefix" } },
       required: ["table"],
+    },
+  },
+  {
+    name: "strata_streams",
+    description:
+      "Which services are joined by a Kafka topic — who produces it and who consumes it. Use " +
+      "for asynchronous dependencies, which no call graph or HTTP link can see, and before " +
+      "changing a message payload.",
+    inputSchema: { type: "object", properties: { repo: { type: "string" } } },
+  },
+  {
+    name: "strata_branches",
+    description:
+      "What runs only when a configuration value is set — the paths a feature flag or config " +
+      "column selects between. Use when a workflow behaves differently per business, per " +
+      "environment, or per flag, and you need to know which code each case reaches.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        field: { type: "string", description: "Config field or flag name, e.g. smart_allocation" },
+        repo: { type: "string" },
+      },
+      required: ["field"],
     },
   },
   {
@@ -331,6 +354,29 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
       }
     }
     return text((lines.join("\n") || `Nothing found for ${args.path}.`) + footer(a));
+  }
+
+  if (name === "strata_streams" || name === "strata_branches") {
+    const g = loadGraph(cfg);
+    if (!g) return text(`No pipeline layer in this index. Run \`strata build\`.`);
+
+    if (name === "strata_streams") {
+      const a = streamGraph(g, args.repo ? { repo: String(args.repo) } : {});
+      const body = a.result.length
+        ? [`${a.result.length} service-to-service stream edge(s):`,
+           ...a.result.map((e) => `  ${e.from} -> ${e.to} via topic "${e.topic}"\n` +
+             `      produced ${e.producedAt}\n      consumed ${e.consumedAt}`)].join("\n")
+        : `No topic is both produced and consumed by indexed services.`;
+      return text(body + footer(a));
+    }
+
+    const a = branches(g, String(args.field ?? ""), args.repo ? { repo: String(args.repo) } : {});
+    const body = a.result.length
+      ? [`${a.result.length} call(s) guarded by a condition mentioning "${args.field}":`,
+         ...a.result.slice(0, 60).map((r) =>
+           `  when ${r.when}\n      calls ${r.calls}${r.resolved ? "" : " (target unresolved)"} — ${r.repo}@${r.ref}`)].join("\n")
+      : `Nothing is guarded by a condition mentioning "${args.field}".`;
+    return text(body + footer(a));
   }
 
   if (name === "strata_lineage") {

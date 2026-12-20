@@ -81,9 +81,9 @@ Three things, and the third is the one usually missing.
 AST rather than a regex, so a name inside a string is not mistaken for a call.
 **API** — the HTTP routes each service serves (Hapi, NestJS, Express, FastAPI, Flask), the calls
 each service makes, and which calls reach which service.
-**Pipeline** — Kafka topics produced and consumed, the warehouse tables they land in, and the
-source table a change-data-capture topic mirrors. This is how "where does this data come from"
-becomes answerable.
+**Pipeline** — Kafka topics produced and consumed, which services those topics join, the
+warehouse tables they land in, and the source table a change-data-capture topic mirrors. This
+is how "where does this data come from" becomes answerable.
 
 The data layer covers **Mongo as well as SQL**: `this.orderModel.findOne({ reference_id })` is a
 fact about the `order` collection and its fields, indexed beside the SQL ones so one question
@@ -113,6 +113,9 @@ strata endpoint /v2.0-internal/address             # who calls one route, and wh
 strata endpoints --repo payout-service             # a service's whole API surface
 strata lineage rider_shifts                        # source -> topic -> consumer -> warehouse
 strata pipeline                                    # every topic and warehouse sink
+strata streams                                     # which services a Kafka topic joins
+strata branches smart_allocation                   # what runs only when a config value is set
+strata catalog                                     # read schema, settling ambiguous columns
 strata status                                      # what is indexed, and how stale
 ```
 
@@ -170,7 +173,7 @@ index** so every repo and table named in them exists and every command can be ru
 | `ticket-graph` | working on a branch that touches database access |
 | `cross-repo-search` | a search in one repository came up empty |
 
-The MCP server exposes eleven tools shaped as questions rather than a query language — an agent
+The MCP server exposes thirteen tools shaped as questions rather than a query language — an agent
 handed nodes and edges spends its first turns learning the schema, and a wrong guess looks
 exactly like a real result. Freshness and blind spots are in the **text** of every reply, not in
 a field a caller has to think to read.
@@ -270,12 +273,13 @@ half-right call graph is worse than none.
 
 ## What it does not do yet
 
-- **Resolve bare columns in multi-table statements.** `SELECT rider_id FROM a JOIN b` is
-  genuinely ambiguous without the schema; those are recorded as gaps rather than guesses.
-  Reading the database catalog resolves them, and is what the `.env` datastore entries are for.
-- **Map workflows that branch on a configuration value.** The config collection itself is now
-  indexed — `strata touches smart_allocation_config` names the eight functions that read it —
-  but which PATH each value selects is not modelled.
+- **Resolve every bare column.** `strata catalog` reads the schema and settles the ones where
+  only one named table has the column; where several do, the gap stays a gap. Configure
+  `datastores:` with a `urlEnv` (and `userEnv`/`passwordEnv` when credentials are separate).
+  Only `information_schema` / `system.columns` is read — table and column names, never a row.
+- **Decide what a condition MEANS.** `strata branches <field>` shows which calls a guard
+  protects and quotes the guard, but whether `!cfg.disabled` means the feature is on depends on
+  the data. The condition is shown, never interpreted.
 - **Resolve a call whose receiver has no declared type.** Plain JavaScript and `any` leave
   nothing to qualify the call with, so those sites stay repo-scoped and often ambiguous.
 

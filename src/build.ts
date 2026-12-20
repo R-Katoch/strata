@@ -9,6 +9,7 @@ import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symb
 import { extractApi, linkCalls, type Endpoint, type Outbound, type Link } from "./api.js";
 import { extractMongo } from "./mongo.js";
 import { extractPipeline, type Topic, type Sink } from "./pipeline.js";
+import { loadCatalog, columnOwners, type Catalog } from "./catalog.js";
 
 /**
  * Building the index.
@@ -219,6 +220,10 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
     }
   }
 
+  // The schema settles most "which table does this bare column belong to" gaps outright.
+  const resolvedGaps = resolveWithCatalog(ix, loadCatalog(cfg));
+  if (resolvedGaps) say(`  catalog resolved ${resolvedGaps} previously ambiguous column(s)`);
+
   let calls = { resolved: 0, ambiguous: 0, external: 0, crossRepo: 0 };
   if (wantSymbols) {
     const r = resolveEdges(nodes, edges);
@@ -238,6 +243,51 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
       endpoints, outbound, links, unlinked, topics, sinks,
     },
   };
+}
+
+/**
+ * Settle ambiguous columns using the database catalog.
+ *
+ * A gap reading "`rider_id` is not qualified and the statement names 2 tables" is only
+ * ambiguous to a parser. If exactly one of those tables HAS a `rider_id`, the answer was never
+ * in doubt — it was merely unknowable without the schema. Those gaps become facts.
+ *
+ * Where the column genuinely exists in several of the named tables, the gap stays a gap. The
+ * catalog removes ignorance; it does not license a guess.
+ */
+function resolveWithCatalog(ix: Index, cat: Catalog | null): number {
+  if (!cat) return 0;
+  const owners = columnOwners(cat);
+  if (!owners.size) return 0;
+
+  const kept: Gap[] = [];
+  let resolved = 0;
+
+  for (const g of ix.gaps) {
+    // The gap text carries the column and the statement's table count; the tables themselves
+    // are in the evidence, which is the SQL clause.
+    const m = /^`([a-z0-9_]+)` is not qualified/i.exec(g.why);
+    if (!m?.[1]) { kept.push(g); continue; }
+    const column = m[1].toLowerCase();
+    const candidates = owners.get(column);
+    if (!candidates) { kept.push(g); continue; }
+
+    // Which of the statement's tables could own it? The evidence holds the clause text, so the
+    // table names are matched against what the catalog knows rather than re-parsed.
+    const named = [...new Set(
+      (g.evidence.text.toLowerCase().match(/[a-z_][a-z0-9_]{2,}/g) ?? [])
+        .filter((w) => candidates.has(w)))];
+
+    if (named.length !== 1) { kept.push(g); continue; }
+    ix.usages.push({
+      repo: g.repo, ref: g.ref, table: named[0]!, column, kind: "FILTERS",
+      evidence: { ...g.evidence, text: `${g.evidence.text}  [attributed by catalog]` },
+    } satisfies Usage);
+    resolved++;
+  }
+
+  ix.gaps = kept;
+  return resolved;
 }
 
 /**

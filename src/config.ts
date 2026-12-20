@@ -45,6 +45,15 @@ export interface DatastoreConfig {
   env: string;
   /** The env var holding the connection string. Never the value itself. */
   urlEnv?: string;
+  /**
+   * Env vars holding the credentials, when they are kept apart from the URL.
+   *
+   * Common enough to need first-class support: a ClickHouse endpoint is often configured as a
+   * bare `http://host:8123` with user and password supplied separately, and forcing them into
+   * the URL means rewriting a working deployment convention to suit this tool.
+   */
+  userEnv?: string;
+  passwordEnv?: string;
   /** Collections/tables to sample for shape, where the engine has no schema (Mongo). */
   sample?: number;
 }
@@ -174,6 +183,8 @@ export function loadConfig(file: string): GraphConfig {
       name, engine,
       env: typeof o.env === "string" ? o.env : "unknown",
       ...(typeof o.urlEnv === "string" ? { urlEnv: o.urlEnv } : {}),
+      ...(typeof o.userEnv === "string" ? { userEnv: o.userEnv } : {}),
+      ...(typeof o.passwordEnv === "string" ? { passwordEnv: o.passwordEnv } : {}),
       ...(typeof o.sample === "number" ? { sample: o.sample } : {}),
     } satisfies DatastoreConfig;
   });

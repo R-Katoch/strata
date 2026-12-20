@@ -12,7 +12,8 @@ import {
   saveTicket, loadTicket, listTickets, applyTicketGraph,
 } from "./overlay.js";
 import { emitSkills } from "./emit.js";
-import { endpoints, serviceGraph, endpointCallers, didYouMean, lineage, pipelineSummary } from "./query-api.js";
+import { readCatalog, saveCatalog, loadCatalog, envFor } from "./catalog.js";
+import { endpoints, serviceGraph, endpointCallers, didYouMean, lineage, pipelineSummary, streamGraph, branches } from "./query-api.js";
 
 /**
  * The command line.
@@ -40,6 +41,8 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     strata callers <symbol>           who calls a function, transitively
     strata endpoints [--repo R]       every route a service serves
     strata services [--repo R]        which services call which, over HTTP
+    strata streams [--repo R]         which services are joined by a Kafka topic
+    strata branches <field>           what runs only when a config value is set
     strata endpoint <path>            who calls one route, and what serves it
     strata touches <table[.col]>      which FUNCTIONS touch a column, not just which services
     strata lineage <table>            how data reaches a table — source, topic, consumer, sink
@@ -250,6 +253,25 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  if (cmd === "catalog") {
+    if (!cfg.datastores.length) {
+      console.error(`No datastores in ${configPath}. Add them under \`datastores:\` with a`);
+      console.error(`\`urlEnv\` naming the variable in .env that holds each connection string.`);
+      return 2;
+    }
+    console.error(`reading catalogs…`);
+    const cat = await readCatalog(cfg, {
+      env: { ...envFor(configPath), ...process.env } as Record<string, string>,
+      only: args(argv, "store"),
+      onProgress: (l) => console.error(l),
+    });
+    const f = saveCatalog(cfg, cat);
+    const ok = Object.values(cat.stores).filter((s) => !s.error).length;
+    console.error(`\n${ok}/${Object.keys(cat.stores).length} datastore(s) read · ${f}`);
+    console.error(`\nRe-run \`strata build\` to apply it — the schema settles column ambiguity.`);
+    return 0;
+  }
+
   if (cmd === "status") {
     const ix = loadIndex(cfg);
     if (json) { console.log(JSON.stringify(ix.refs, null, 2)); return 0; }
@@ -263,6 +285,16 @@ async function main(): Promise<number> {
     if (ix.empty?.length) {
       console.log(`\n  indexed but EMPTY — answers every question with nothing:`);
       for (const e of ix.empty) console.log(`    · ${e.repo}@${e.ref}`);
+    }
+    const cat = loadCatalog(cfg);
+    if (cat) {
+      console.log(`\n  catalog read ${cat.readAt.slice(0, 16).replace("T", " ")}:`);
+      for (const [name, st] of Object.entries(cat.stores)) {
+        console.log(`    ${name} (${st.engine}/${st.env}): ` +
+          (st.error ? `UNREADABLE — ${st.error}` : `${st.tables.length} tables`));
+      }
+    } else {
+      console.log(`\n  no catalog read — \`strata catalog\` resolves ambiguous columns`);
     }
     const tickets = listTickets(cfg);
     if (tickets.length) console.log(`\n  ticket graphs: ${tickets.join(", ")}`);
@@ -457,6 +489,30 @@ async function main(): Promise<number> {
            `  ${r.kinds.join(",").padEnd(16)} ${r.symbol.repo}/${r.symbol.path}:${r.symbol.line}  ` +
            `${r.symbol.name}  (${r.sites} site(s)) @${r.symbol.ref}`)]
       : [`${argv[1]}: no function found touching it.`], json);
+    return 0;
+  }
+
+  if (cmd === "branches") {
+    const g = loadGraph(cfg);
+    if (!g) { console.error(`No symbol layer. Run \`strata build\`.`); return 2; }
+    const a = branches(g, argv[1] ?? "", arg(argv, "repo") ? { repo: arg(argv, "repo")! } : {});
+    show(a, a.result.length
+      ? [`${a.result.length} call(s) guarded by a condition mentioning "${argv[1]}":`,
+         ...a.result.slice(0, limit).map((r) =>
+           `  when ${r.when}\n       -> ${r.calls}${r.resolved ? "" : "  (target unresolved)"}   ${r.repo}@${r.ref}`)]
+      : [`nothing is guarded by "${argv[1]}".`], json);
+    return 0;
+  }
+
+  if (cmd === "streams") {
+    const g = loadGraph(cfg);
+    if (!g) { console.error(`No pipeline layer. Run \`strata build\`.`); return 2; }
+    const a = streamGraph(g, arg(argv, "repo") ? { repo: arg(argv, "repo")! } : {});
+    show(a, a.result.length
+      ? [`${a.result.length} service-to-service stream edge(s):`,
+         ...a.result.map((e) => `  ${e.from} ~> ${e.to}   topic ${e.topic}\n` +
+           `      produced ${e.producedAt}\n      consumed ${e.consumedAt}`)]
+      : [`no topic is both produced and consumed by indexed services.`], json);
     return 0;
   }
 

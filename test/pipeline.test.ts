@@ -128,3 +128,81 @@ test("a filterless read still registers the collection", () => {
   assert.equal(hits[0]!.table, "order");
   assert.equal(hits[0]!.kind, "STAR");
 });
+
+// ───────────────────────────────────────────── streams, branches, catalog
+
+test("a topic produced by one service and consumed by another is an edge", async () => {
+  const { streamGraph } = await import("../src/query-api.js");
+  const g = {
+    version: 1 as const, builtAt: "now", nodes: [], edges: [], coverage: {},
+    calls: { resolved: 0, ambiguous: 0, external: 0, crossRepo: 0 },
+    endpoints: [], outbound: [], links: [], unlinked: [], sinks: [],
+    topics: [
+      { repo: "a", ref: "master", topic: "notification", role: "produces" as const, file: "p.js", line: 1 },
+      { repo: "b", ref: "master", topic: "notification", role: "consumes" as const, file: "c.ts", line: 2 },
+      { repo: "a", ref: "master", topic: "internal", role: "produces" as const, file: "p.js", line: 3 },
+      { repo: "a", ref: "master", topic: "internal", role: "consumes" as const, file: "q.js", line: 4 },
+      { repo: "c", ref: "master", topic: "orphan", role: "produces" as const, file: "z.js", line: 5 },
+    ],
+  };
+  const a = streamGraph(g);
+  assert.equal(a.result.length, 1, `expected one cross-service edge, got ${a.result.length}`);
+  assert.equal(a.result[0]!.from, "a");
+  assert.equal(a.result[0]!.to, "b");
+  // A service reading its own topic is a queue, not a dependency between services.
+  assert.ok(!a.result.some((e) => e.topic === "internal"), "an in-service queue became an edge");
+  assert.ok(a.blindSpots.some((s) => s.includes("orphan")), "a produced-but-unconsumed topic was not reported");
+});
+
+test("a call inside an if records the condition that guards it", async () => {
+  const { extractSymbols } = await import("../src/symbols.js");
+  const src = [
+    "export function route(cfg: any) {",
+    "  if (cfg.smart_allocation) { return parallel(); }",
+    "  else { return direct(); }",
+    "}",
+  ].join("\n");
+  const out = extractSymbols("svc", "master", "/r", "a.ts", src);
+  const par = out.edges.find((e) => e.raw === "parallel");
+  const dir = out.edges.find((e) => e.raw === "direct");
+  assert.equal(par?.when, "cfg.smart_allocation", "the guard was not recorded");
+  assert.equal(dir?.when, "!(cfg.smart_allocation)", "the else branch was not negated");
+});
+
+test("branches finds what only runs when a config value is set", async () => {
+  const { extractSymbols, resolveEdges } = await import("../src/symbols.js");
+  const { branches } = await import("../src/query-api.js");
+  const out = extractSymbols("svc", "master", "/r", "a.ts",
+    "export function route(cfg: any) { if (cfg.smart_allocation) { return parallel(); } return direct(); }\n" +
+    "export function parallel() {}\nexport function direct() {}\n");
+  const r = resolveEdges(out.nodes, out.edges);
+  const g = {
+    version: 1 as const, builtAt: "now", nodes: out.nodes, edges: r.edges, coverage: {},
+    calls: { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external, crossRepo: r.crossRepo },
+    endpoints: [], outbound: [], links: [], unlinked: [], topics: [], sinks: [],
+  };
+  const a = branches(g, "smart_allocation");
+  assert.ok(a.result.some((x) => x.calls === "parallel"), `missed the guarded call: ${JSON.stringify(a.result)}`);
+  assert.ok(!a.result.some((x) => x.calls === "direct"), "an unguarded call was reported as guarded");
+  // The caveat must always be stated: a condition is quoted, never evaluated.
+  assert.ok(a.blindSpots.some((s) => s.includes("not evaluated")));
+});
+
+test("the catalog settles a column only when exactly one named table has it", async () => {
+  const { columnOwners } = await import("../src/catalog.js");
+  const cat = {
+    version: 1 as const, readAt: "now",
+    stores: {
+      pg: {
+        engine: "postgres", env: "dev", tables: [
+          { schema: "public", table: "riders", columns: ["id", "rider_id", "name"] },
+          { schema: "public", table: "trips", columns: ["id", "trip_id"] },
+        ],
+      },
+    },
+  };
+  const owners = columnOwners(cat);
+  assert.deepEqual([...(owners.get("rider_id") ?? [])], ["riders"], "unique owner not found");
+  // `id` is in both, so it must stay ambiguous — the catalog removes ignorance, not judgement.
+  assert.equal((owners.get("id") ?? new Set()).size, 2, "a shared column was wrongly narrowed");
+});

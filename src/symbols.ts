@@ -53,6 +53,18 @@ export interface Edge {
   /** Unresolved targets keep their raw text, so a later pass can still match them. */
   raw?: string;
   /**
+   * The condition this call sits inside, when it sits inside one.
+   *
+   * An order routes one way when `smart_allocation` is on and another way when it is not, and
+   * that difference is invisible in a call graph: both paths are edges from the same function.
+   * Recording the guard makes "what only happens when this flag is set" answerable, which is
+   * the question a configuration-driven estate actually gets asked.
+   *
+   * The condition's TEXT is kept, not an interpretation of it. Deciding what a condition means
+   * requires evaluating it, which needs the data; quoting it lets a person decide.
+   */
+  when?: string;
+  /**
    * The module the receiver's type was imported from — `@pidge/alert-client`.
    *
    * This is the evidence that decides WHICH definition a call reaches when a class name is
@@ -171,7 +183,34 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
   const isExported = (n: ts.Node): boolean =>
     !!(ts.getCombinedModifierFlags(n as ts.Declaration) & ts.ModifierFlags.Export);
 
+  /** Conditions enclosing the current node, innermost last. */
+  const guards: string[] = [];
+
   const walk = (n: ts.Node): void => {
+    // `if (cfg.smart_allocation) { … }` — the THEN branch is guarded by the condition; the
+    // ELSE branch is guarded by its negation, and saying so is the whole point.
+    if (ts.isIfStatement(n)) {
+      const cond = n.expression.getText(sf).replace(/\s+/g, " ").slice(0, 120);
+      guards.push(cond);
+      walk(n.thenStatement);
+      guards.pop();
+      if (n.elseStatement) {
+        guards.push(`!(${cond})`);
+        walk(n.elseStatement);
+        guards.pop();
+      }
+      walk(n.expression);
+      return;
+    }
+    // `a ? b() : c()` guards each side the same way.
+    if (ts.isConditionalExpression(n)) {
+      const cond = n.condition.getText(sf).replace(/\s+/g, " ").slice(0, 120);
+      walk(n.condition);
+      guards.push(cond); walk(n.whenTrue); guards.pop();
+      guards.push(`!(${cond})`); walk(n.whenFalse); guards.pop();
+      return;
+    }
+
     if (ts.isFunctionDeclaration(n) && n.name) {
       const id = add(n.name.text, "function", n, isExported(n));
       scope.push(id); n.forEachChild(walk); scope.pop(); return;
@@ -276,13 +315,16 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
             holder = typeOf.get(recv.text) ?? "";
           }
           const via = holder ? importedFrom.get(holder) : undefined;
+          const when = guards.length ? guards[guards.length - 1] : undefined;
           edges.push({
             from, to: "", kind: "calls", repo, ref,
             raw: holder ? `${holder}.${method}` : method,
             ...(via ? { via } : {}),
+            ...(when ? { when } : {}),
           });
         } else if (ts.isIdentifier(e)) {
-          edges.push({ from, to: "", kind: "calls", repo, ref, raw: e.text });
+          const when = guards.length ? guards[guards.length - 1] : undefined;
+          edges.push({ from, to: "", kind: "calls", repo, ref, raw: e.text, ...(when ? { when } : {}) });
         }
       }
     }

@@ -21,6 +21,8 @@
     "tsx": "^4.19.2"
   },
   "dependencies": {
+    "@types/pg": "^8.23.1",
+    "pg": "^8.23.1",
     "typescript": "^5.7.2",
     "yaml": "^2.6.1"
   }
