@@ -102,3 +102,47 @@ test("a subquery's WHERE does not leak into the outer query", () => {
   assert.ok(!o.hits.some((h) => h.table === "riders" && h.column === "status"), "status leaked onto riders");
   assert.ok(!o.hits.some((h) => h.table === "orders" && h.column === "name"), "name leaked onto orders");
 });
+
+test("each fact reports the line it is actually on, not where the query opened", () => {
+  // Every fact in a multi-line template used to carry the template's opening line. In a
+  // sixty-line report query that makes "open the evidence" point at a backtick, which defeats
+  // the only guarantee that lets a reader check an answer.
+  const src = [
+    "const q = `",                              // 1
+    "  SELECT ra.login_time_real,",             // 2
+    "         ra.logout_time_real AS out",      // 3
+    "  FROM rider_attendances ra",              // 4
+    "  WHERE ra.rider_id = ${id}",              // 5
+    "    AND ra.status = 'ACTIVE'",             // 6
+    "`;",
+  ].join("\n");
+  const at = (col: string) => extractSql(src).hits.find((h) => h.column === col)?.line;
+  assert.equal(at("login_time_real"), 2);
+  assert.equal(at("logout_time_real"), 3);
+  assert.equal(at("rider_id"), 5);
+  assert.equal(at("status"), 6);
+});
+
+test("an interpolated table name does not make its alias the table", () => {
+  // `FROM ${TT.flatTrips} ft` — blanking the interpolation with SPACES let `FROM` match
+  // straight through to `ft`, inventing a table named after the alias. The fill has to be a
+  // character an identifier cannot contain.
+  const src = "const q = `SELECT ft.trip_id FROM ${TT.flatTrips} ft WHERE ft.id = 1`;";
+  const out = extractSql(src);
+  assert.ok(!out.hits.some((h) => h.table === "ft"), `invented a table from an alias: ${
+    out.hits.map((h) => h.table).join(", ")}`);
+  // And it is reported as a runtime-chosen table rather than silently dropped.
+  assert.ok(out.unsure.some((u) => u.why.includes("interpolated at runtime")),
+    "an interpolated table name was not recorded as a gap");
+});
+
+test("a quoted literal is blanked without shifting the lines after it", () => {
+  const src = [
+    "const q = `",
+    "  SELECT a.x FROM t a",
+    "  WHERE a.label = 'multi word literal'",
+    "    AND a.y = 2",
+    "`;",
+  ].join("\n");
+  assert.equal(extractSql(src).hits.find((h) => h.column === "y")?.line, 4);
+});

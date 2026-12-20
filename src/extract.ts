@@ -284,11 +284,23 @@ function owner(
 function scanClause(
   clause: string, kind: Kind, tables: Array<{ table: string; alias: string }>,
   line: number, hits: Hit[], unsure: Extraction["unsure"], ctes?: Set<string>,
+  /** Offset of this clause within the fragment, and the fragment's text, so each fact can
+   *  report the line it is ACTUALLY on rather than the line the query opened on. */
+  clauseAt = 0, fragText = "",
 ): void {
+  // Newlines before an offset, counted once per call rather than per match.
+  const lineAt = (offsetInClause: number): number => {
+    if (!fragText) return line;
+    const abs = clauseAt + offsetInClause;
+    let n = 0;
+    for (let i = 0; i < abs && i < fragText.length; i++) if (fragText[i] === "\n") n++;
+    return line + n;
+  };
   const re = new RegExp(`(?:(${IDENT})\\.)?(${IDENT})`, "g");
   let m: RegExpExecArray | null;
   while ((m = re.exec(clause))) {
     const col = (m[2] ?? "").toLowerCase();
+    const hitLine = lineAt(m.index);
     if (!col || NOT_A_TABLE.has(col) || SQL_WORDS.has(col) || col.length < 2) continue;
     // `lpad(x, 2)` is a function call, not a column. Checked positionally rather than against
     // a list of function names, because every dialect adds its own and a list is never done.
@@ -298,7 +310,7 @@ function scanClause(
     const o = owner(m[1] ?? "", tables);
     if (!o.table) {
       unsure.push({
-        line, why: `\`${col}\` is not qualified and the statement names ${tables.length} tables`,
+        line: hitLine, why: `\`${col}\` is not qualified and the statement names ${tables.length} tables`,
         evidence: clause.trim().slice(0, 120),
         // The tables the STATEMENT names, not the clause. A bare column sits in a WHERE while
         // its candidate tables sit in the FROM, so without carrying them here nothing
@@ -315,7 +327,7 @@ function scanClause(
     if (!o.sure) {
       const q = (m[1] ?? "").toLowerCase();
       unsure.push({
-        line,
+        line: hitLine,
         why: ctes?.has(q)
           ? `\`${q}\` names a subquery (CTE or derived table), so \`${col}\` belongs to whatever it selected`
           : `qualifier \`${q}\` is not declared in this statement`,
@@ -323,7 +335,7 @@ function scanClause(
       });
       continue;
     }
-    hits.push({ table: o.table, column: col, kind, line, evidence: clause.trim().slice(0, 160) });
+    hits.push({ table: o.table, column: col, kind, line: hitLine, evidence: clause.trim().slice(0, 160) });
   }
 }
 
@@ -388,12 +400,12 @@ function wordsAt(sql: string, d: Int32Array, word: string): Array<{ at: number; 
  * the close of the parenthesis the region lives in — so a subquery's WHERE cannot run on past
  * its own closing bracket and swallow the outer query's columns.
  */
-function segments(sql: string, start: string, ends: string[]): string[] {
+function segments(sql: string, start: string, ends: string[]): Array<{ text: string; at: number }> {
   const d = depths(sql);
   const starts = wordsAt(sql, d, start);
   if (!starts.length) return [];
   const terminators = ends.flatMap((e) => wordsAt(sql, d, e));
-  const out: string[] = [];
+  const out: Array<{ text: string; at: number }> = [];
 
   for (const s0 of starts) {
     const from = s0.at + start.length;
@@ -405,30 +417,37 @@ function segments(sql: string, start: string, ends: string[]): string[] {
     for (const t of terminators) {
       if (t.at > s0.at && t.at < stop && t.depth === s0.depth) stop = t.at;
     }
-    out.push(sql.slice(from, stop));
+    out.push({ text: sql.slice(from, stop), at: from });
   }
   return out;
 }
 
-function clauses(sql: string): Array<{ kind: Kind; text: string }> {
-  const out: Array<{ kind: Kind; text: string }> = [];
-  const push = (kind: Kind, text?: string) => { if (text && text.trim()) out.push({ kind, text }); };
+function clauses(sql: string): Array<{ kind: Kind; text: string; at: number }> {
+  const out: Array<{ kind: Kind; text: string; at: number }> = [];
+  const push = (kind: Kind, text?: string, at = 0) => {
+    if (text && text.trim()) out.push({ kind, text, at });
+  };
   const all = (kind: Kind, start: string, ends: string[]) => {
-    for (const t of segments(sql, start, ends)) push(kind, t);
+    for (const t of segments(sql, start, ends)) push(kind, t.text, t.at);
   };
 
   // `expr AS name` names an OUTPUT column, not a stored one. Dropping the alias keeps invented
   // columns out: `… AS total_login_minutes` labels a computed value no table has.
   for (const t of segments(sql, "select", ["from"])) {
-    push("PROJECTS", t.replace(/\bas\s+[A-Za-z_][A-Za-z0-9_]*/gi, " "));
+    // The alias is blanked, not removed, so the offsets of the columns before it hold.
+    push("PROJECTS", t.text.replace(/\bas\s+[A-Za-z_][A-Za-z0-9_]*/gi, (m) => m.replace(/[^\n]/g, " ")), t.at);
   }
   all("FILTERS", "where", ["group", "order", "limit", "returning"]);
   all("FILTERS", "group", ["order", "limit", "having"]);
   all("FILTERS", "order", ["limit"]);
-  for (const m of sql.matchAll(/\bon\b([\s\S]*?)(?=\b(?:join|where|group|order|limit)\b|$)/gi)) push("FILTERS", m[1]);
+  for (const m of sql.matchAll(/\bon\b([\s\S]*?)(?=\b(?:join|where|group|order|limit)\b|$)/gi)) {
+    push("FILTERS", m[1], m.index + 2);
+  }
   all("WRITES", "set", ["where", "returning"]);
   // INSERT … (cols) — the parenthesised list right after the table.
-  for (const m of sql.matchAll(/\binsert\s+into\s+\S+\s*\(([^)]*)\)/gi)) push("WRITES", m[1] ?? "");
+  for (const m of sql.matchAll(/\binsert\s+into\s+\S+\s*\(([^)]*)\)/gi)) {
+    push("WRITES", m[1] ?? "", m.index + m[0].indexOf("(") + 1);
+  }
   return out;
 }
 
@@ -454,18 +473,32 @@ export function extractSql(src: string): Extraction {
     // A template whose TABLE name is interpolated is a genuine blind spot and is reported
     // separately below; this only stops the interpolated expression from being mistaken for
     // schema.
+    /**
+     * Blank a span without changing its length or its newlines.
+     *
+     * Offsets into the cleaned text have to keep pointing at the same character of the
+     * original, because the LINE of each fact is computed from them. Substituting a different
+     * number of characters shifts everything after it, and every column in a sixty-line query
+     * ends up reported at the line the template opened on.
+     */
+    // Filled with `?`, not spaces. A space would let `FROM ${TT.flatTrips} ft` read as
+     // `FROM            ft`, capturing the ALIAS as the table name — a table called `ft` that
+     // exists nowhere. `?` is not an identifier character, so the clause correctly resolves to
+     // no table at all, which is the truth: the table name is chosen at runtime.
+    const blank = (m: string): string => m.replace(/[^\n]/g, "?");
+
     const sql = frag.text
-      .replace(/\$\{[^}]*\}/g, " ? ")
+      .replace(/\$\{[^}]*\}/g, blank)
       // A quoted literal INSIDE the SQL is a value, not schema. Without this the format string
       // in `to_char(t, 'YYYY-MM-DD HH24')` is read as the columns `yyyy`, `mm`, `dd`, `hh24`.
-      .replace(/'(?:[^']|'')*'/g, " ? ")
+      .replace(/'(?:[^']|'')*'/g, blank)
       // `AT TIME ZONE` is an operator spelled as three bare identifiers. Stripped as a PHRASE
       // rather than by blacklisting the words: `zone` and `time` are perfectly good column
       // names in a logistics schema, and blacklisting them loses real columns.
-      .replace(/\bat\s+time\s+zone\b/gi, " ")
+      .replace(/\bat\s+time\s+zone\b/gi, blank)
       // Bind parameters are not columns either. `:riderId`, `$1`, `@name` are placeholders the
       // driver fills — reporting them as columns invents fields no table has.
-      .replace(/[:@][A-Za-z_][A-Za-z0-9_]*|\$\d+/g, " ? ");
+      .replace(/[:@][A-Za-z_][A-Za-z0-9_]*|\$\d+/g, blank);
     const tables = tablesIn(sql, fileCtes);
     if (!tables.length) continue;
 
@@ -479,7 +512,9 @@ export function extractSql(src: string): Extraction {
         hits.push({ table: t.table, column: "", kind: "STAR", line: frag.line, evidence: sql.trim().slice(0, 160) });
       }
     }
-    for (const c of clauses(sql)) scanClause(c.text, c.kind, tables, frag.line, hits, unsure, fileCtes);
+    for (const c of clauses(sql)) {
+      scanClause(c.text, c.kind, tables, frag.line, hits, unsure, fileCtes, c.at, sql);
+    }
   }
   return { hits: dedupe(hits), unsure };
 }

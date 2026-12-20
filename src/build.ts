@@ -226,6 +226,19 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
   const resolvedGaps = resolveWithCatalog(ix, loadCatalog(cfg));
   if (resolvedGaps) say(`  catalog resolved ${resolvedGaps} previously ambiguous column(s)`);
 
+  // One fact per (branch, table, column, kind, file, line). The same column named twice on one
+  // line is one fact; counting it twice inflates every "N sites" figure a reader uses to judge
+  // how entangled something is.
+  const before = ix.usages.length;
+  const seenFact = new Set<string>();
+  ix.usages = ix.usages.filter((u) => {
+    const k = `${u.repo}|${u.ref}|${u.table}|${u.column}|${u.kind}|${u.evidence.path}|${u.evidence.line}`;
+    if (seenFact.has(k)) return false;
+    seenFact.add(k);
+    return true;
+  });
+  if (before !== ix.usages.length) say(`  removed ${before - ix.usages.length} duplicate fact(s)`);
+
   let calls = { resolved: 0, ambiguous: 0, external: 0, crossRepo: 0 };
   if (wantSymbols) {
     const r = resolveEdges(nodes, edges);
