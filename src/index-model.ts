@@ -1,4 +1,15 @@
-import type { Kind } from "./extract.js";
+/**
+ * How a piece of code touches a column, ordered by how much a change to it hurts.
+ *
+ * Defined with the model rather than with the parser: the ranking is what every query sorts
+ * by and what every reader interprets, so it belongs where the data is described. The parser
+ * produces these; it does not own them.
+ */
+export type Kind = "WRITES" | "FILTERS" | "PROJECTS" | "STAR" | "DEFINES";
+
+export const KIND_RANK: Record<Kind, number> = {
+  WRITES: 0, DEFINES: 1, FILTERS: 2, PROJECTS: 3, STAR: 4,
+};
 
 /**
  * The index: one file, no service, no credentials.

@@ -206,3 +206,33 @@ test("the catalog settles a column only when exactly one named table has it", as
   // `id` is in both, so it must stay ambiguous — the catalog removes ignorance, not judgement.
   assert.equal((owners.get("id") ?? new Set()).size, 2, "a shared column was wrongly narrowed");
 });
+
+test("a Spark batch job's jdbc sink and database source are both found", () => {
+  // Not every warehouse table arrives by Kafka. Seven jobs in this estate read Mongo and write
+  // ClickHouse on a schedule; a pipeline layer that only models streams reports those tables
+  // as having no source at all, which reads as "nothing loads this".
+  const src = [
+    'mongo_uri = os.getenv("MONGO_DB_URI")',
+    'clickhouse_url = f"jdbc:clickhouse://{ch_host}:{ch_port}/{ch_db}"',
+    'spark = SparkSession.builder.config("spark.mongodb.read.connection.uri", mongo_uri).getOrCreate()',
+    'final_df.write.option("batchsize", 25000).jdbc(url=clickhouse_url, table="alert_logs", mode="append")',
+  ].join("\n");
+  const out = extractPipeline("pipe", "develop", "alert_logs.py", src, CDC);
+
+  assert.equal(out.sinks.length, 1, "the .jdbc(table=…) sink form was missed");
+  assert.equal(out.sinks[0]!.target, "alert_logs");
+  assert.equal(out.sinks[0]!.engine, "clickhouse");
+  assert.ok(out.sources.some((s) => s.engine === "mongodb"), "the Mongo source was missed");
+  assert.equal(out.topics.length, 0, "a batch job is not a stream");
+});
+
+test("one source per engine per file, however the connector is spelled", () => {
+  // Spark connectors are configured across several lines; each is one source, not five.
+  const src = [
+    '.config("spark.mongodb.read.connection.uri", uri)',
+    '.config("spark.mongodb.read.tls.enabled", "true")',
+    '.config("spark.jars", "/opt/mongo-spark-connector_2.12-10.4.0-all.jar")',
+  ].join("\n");
+  const out = extractPipeline("p", "develop", "x.py", src, CDC);
+  assert.equal(out.sources.filter((s) => s.engine === "mongodb").length, 1);
+});

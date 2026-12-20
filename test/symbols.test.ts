@@ -256,3 +256,23 @@ test("an ambiguous qualified name with no import stays unresolved", () => {
   assert.ok(!r.edges.some((e) => e.raw === "C.go" && e.to), "picked one of two equal candidates");
   assert.ok(r.ambiguous >= 1, "the ambiguity was not counted");
 });
+
+test("a near miss suggests the real name instead of a dead end", async () => {
+  // A document said `addLog`; the code has `addLogs`. An honest "not found" sent the reader
+  // to grep, which is the thing this replaces.
+  const a = extractSymbols("svc", "master", "/r", "a.ts",
+    "export class MongoAlertDatabase { addLogs(x: unknown) {} }\n");
+  const g = graph(a.nodes, a.edges);
+  const miss = callers(g, "MongoAlertDatabase.addLog");
+  assert.ok(miss.blindSpots.some((s) => s.includes("addLogs")),
+    `no suggestion offered: ${miss.blindSpots.join(" | ")}`);
+
+  // And it must not offer substrings that merely overlap — `add` and `log` are both inside
+  // `addlog`, and each one has to be checked before it can be dismissed.
+  const noisy = extractSymbols("svc", "master", "/r", "b.ts",
+    "export class Q { add(x: number) {} }\nexport function log() {}\n");
+  const g2 = graph([...a.nodes, ...noisy.nodes], [...a.edges, ...noisy.edges]);
+  const hint = callers(g2, "MongoAlertDatabase.addLog").blindSpots.find((s) => s.includes("did you mean")) ?? "";
+  assert.ok(hint.includes("addLogs"), "lost the real suggestion");
+  assert.ok(!/\badd\b|\blog\b/.test(hint.replace(/addLogs/g, "")), `offered noise: ${hint}`);
+});

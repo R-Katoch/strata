@@ -5,7 +5,7 @@ import type { GraphConfig } from "./config.js";
 import { keep } from "./build.js";
 import { extractSql, extractDefinitions, KIND_RANK, type Kind } from "./extract.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
-import type { SymbolGraph } from "./build.js";
+import type { SymbolGraph } from "./graph.js";
 import type { Index, Usage, Gap } from "./index-model.js";
 
 /**

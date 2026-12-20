@@ -8,8 +8,11 @@ import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
 import { extractApi, linkCalls, type Endpoint, type Outbound, type Link } from "./api.js";
 import { extractMongo } from "./mongo.js";
-import { extractPipeline, type Topic, type Sink } from "./pipeline.js";
+import { extractPipeline, type Topic, type Sink, type Source } from "./pipeline.js";
 import { loadCatalog, columnOwners, type Catalog } from "./catalog.js";
+import type { SymbolGraph } from "./graph.js";
+
+export type { SymbolGraph } from "./graph.js";
 
 /**
  * Building the index.
@@ -49,28 +52,6 @@ export interface BuildOptions {
 
 export interface BuildOutput { index: Index; graph: SymbolGraph }
 
-export interface SymbolGraph {
-  version: 1;
-  builtAt: string;
-  nodes: SymbolNode[];
-  edges: Edge[];
-  /** Per-language file counts, so a repo that parsed nothing says so instead of looking fine. */
-  coverage: Record<string, { files: number; parsed: number; calls: number }>;
-  /** Call sites by how they resolved. Never guessed — see `resolveEdges`. */
-  calls: { resolved: number; ambiguous: number; external: number; crossRepo: number };
-  /** Routes each service serves. */
-  endpoints: Endpoint[];
-  /** HTTP calls each service makes. */
-  outbound: Outbound[];
-  /** Calls matched to the endpoint they reach — only where the match was unique. */
-  links: Link[];
-  /** Calls that reached nothing, with the reason. A hole stated is not a hole hidden. */
-  unlinked: Array<{ call: Outbound; why: string }>;
-  /** Kafka topics produced to and consumed from. */
-  topics: Topic[];
-  /** Warehouse tables written into. */
-  sinks: Sink[];
-}
 
 export async function build(cfg: GraphConfig, opts: BuildOptions = {}): Promise<Index> {
   return (await buildAll(cfg, opts)).index;
@@ -85,6 +66,7 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
   const outbound: Outbound[] = [];
   const topics: Topic[] = [];
   const sinks: Sink[] = [];
+  const sources: Source[] = [];
   const coverage: SymbolGraph["coverage"] = {};
   const say = opts.onProgress ?? (() => {});
   const wanted = opts.only?.length ? new Set(opts.only) : null;
@@ -156,6 +138,7 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
           const pipe = extractPipeline(repo.name, ref, path, src, cfg.patterns.cdcTopic ?? "");
           topics.push(...pipe.topics);
           sinks.push(...pipe.sinks);
+          sources.push(...pipe.sources);
         }
       }
 
@@ -255,7 +238,7 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
     index: ix,
     graph: {
       version: 1, builtAt: ix.builtAt, nodes, edges, coverage, calls,
-      endpoints, outbound, links, unlinked, topics, sinks,
+      endpoints, outbound, links, unlinked, topics, sinks, sources,
     },
   };
 }

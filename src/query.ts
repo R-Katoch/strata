@@ -1,5 +1,5 @@
 import { KIND_RANK, type Kind } from "./extract.js";
-import type { SymbolGraph } from "./build.js";
+import type { SymbolGraph } from "./graph.js";
 import type { SymbolNode } from "./symbols.js";
 import { refsOf, staleness, wasIndexed, type Index, type Usage } from "./index-model.js";
 
@@ -285,7 +285,14 @@ export function callers(
     a.symbol.name.localeCompare(b.symbol.name));
 
   const blindSpots: string[] = [];
-  if (!seeds.length) blindSpots.push(`no symbol named "${target}" is indexed — check the spelling, or the branch`);
+  if (!seeds.length) {
+    blindSpots.push(`no symbol named "${target}" is indexed — check the spelling, or the branch`);
+    // A near miss is the common case and the one an exact-match answer handles worst: a
+    // document said `addLog`, the code had `addLogs`, and the honest "not found" sent the
+    // reader to grep. Naming the close matches turns a dead end into the next query.
+    const near = nearestNames(g.nodes.map((n) => n.name), target);
+    if (near.length) blindSpots.push(`did you mean: ${near.join(", ")}`);
+  }
   if (g.calls.ambiguous) {
     blindSpots.push(`${g.calls.ambiguous} call site(s) name a function defined in more than one ` +
       `place and were NOT resolved to any of them — callers of those are missing from this answer`);
@@ -304,6 +311,36 @@ export function callers(
       `than this, so treat the list as a sample and narrow the question`);
   }
   return answer;
+}
+
+/**
+ * Names close enough to be what was meant.
+ *
+ * Deliberately narrow: a substring match either way, or a one-character difference in length.
+ * A looser distance would offer a list of plausible-looking wrong answers, which is worse than
+ * none — the reader has to check each one.
+ */
+function nearestNames(all: string[], target: string): string[] {
+  // Both sides are reduced to their last segment before comparing. `Class.addLog` and
+  // `Class.addLogs` differ by one character in the part that matters; comparing the full
+  // names against short ones finds nothing, which is how the suggestion silently never fired.
+  const short = (n: string) => n.slice(n.lastIndexOf(".") + 1).toLowerCase();
+  const t = short(target);
+  if (t.length < 4) return [];
+  // Scored, not merely matched. `add` and `log` are both substrings of `addlog`, and offering
+  // them is worse than offering nothing: each one has to be checked before it can be dismissed.
+  // A real near miss differs by a character or two in a name of comparable length.
+  const scored: Array<{ name: string; delta: number }> = [];
+  for (const name of all) {
+    const sh = short(name);
+    if (sh === t || sh.length < 4) continue;
+    const delta = Math.abs(sh.length - t.length);
+    if (delta > 2) continue;
+    if (!sh.includes(t) && !t.includes(sh)) continue;
+    scored.push({ name, delta });
+  }
+  scored.sort((a, b) => a.delta - b.delta || a.name.localeCompare(b.name));
+  return [...new Set(scored.map((x) => x.name))].slice(0, 5);
 }
 
 /** The functions that touch a column — the join between the two layers. */

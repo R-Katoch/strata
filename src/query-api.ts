@@ -1,6 +1,6 @@
-import type { SymbolGraph } from "./build.js";
+import type { SymbolGraph } from "./graph.js";
 import { normalisePath, type Endpoint, type Link } from "./api.js";
-import type { Topic, Sink } from "./pipeline.js";
+import type { Topic, Sink, Source } from "./pipeline.js";
 import type { Answer } from "./query.js";
 
 /**
@@ -135,7 +135,7 @@ export function didYouMean(g: SymbolGraph, term: string): string[] {
 
 
 export interface LineageHop {
-  stage: "source table" | "kafka topic" | "consumer" | "warehouse table";
+  stage: "source table" | "kafka topic" | "consumer" | "batch job" | "reads from" | "warehouse table";
   what: string;
   where?: string;
   detail?: string;
@@ -191,6 +191,29 @@ export function lineage(g: SymbolGraph, table: string): Answer<LineageHop[]> {
       stage: "consumer", what: t.file.replace(/^.*\//, ""),
       where: `${t.repo}/${t.file}:${t.line}`,
     });
+  }
+
+  // A batch job: not every warehouse table arrives by stream. Where a file writes this table
+  // and also reads a database directly, that read IS the source, and saying so is the
+  // difference between "loaded by alert_logs.py from Mongo" and "nothing loads this".
+  for (const sink of intoHere) {
+    const inSameFile = g.sources.filter((src) =>
+      src.repo === sink.repo && src.ref === sink.ref && src.file === sink.file);
+    for (const src of inSameFile) {
+      once({
+        stage: "reads from", what: src.target ? `${src.engine}:${src.target}` : src.engine,
+        where: `${src.repo}/${src.file}:${src.line}`,
+        detail: src.target ? "read directly by a batch job" :
+          "read directly by a batch job; the collection is configured at runtime",
+      });
+    }
+    if (inSameFile.length) {
+      once({
+        stage: "batch job", what: sink.file.replace(/^.*\//, ""),
+        where: `${sink.repo}/${sink.file}:${sink.line}`,
+        detail: "scheduled, not streamed — the schedule lives in the deployment, not the code",
+      });
+    }
   }
 
   // The warehouse tables written by the same files that consume those topics.

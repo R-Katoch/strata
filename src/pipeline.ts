@@ -50,9 +50,29 @@ export interface Sink {
   line: number;
 }
 
+/**
+ * Where a batch job READS from, when it is not a stream.
+ *
+ * Not every warehouse table arrives by Kafka. A large share of this kind of estate is loaded
+ * by scheduled Spark jobs reading a database directly — Mongo to ClickHouse, Postgres to
+ * ClickHouse — and a pipeline layer that only models streams reports those tables as having no
+ * source at all, which reads as "nothing loads this" rather than "I only looked for queues".
+ */
+export interface Source {
+  repo: string;
+  ref: string;
+  /** mongodb | postgres | clickhouse | jdbc */
+  engine: string;
+  /** The collection or table read, when it is written down rather than configured at runtime. */
+  target?: string;
+  file: string;
+  line: number;
+}
+
 export interface PipelineExtract {
   topics: Topic[];
   sinks: Sink[];
+  sources: Source[];
 }
 
 /**
@@ -99,9 +119,9 @@ export function extractPipeline(
   const ext = extOf(file);
   if (ext === ".py") return pythonPipeline(repo, ref, file, src, cdcTemplate);
   if ([".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"].includes(ext)) {
-    return tsPipeline(repo, ref, file, src, cdcTemplate);
+    return { ...tsPipeline(repo, ref, file, src, cdcTemplate), sources: [] };
   }
-  return { topics: [], sinks: [] };
+  return { topics: [], sinks: [], sources: [] };
 }
 
 /**
@@ -116,6 +136,7 @@ function pythonPipeline(
 ): PipelineExtract {
   const topics: Topic[] = [];
   const sinks: Sink[] = [];
+  const sources: Source[] = [];
   const lines = src.split("\n");
 
   /** Variable → literal, so `KafkaConsumer(kafka_topic)` resolves to the name. */
@@ -177,6 +198,20 @@ function pythonPipeline(
       sinks.push({ repo, ref, engine: engineFrom(helper[1]), target: helper[2], file, line: ln });
     }
 
+    // `final_df.write.jdbc(url=clickhouse_url, table="alert_logs", mode="append")` — the other
+    // Spark sink form, and the one every scheduled Mongo-to-warehouse job here uses.
+    const jdbcWrite = /\.jdbc\s*\([^)]*\btable\s*=\s*["']([^"']+)["']/i.exec(line);
+    if (jdbcWrite?.[1]) {
+      sinks.push({ repo, ref, engine: engineFrom(src), target: jdbcWrite[1], file, line: ln });
+    }
+
+    // A Spark job reading a database directly, rather than a stream.
+    if (/spark\.mongodb\.read|mongo-spark-connector|format\(\s*["']mongodb?["']/i.test(line)) {
+      sources.push({ repo, ref, engine: "mongodb", file, line: ln, ...(vars.get("mongo_collection") ? { target: vars.get("mongo_collection")! } : {}) });
+    }
+    const jdbcRead = /spark\.read[\s\S]{0,40}format\(\s*["']jdbc["']/i.exec(line);
+    if (jdbcRead) sources.push({ repo, ref, engine: engineFrom(src), file, line: ln });
+
     // Plain INSERT INTO against a warehouse, in a string.
     const ins = /INSERT\s+INTO\s+([a-z_][\w]*(?:\.[\w]+)?)/i.exec(line);
     if (ins?.[1] && /clickhouse|_dwh|warehouse/i.test(src)) {
@@ -184,13 +219,25 @@ function pythonPipeline(
     }
   });
 
-  return { topics, sinks };
+  // A job reading one database and writing another IS the pipeline, even with no topic.
+  return { topics, sinks, sources: dedupeSources(sources) };
+}
+
+/** One source per engine per file: the connector is configured over several lines. */
+function dedupeSources(sources: Source[]): Source[] {
+  const seen = new Set<string>();
+  return sources.filter((s) => {
+    const k = `${s.repo}|${s.ref}|${s.file}|${s.engine}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
 }
 
 /** TypeScript producers and consumers — Nest microservices and the kafkajs client. */
 function tsPipeline(
   repo: string, ref: string, file: string, src: string, cdcTemplate: string,
-): PipelineExtract {
+): { topics: Topic[]; sinks: Sink[] } {
   if (!/kafka|@EventPattern|@MessagePattern|producer|consumer|emit\(/i.test(src)) {
     return { topics: [], sinks: [] };
   }

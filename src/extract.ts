@@ -1,3 +1,5 @@
+import { type Kind, KIND_RANK } from "./index-model.js";
+export { type Kind, KIND_RANK };
 /**
  * Finding where code touches a table or a column — and HOW it touches it.
  *
@@ -23,7 +25,7 @@
  * this whole design exists to prevent.
  */
 
-export type Kind = "WRITES" | "FILTERS" | "PROJECTS" | "STAR" | "DEFINES";
+
 
 export interface Hit {
   table: string;
@@ -573,6 +575,4 @@ function dedupe(hits: Hit[]): Hit[] {
 }
 
 /** Rank order for presenting hits: a write before a filter before a projection. */
-export const KIND_RANK: Record<Kind, number> = {
-  WRITES: 0, DEFINES: 1, FILTERS: 2, PROJECTS: 3, STAR: 4,
-};
+
