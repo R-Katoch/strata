@@ -61,9 +61,8 @@ export function loadCatalog(cfg: GraphConfig): Catalog | null {
   try { return JSON.parse(readFileSync(f, "utf8")) as Catalog; } catch { return null; }
 }
 
-/** Read `.env` beside the config, without exporting anything into this process. */
-export function envFor(configPath: string): Record<string, string> {
-  const p = join(dirname(resolve(configPath)), ".env");
+/** Read a dotenv FILE, without exporting anything into this process. */
+export function envFile(p: string): Record<string, string> {
   const out: Record<string, string> = {};
   if (!existsSync(p)) return out;
   for (const line of readFileSync(p, "utf8").split("\n")) {
@@ -74,6 +73,11 @@ export function envFor(configPath: string): Record<string, string> {
     out[m[1]] = v;
   }
   return out;
+}
+
+/** Read `.env` beside the config. */
+export function envFor(configPath: string): Record<string, string> {
+  return envFile(join(dirname(resolve(configPath)), ".env"));
 }
 
 /** Catalog query per engine. Read-only by construction — these are the only statements sent. */

@@ -73,7 +73,15 @@ const ENGINES: Array<[RegExp, string]> = [
   [/\b(ELASTIC|OPENSEARCH)/, "elasticsearch"],
   [/\b(TIMESCALE|TSDB)/, "postgres"],
 ];
-const CONNECTION = /(URL|URI|DSN|CONN|CONNECTION|HOST|ENDPOINT|STRING|CREDENTIAL|_DB$|DATABASE)/;
+/**
+ * A connection variable ENDS with a connection word.
+ *
+ * Merely containing one is far too loose: `CLICKHOUSE_DATABASE` names a database, not a way to
+ * reach it, and `MONGO_CONNECT_TIMEOUT_MS` is a timeout. Both were being presented as accesses
+ * to fill in — noise the reader has to recognise and dismiss, which is exactly what makes a
+ * generated file get ignored.
+ */
+const CONNECTION = /(_|^)(URL|URI|DSN|CONNECTION|CONNECTION_STRING|ENDPOINT|HOST|HOSTS)$/;
 
 function classify(name: string): { kind: DiscoveredVar["kind"]; engine?: string } {
   for (const [re, engine] of ENGINES) {
@@ -221,6 +229,52 @@ export function parseEnv(text: string): Record<string, string> {
     let v = (m[2] ?? "").trim();
     if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
     out[m[1]] = v;
+  }
+  return out;
+}
+
+
+/**
+ * Turn discovered variables into datastore entries for `graph.yml`.
+ *
+ * Without this the discovery is decorative: `init` finds that the code reads `ORDERS_DB_URL`,
+ * writes it into `.env` for someone to fill, and then nothing ever uses it because no
+ * datastore was configured. The person is left to work out, from nothing, that they must hand-
+ * write a `datastores:` block whose shape is documented nowhere they have looked.
+ *
+ * The engine comes from the variable NAME, which is the only evidence available before a
+ * connection is made. Where the name does not say, the entry is still written with the engine
+ * left for a human — a stated unknown that can be corrected in one word, rather than a silent
+ * omission that has to be discovered.
+ */
+export function datastoreEntries(vars: DiscoveredVar[]): Array<{
+  name: string; engine: string; env: string; urlEnv: string;
+}> {
+  const out: Array<{ name: string; engine: string; env: string; urlEnv: string }> = [];
+  const seen = new Set<string>();
+
+  for (const v of vars) {
+    if (v.kind !== "datastore") continue;
+    const engine = v.engine ?? "unknown";
+
+    // `PG_DEV_URL` -> `pg-dev`; `CLICKHOUSE_URL` -> `clickhouse`. A readable handle, derived
+    // rather than invented, so the entry can be matched to the variable at a glance.
+    const base = v.name
+      .replace(/_(URL|URI|DSN|CONNECTION|CONN|STRING)$/i, "")
+      .toLowerCase().replace(/_/g, "-");
+    let name = base;
+    for (let i = 2; seen.has(name); i++) name = `${base}-${i}`;
+    seen.add(name);
+
+    // An environment named in the variable is worth keeping: a schema differs between dev and
+    // prod, and a column that exists in one and not the other is exactly the surprise worth
+    // catching.
+    const env = /(^|[_-])(dev|development)([_-]|$)/i.test(v.name) ? "dev"
+      : /(^|[_-])(stg|staging)([_-]|$)/i.test(v.name) ? "staging"
+      : /(^|[_-])(prod|production)([_-]|$)/i.test(v.name) ? "prod"
+      : "unknown";
+
+    out.push({ name, engine, env, urlEnv: v.name });
   }
   return out;
 }

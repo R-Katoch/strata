@@ -12,7 +12,7 @@ import {
   saveTicket, loadTicket, listTickets, applyTicketGraph,
 } from "./overlay.js";
 import { emitSkills } from "./emit.js";
-import { readCatalog, saveCatalog, loadCatalog, envFor } from "./catalog.js";
+import { readCatalog, saveCatalog, loadCatalog, envFor, envFile } from "./catalog.js";
 import { endpoints, serviceGraph, endpointCallers, didYouMean, lineage, pipelineSummary, streamGraph, branches } from "./query-api.js";
 
 /**
@@ -63,6 +63,7 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     --ticket <id>     answer against a ticket's version of the graph
     --ref <ref>       restrict to one branch
     --limit <n>       cap a list (default 40)
+    --env <path>      dotenv file holding datastore credentials (catalog only)
     --fetch           update remote-tracking refs first (build only)
     --offline         do not ask the remote where refs point (build only)
     --no-symbols      skip the symbol layer (faster; data facts only)
@@ -260,8 +261,15 @@ async function main(): Promise<number> {
       return 2;
     }
     console.error(`reading catalogs…`);
+    // `--env` names the file to read credentials from, because the one that holds them is
+    // often not beside graph.yml — and relying on the shell to source it means one unquoted
+    // character aborts the load silently, taking every variable after it.
     const cat = await readCatalog(cfg, {
-      env: { ...envFor(configPath), ...process.env } as Record<string, string>,
+      env: {
+        ...envFor(configPath),
+        ...(arg(argv, "env") ? envFile(resolve(arg(argv, "env")!)) : {}),
+        ...process.env,
+      } as Record<string, string>,
       only: args(argv, "store"),
       onProgress: (l) => console.error(l),
     });

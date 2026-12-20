@@ -7,7 +7,7 @@ import {
   DEFAULT_TOKEN_ENV, DEFAULT_USER_ENV,
   type ForgeKind, type RemoteRepo,
 } from "./forge.js";
-import { discoverEnv, renderEnv, parseEnv, type DiscoveredVar, type DiscoverTarget } from "./discover.js";
+import { discoverEnv, renderEnv, parseEnv, datastoreEntries, type DiscoveredVar, type DiscoverTarget } from "./discover.js";
 
 /**
  * `strata init` — from nothing to a working index, in a terminal, resumably.
@@ -44,6 +44,8 @@ export interface InitState {
   repos: Array<{ name: string; refs: string[] }>;
   /** Names of vars the user still has to fill for schema-aware answers. */
   pendingCredentials: string[];
+  /** Datastores derived from the variables the code reads. */
+  datastores?: Array<{ name: string; engine: string; env: string; urlEnv: string }>;
   updatedAt: string;
 }
 
@@ -337,13 +339,18 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
     }
     if (!picked.length) throw new Error("no repository could be read");
 
-    writeGraphYml(cfgPath, st, picked);
-    say();
-    say(`Wrote ${cfgPath} — ${picked.length} repos, ${picked.reduce((n, r) => n + r.refs.length, 0)} branches.`);
-
     say();
     say(`Reading your code for the accesses it needs…`);
     const vars = await discoverEnv(targets, say);
+
+    // Datastores are written from what the code actually reads, so a connection filled into
+    // `.env` is already wired to something that will use it.
+    st.datastores = datastoreEntries(vars);
+    writeGraphYml(cfgPath, st, picked);
+    say();
+    say(`Wrote ${cfgPath} — ${picked.length} repos, ` +
+        `${picked.reduce((n, r) => n + r.refs.length, 0)} branches, ` +
+        `${st.datastores.length} datastore(s).`);
     const required = [st.tokenEnv, ...(st.userEnv ? [st.userEnv] : [])].filter(Boolean);
     const existing = existsSync(envPath) ? readFileSync(envPath, "utf8") : "";
     const forgeVars: DiscoveredVar[] = required.map((name) => ({
@@ -447,8 +454,20 @@ function writeGraphYml(cfgPath: string, st: InitState, repos: InitState["repos"]
   }
   lines.push(
     ``,
-    `# Datastores to read schema from. \`urlEnv\` names the variable in .env — never the value.`,
-    `datastores: []`,
+    `# Datastores to read schema from, derived from the variables your code reads.`,
+    `#`,
+    `# \`urlEnv\` names the variable in .env — never the value. Only the catalog is read`,
+    `# (table and column names), never a row, and \`strata catalog\` uses it to settle columns`,
+    `# a parser cannot attribute. Add \`userEnv\`/\`passwordEnv\` when credentials are kept`,
+    `# apart from the URL, and correct any engine marked unknown.`,
+    ...(st.datastores?.length
+      ? ["datastores:", ...st.datastores.flatMap((d) => [
+          `  - name: ${d.name}`,
+          `    engine: ${d.engine}`,
+          `    env: ${d.env}`,
+          `    urlEnv: ${d.urlEnv}`,
+        ])]
+      : ["datastores: []"]),
     ``,
     `patterns:`,
     `  internalPackages: []           # e.g. "@acme/" — tells internal deps from third-party`,

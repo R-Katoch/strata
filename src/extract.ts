@@ -42,7 +42,7 @@ export interface Extraction {
    * name, a raw query assembled at runtime. Reported, never dropped — "incomplete here" is a
    * finding, and its absence is what makes an empty result look like proof.
    */
-  unsure: Array<{ line: number; why: string; evidence: string }>;
+  unsure: Array<{ line: number; why: string; evidence: string; tables?: string[]; column?: string }>;
 }
 
 const IDENT = "[A-Za-z_][A-Za-z0-9_]*";
@@ -300,6 +300,11 @@ function scanClause(
       unsure.push({
         line, why: `\`${col}\` is not qualified and the statement names ${tables.length} tables`,
         evidence: clause.trim().slice(0, 120),
+        // The tables the STATEMENT names, not the clause. A bare column sits in a WHERE while
+        // its candidate tables sit in the FROM, so without carrying them here nothing
+        // downstream can tell which tables were even in play.
+        tables: tables.map((t) => t.table),
+        column: col,
       });
       continue;
     }

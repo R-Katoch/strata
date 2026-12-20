@@ -187,6 +187,8 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
         for (const ref of refs) {
           ix.gaps.push({
             repo: repo.name, ref, why: g.why,
+            ...(g.tables?.length ? { tables: g.tables } : {}),
+            ...(g.column ? { column: g.column } : {}),
             evidence: { repo: repo.name, path, line: g.line, text: g.evidence },
           } satisfies Gap);
         }
@@ -264,19 +266,17 @@ function resolveWithCatalog(ix: Index, cat: Catalog | null): number {
   let resolved = 0;
 
   for (const g of ix.gaps) {
-    // The gap text carries the column and the statement's table count; the tables themselves
-    // are in the evidence, which is the SQL clause.
-    const m = /^`([a-z0-9_]+)` is not qualified/i.exec(g.why);
-    if (!m?.[1]) { kept.push(g); continue; }
-    const column = m[1].toLowerCase();
-    const candidates = owners.get(column);
-    if (!candidates) { kept.push(g); continue; }
+    const column = (g.column ?? /^`([a-z0-9_]+)` is not qualified/i.exec(g.why)?.[1] ?? "").toLowerCase();
+    if (!column) { kept.push(g); continue; }
+    const owns = owners.get(column);
+    if (!owns) { kept.push(g); continue; }
 
-    // Which of the statement's tables could own it? The evidence holds the clause text, so the
-    // table names are matched against what the catalog knows rather than re-parsed.
-    const named = [...new Set(
-      (g.evidence.text.toLowerCase().match(/[a-z_][a-z0-9_]{2,}/g) ?? [])
-        .filter((w) => candidates.has(w)))];
+    // Which of the tables THIS STATEMENT named actually has the column? Falls back to the
+    // clause text for gaps recorded before the candidates were carried.
+    const candidates = g.tables?.length
+      ? g.tables.map((t) => t.toLowerCase())
+      : (g.evidence.text.toLowerCase().match(/[a-z_][a-z0-9_]{2,}/g) ?? []);
+    const named = [...new Set(candidates.filter((t) => owns.has(t)))];
 
     if (named.length !== 1) { kept.push(g); continue; }
     ix.usages.push({

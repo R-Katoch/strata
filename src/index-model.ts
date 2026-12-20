@@ -60,6 +60,15 @@ export interface Gap {
   repo: string;
   ref: string;
   why: string;
+  /**
+   * The tables the STATEMENT named, and the column that could not be attributed to one.
+   *
+   * Carried because the evidence is a single clause: a bare column sits in a WHERE while its
+   * candidate tables sit in the FROM, so a later pass with the schema has nothing to work with
+   * unless the candidates travel with the gap.
+   */
+  tables?: string[];
+  column?: string;
   evidence: Evidence;
 }
 
