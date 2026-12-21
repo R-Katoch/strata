@@ -203,9 +203,10 @@ That is the whole sync story — idempotent, so run it from a cron, a post-merge
 `--fetch` only updates remote-tracking refs: it never touches a working tree, a local branch, or
 anything uncommitted, so it is safe against a clone somebody is working in.
 
-A full build over 24 repos and 33 branches — 41k data facts, 145k symbols, 269k edges — takes
-about **10 seconds** offline (3 seconds with `--no-symbols`), or ~3 minutes with
-`--fetch` (almost all network). It is cheap because blobs are content-addressed: a file identical
+A full build over 29 repos and 42 branches — 58k data facts, 151k symbols, 239k edges, 4k
+endpoints — takes **17–28 seconds** offline, or ~4 minutes with
+`--fetch` (almost all network), and peaks around 320MB of memory. It is cheap because blobs
+are content-addressed: a file identical
 on `master` and `dev_v2` is read and parsed **once** and tagged with both, so three branches cost
 barely more than one.
 
