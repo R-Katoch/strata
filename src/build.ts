@@ -3,7 +3,7 @@ import { join, resolve, extname } from "node:path";
 import type { GraphConfig } from "./config.js";
 import { repoPath } from "./config.js";
 import { isRepo, resolveRefs, listTree, readBlobs, remoteSha, behindBy, fetchRemote } from "./git.js";
-import { extractSql, extractDefinitions } from "./extract.js";
+import { extractSql, extractDefinitions, MAX_SOURCE_BYTES } from "./extract.js";
 import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
 import { extractApi, linkCalls, type Endpoint, type Outbound, type Link } from "./api.js";
@@ -160,7 +160,25 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
       const src = contents.get(blob);
       const path = blobPath.get(blob)!;
       if (!src) continue;
+
       const refs = [...blobRefs.get(blob)!];
+
+      // Binary content and generated files are skipped, and the skip is recorded. A file named
+      // `.ts` is not necessarily source: a 2MB blob of random bytes parses to nothing after
+      // costing seconds, and a minified bundle yields facts about code no person maintains.
+      if (src.length > MAX_SOURCE_BYTES || src.includes("\u0000")) {
+        for (const ref of refs) {
+          ix.gaps.push({
+            repo: repo.name, ref,
+            why: src.includes("\u0000")
+              ? "not read: the file contains binary content despite its extension"
+              : `not read: ${Math.round(src.length / 1000)}kB is larger than any hand-written ` +
+                `source, so it is generated, minified or vendored`,
+            evidence: { repo: repo.name, path, line: 1, text: "" },
+          } satisfies Gap);
+        }
+        continue;
+      }
 
       const sql = extractSql(src);
       const defs = extname(path) === ".sql" || /migration|model|entit/i.test(path)

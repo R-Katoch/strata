@@ -454,6 +454,27 @@ function clauses(sql: string): Array<{ kind: Kind; text: string; at: number }> {
 }
 
 /** Every table and column this source file touches, with how. */
+/**
+ * How many facts one SQL statement may contribute.
+ *
+ * A generated or machine-written query can name thousands of columns — a 20,000-column SELECT
+ * in one file produced 20,001 facts here, more than a third of this whole estate's real ones.
+ * The index is then dominated by a file nobody wrote, every "N sites" count is distorted, and
+ * the build spends its time there.
+ *
+ * Capped and REPORTED, never silently truncated: a statement that hit the cap is recorded as a
+ * gap, so the file is still findable and the reader knows the list is partial.
+ */
+const MAX_HITS_PER_STATEMENT = 400;
+
+/**
+ * Files above this are generated, minified or vendored, whatever their extension says.
+ *
+ * Hand-written source does not reach a megabyte. Parsing one costs seconds and yields facts
+ * about code no person maintains.
+ */
+export const MAX_SOURCE_BYTES = 1_000_000;
+
 export function extractSql(src: string): Extraction {
   const hits: Hit[] = [];
   const unsure: Extraction["unsure"] = [];
@@ -519,8 +540,19 @@ export function extractSql(src: string): Extraction {
         hits.push({ table: t.table, column: "", kind: "STAR", line: frag.line, evidence: sql.trim().slice(0, 160) });
       }
     }
+    const before = hits.length;
     for (const c of clauses(sql)) {
       scanClause(c.text, c.kind, tables, frag.line, hits, unsure, fileCtes, c.at, sql);
+    }
+    if (hits.length - before > MAX_HITS_PER_STATEMENT) {
+      const dropped = hits.length - before - MAX_HITS_PER_STATEMENT;
+      hits.length = before + MAX_HITS_PER_STATEMENT;
+      unsure.push({
+        line: frag.line,
+        why: `this statement names more than ${MAX_HITS_PER_STATEMENT} columns; ` +
+             `${dropped} were not recorded — it is almost certainly generated`,
+        evidence: frag.text.trim().slice(0, 120),
+      });
     }
   }
   return { hits: dedupe(hits), unsure };

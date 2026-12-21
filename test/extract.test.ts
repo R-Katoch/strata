@@ -146,3 +146,25 @@ test("a quoted literal is blanked without shifting the lines after it", () => {
   ].join("\n");
   assert.equal(extractSql(src).hits.find((h) => h.column === "status")?.line, 4);
 });
+
+test("a generated statement cannot dominate the index", () => {
+  // A 20,000-column SELECT in one file produced 20,001 facts — more than a third of a real
+  // estate's. The index is then about a file nobody wrote, and every "N sites" count is
+  // distorted by it.
+  const cols = Array.from({ length: 5000 }, (_, i) => `r.c${i}`).join(", ");
+  const out = extractSql(`const q = \`SELECT ${cols} FROM riders r\`;`);
+  assert.ok(out.hits.length <= 400, `${out.hits.length} facts from one statement`);
+  // Capped, never silently truncated: the reader has to know the list is partial.
+  assert.ok(out.unsure.some((u) => u.why.includes("generated")),
+    "the cap was applied without reporting it");
+});
+
+test("an ordinary query is nowhere near the cap", () => {
+  // A cap that bites real code would quietly lose facts, which is worse than the problem.
+  const src = "const q = `SELECT ra.rider_id, ra.shift_id, ra.login_time_real, ra.status " +
+    "FROM rider_attendances ra WHERE ra.business_id = 1 AND ra.deleted_at IS NULL " +
+    "ORDER BY ra.created_at`;";
+  const out = extractSql(src);
+  assert.ok(out.hits.length > 0 && out.hits.length < 400);
+  assert.ok(!out.unsure.some((u) => u.why.includes("generated")), "a normal query hit the cap");
+});

@@ -86,6 +86,20 @@ function args(argv: string[], name: string): string[] {
 function flag(argv: string[], name: string): boolean {
   return argv.includes(`--${name}`);
 }
+/**
+ * The subject a command was given, or a usage error.
+ *
+ * A missing argument used to fall through as an empty string and answer "nothing found" with
+ * exit 0 — so `strata endpoint "$ROUTE"` with an unset variable passed in CI while checking
+ * nothing. An empty subject is a usage error, not an empty result.
+ */
+function requireArg(argv: string[], command: string, what: string): string | null {
+  const v = argv[1];
+  if (v && !v.startsWith("--")) return v;
+  console.error(`usage: strata ${command} <${what}>`);
+  return null;
+}
+
 /** `rider_attendances.login_time_real` -> table + column. */
 function split(spec: string): { table: string; column?: string } {
   const i = spec.indexOf(".");
@@ -483,7 +497,9 @@ async function main(): Promise<number> {
   const limit = Number(arg(argv, "limit") ?? 40);
 
   if (cmd === "exists-on") {
-    const { table, column } = split(argv[1] ?? "");
+    const subject = requireArg(argv, "exists-on", "table[.column]");
+    if (!subject) return 2;
+    const { table, column } = split(subject);
     const a = existsOn(ix, table, column);
     const lines = a.result.length
       ? [`${argv[1]} is touched by:`, ...a.result.map((r) => `  ${r.repo} @ ${r.ref}  [${r.kinds.join(", ")}]  ${r.count} site(s)`)]
@@ -498,7 +514,9 @@ async function main(): Promise<number> {
   }
 
   if (cmd === "where-used") {
-    const { table, column } = split(argv[1] ?? "");
+    const subject = requireArg(argv, "where-used", "table[.column]");
+    if (!subject) return 2;
+    const { table, column } = split(subject);
     const a = whereUsed(ix, table, column, { ...(ref ? { ref } : {}), limit });
     show(a, [
       `${argv[1]} — ${a.truncated?.total ?? a.result.length} site(s), strongest first:`,
@@ -509,7 +527,9 @@ async function main(): Promise<number> {
   }
 
   if (cmd === "blast") {
-    const { table, column } = split(argv[1] ?? "");
+    const subject = requireArg(argv, "blast", "table[.column]");
+    if (!subject) return 2;
+    const { table, column } = split(subject);
     const a = blastRadius(ix, table, column, ref ? { ref } : {});
     // An empty data answer is the moment to check the other layers: the term may be a
     // function or a route, and the asker had no way to know which.
@@ -547,7 +567,8 @@ async function main(): Promise<number> {
       return 2;
     }
     if (cmd === "callers") {
-      const a = callers(g, argv[1] ?? "", {
+      if (!requireArg(argv, "callers", "symbol")) return 2;
+      const a = callers(g, argv[1]!, {
         ...(ref ? { ref } : {}), maxDepth: Number(arg(argv, "depth") ?? 2),
         ...(arg(argv, "cap") ? { cap: Number(arg(argv, "cap")) } : {}),
       });
@@ -560,7 +581,9 @@ async function main(): Promise<number> {
            `  That is NOT proof it is dead — read the blind spots below.`], json);
       return 0;
     }
-    const { table, column } = split(argv[1] ?? "");
+    const subject = requireArg(argv, "touches", "table[.column]");
+    if (!subject) return 2;
+    const { table, column } = split(subject);
     const a = symbolsTouching(ix, g, table, column, ref ? { ref } : {});
     show(a, a.result.length
       ? [`${argv[1]} is touched by ${a.result.length} function(s):`,
@@ -574,7 +597,8 @@ async function main(): Promise<number> {
   if (cmd === "branches") {
     const g = loadGraph(cfg);
     if (!g) { console.error(`No symbol layer. Run \`strata build\`.`); return 2; }
-    const a = branches(g, argv[1] ?? "", arg(argv, "repo") ? { repo: arg(argv, "repo")! } : {});
+    if (!requireArg(argv, "branches", "config-field")) return 2;
+    const a = branches(g, argv[1]!, arg(argv, "repo") ? { repo: arg(argv, "repo")! } : {});
     show(a, a.result.length
       ? [`${a.result.length} call(s) guarded by a condition mentioning "${argv[1]}":`,
          ...a.result.slice(0, limit).map((r) =>
@@ -615,7 +639,8 @@ async function main(): Promise<number> {
       return 0;
     }
 
-    const a = lineage(g, argv[1] ?? "");
+    if (!requireArg(argv, "lineage", "table")) return 2;
+    const a = lineage(g, argv[1]!);
     show(a, a.result.length
       ? [`how data reaches ${argv[1]}:`, ``,
          ...a.result.map((h) => `  ${h.stage.padEnd(16)} ${h.what}` +
@@ -653,7 +678,8 @@ async function main(): Promise<number> {
       return 0;
     }
 
-    const a = endpointCallers(g, argv[1] ?? "", { ...(arg(argv, "method") ? { method: arg(argv, "method")! } : {}) });
+    if (!requireArg(argv, "endpoint", "path")) return 2;
+    const a = endpointCallers(g, argv[1]!, { ...(arg(argv, "method") ? { method: arg(argv, "method")! } : {}) });
     show(a, [
       ...(a.result.endpoint.length
         ? [`served by:`, ...a.result.endpoint.map((e) =>

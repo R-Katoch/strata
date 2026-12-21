@@ -70,3 +70,21 @@ test("the declared node version supports what the code uses", () => {
   assert.ok(major > 20 || (major === 20 && minor >= 11),
     `engines.node is ${engines}, but the code uses APIs added in 20.11`);
 });
+
+test("a missing argument is a usage error, not an empty result", async () => {
+  // `strata endpoint "$ROUTE"` with an unset variable used to exit 0 having checked nothing,
+  // so a CI step that depended on it passed silently.
+  const { execFileSync } = await import("node:child_process");
+  const cli = join(root, "dist", "cli.js");
+  if (!existsSync(cli)) return;   // not built in this environment
+
+  const run = (args: string[]): number => {
+    try { execFileSync("node", [cli, ...args], { stdio: "ignore" }); return 0; }
+    catch (e) { return (e as { status?: number }).status ?? -1; }
+  };
+  for (const cmd of ["blast", "callers", "endpoint", "lineage", "touches", "where-used", "exists-on", "branches"]) {
+    assert.equal(run([cmd]), 2, `\`strata ${cmd}\` with no argument should exit 2`);
+  }
+  assert.equal(run(["frobnicate"]), 2, "an unknown command should exit 2");
+  assert.equal(run(["--help"]), 0, "help should succeed");
+});
