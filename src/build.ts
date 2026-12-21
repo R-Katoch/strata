@@ -1,4 +1,4 @@
-import { writeFileSync, mkdirSync, readFileSync, existsSync, statSync } from "node:fs";
+import { writeFileSync, mkdirSync, readFileSync, existsSync, statSync, renameSync, rmSync, openSync, closeSync, unlinkSync, writeSync } from "node:fs";
 import { join, resolve, extname } from "node:path";
 import type { GraphConfig } from "./config.js";
 import { repoPath } from "./config.js";
@@ -10,6 +10,7 @@ import { extractApi, linkCalls, type Endpoint, type Outbound, type Link } from "
 import { extractMongo } from "./mongo.js";
 import { extractPipeline, type Topic, type Sink, type Source } from "./pipeline.js";
 import { loadCatalog, columnOwners, type Catalog } from "./catalog.js";
+import { redact, findsSecret } from "./redact.js";
 import type { SymbolGraph } from "./graph.js";
 
 export type { SymbolGraph } from "./graph.js";
@@ -60,11 +61,55 @@ export async function build(cfg: GraphConfig, opts: BuildOptions = {}): Promise<
   return (await buildAll(cfg, opts)).index;
 }
 
+/**
+ * Refuse to run two builds against one index at the same time.
+ *
+ * A cron rebuild overlapping a manual one does not merely waste work: both write the same
+ * files, and the loser's partial state can win. The lock is a file created exclusively, which
+ * is the one primitive every filesystem agrees on, and it records the pid and start time so a
+ * stale lock can be recognised rather than guessed at.
+ */
+function takeLock(cfg: GraphConfig): () => void {
+  const file = resolve(cfg.root, cfg.out, "build.lock");
+  mkdirSync(join(file, ".."), { recursive: true });
+  try {
+    const fd = openSync(file, "wx");
+    writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+    closeSync(fd);
+  } catch {
+    // Held by someone. A lock older than an hour is from a build that died; no build here
+    // takes that long, and refusing forever because of a crash would be worse.
+    let held = "another process";
+    try {
+      const st = statSync(file);
+      const age = (Date.now() - st.mtimeMs) / 1000;
+      const who = JSON.parse(readFileSync(file, "utf8")) as { pid?: number };
+      if (age > 3600) {
+        rmSync(file, { force: true });
+        return takeLock(cfg);
+      }
+      held = `pid ${who.pid ?? "?"}, ${Math.round(age)}s ago`;
+    } catch { /* unreadable lock: treat as held */ }
+    throw new Error(
+      `another build is already running (${held}). Wait for it, or remove ${file} if it died.`);
+  }
+  return () => { try { unlinkSync(file); } catch { /* already gone */ } };
+}
+
 export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promise<BuildOutput> {
+  const release = takeLock(cfg);
+  try {
+    return await buildUnlocked(cfg, opts);
+  } finally { release(); }
+}
+
+async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise<BuildOutput> {
   const ix = emptyIndex(cfg.organisation);
   const wantSymbols = opts.symbols !== false;
   const nodes: SymbolNode[] = [];
   let edges: Edge[] = [];
+  /** Secret shapes seen and removed, counted so a build can report them. */
+  const secrets = new Map<string, number>();
   const endpoints: Endpoint[] = [];
   const outbound: Outbound[] = [];
   const topics: Topic[] = [];
@@ -136,7 +181,12 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
 
           const api = extractApi(repo.name, ref, path, src);
           endpoints.push(...api.endpoints);
-          outbound.push(...api.outbound);
+          // An outbound call keeps its raw URL expression so a person can read it; that
+          // expression is exactly where a hard-coded credential would sit.
+          outbound.push(...api.outbound.map((o) => ({ ...o, raw: redact(o.raw) })));
+          for (const o of api.outbound) {
+            for (const what of findsSecret(o.raw)) secrets.set(what, (secrets.get(what) ?? 0) + 1);
+          }
 
           const pipe = extractPipeline(repo.name, ref, path, src, cfg.patterns.cdcTopic ?? "");
           topics.push(...pipe.topics);
@@ -154,7 +204,7 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
             repo: repo.name, ref, table: m.table, column: m.column, kind: m.kind,
             engine: "mongo",
             ...(m.connection ? { connection: m.connection } : {}),
-            evidence: { repo: repo.name, path, line: m.line, text: m.evidence },
+            evidence: { repo: repo.name, path, line: m.line, text: redact(m.evidence) },
           } satisfies Usage);
           usages++;
         }
@@ -164,7 +214,7 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
         for (const ref of refs) {
           ix.usages.push({
             repo: repo.name, ref, table: h.table, column: h.column, kind: h.kind,
-            evidence: { repo: repo.name, path, line: h.line, text: h.evidence },
+            evidence: { repo: repo.name, path, line: h.line, text: redact(h.evidence) },
           } satisfies Usage);
           usages++;
         }
@@ -175,7 +225,7 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
             repo: repo.name, ref, why: g.why,
             ...(g.tables?.length ? { tables: g.tables } : {}),
             ...(g.column ? { column: g.column } : {}),
-            evidence: { repo: repo.name, path, line: g.line, text: g.evidence },
+            evidence: { repo: repo.name, path, line: g.line, text: redact(g.evidence) },
           } satisfies Gap);
         }
       }
@@ -224,6 +274,13 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
     return true;
   });
   if (before !== ix.usages.length) say(`  removed ${before - ix.usages.length} duplicate fact(s)`);
+
+  // Counted over the facts actually stored, so the number means "removed from the index".
+  for (const u of ix.usages) for (const w of findsSecret(u.evidence.text)) secrets.set(w, (secrets.get(w) ?? 0) + 1);
+  if (secrets.size) {
+    const summary = [...secrets.entries()].map(([w, n]) => `${n} ${w}`).join(", ");
+    say(`  redacted from the index: ${summary}`);
+  }
 
   let calls = { resolved: 0, ambiguous: 0, external: 0, crossRepo: 0 };
   if (wantSymbols) {
@@ -339,10 +396,79 @@ export function graphFile(cfg: GraphConfig): string {
   return resolve(cfg.root, cfg.out, "symbols.json");
 }
 
+/**
+ * Write a file so a reader never sees a half-written one.
+ *
+ * `writeFileSync` truncates the target and then fills it. A reader arriving in between gets a
+ * partial JSON document, and a process killed in between leaves one permanently — which for an
+ * index that a cron rebuilds while an MCP server answers from it is not a rare case. Writing
+ * to a temporary file in the same directory and renaming is atomic on every POSIX filesystem:
+ * a reader sees either the old file or the new one.
+ */
+/**
+ * Write a large object as JSON without building the whole string first.
+ *
+ * `JSON.stringify` on the symbol graph costs about 3.8x the size of its output — 92MB of JSON
+ * took 353MB of memory, and the two serialisations together were 60% of the build's peak. That
+ * is what decides how large an estate this tool can index on an ordinary machine, so it is
+ * worth not doing.
+ *
+ * Arrays are written element by element, so the transient cost is one element rather than the
+ * whole file. Everything else is stringified normally, being small.
+ *
+ * Still atomic: the stream goes to a temporary file which is renamed on completion.
+ */
+function writeJsonAtomic(file: string, value: Record<string, unknown>): void {
+  mkdirSync(join(file, ".."), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  const fd = openSync(tmp, "w");
+  try {
+    let first = true;
+    writeSync(fd, "{");
+    for (const [key, v] of Object.entries(value)) {
+      if (v === undefined) continue;
+      writeSync(fd, `${first ? "" : ","}${JSON.stringify(key)}:`);
+      first = false;
+      if (Array.isArray(v)) {
+        writeSync(fd, "[");
+        // Batched: one write syscall per element would dominate the time saved on memory.
+        let batch = "";
+        for (let i = 0; i < v.length; i++) {
+          batch += `${i ? "," : ""}${JSON.stringify(v[i])}`;
+          if (batch.length > 1 << 20) { writeSync(fd, batch); batch = ""; }
+        }
+        if (batch) writeSync(fd, batch);
+        writeSync(fd, "]");
+      } else {
+        writeSync(fd, JSON.stringify(v));
+      }
+    }
+    writeSync(fd, "}");
+    closeSync(fd);
+    renameSync(tmp, file);
+  } catch (e) {
+    try { closeSync(fd); } catch { /* already closed */ }
+    try { rmSync(tmp, { force: true }); } catch { /* the original error is the one that matters */ }
+    throw e;
+  }
+}
+
+function writeAtomic(file: string, data: string): void {
+  mkdirSync(join(file, ".."), { recursive: true });
+  // Same directory, because rename is only atomic within a filesystem.
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, data);
+    renameSync(tmp, file);
+  } catch (e) {
+    try { rmSync(tmp, { force: true }); } catch { /* the original error is the one that matters */ }
+    throw e;
+  }
+}
+
 export function saveGraph(cfg: GraphConfig, g: SymbolGraph): string {
   const file = graphFile(cfg);
-  mkdirSync(join(file, ".."), { recursive: true });
-  writeFileSync(file, JSON.stringify(g));
+  writeJsonAtomic(file, g as unknown as Record<string, unknown>);
   cache.delete(file);
   return file;
 }
@@ -355,8 +481,7 @@ export function loadGraph(cfg: GraphConfig): SymbolGraph | null {
 
 export function saveIndex(cfg: GraphConfig, ix: Index): string {
   const file = indexFile(cfg);
-  mkdirSync(join(file, ".."), { recursive: true });
-  writeFileSync(file, JSON.stringify(ix));
+  writeJsonAtomic(file, ix as unknown as Record<string, unknown>);
   cache.delete(file);
   return file;
 }
