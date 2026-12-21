@@ -276,3 +276,39 @@ test("a near miss suggests the real name instead of a dead end", async () => {
   assert.ok(hint.includes("addLogs"), "lost the real suggestion");
   assert.ok(!/\badd\b|\blog\b/.test(hint.replace(/addLogs/g, "")), `offered noise: ${hint}`);
 });
+
+test("a language builtin is not a call into this codebase", () => {
+  // `rows.map(...)` recorded a call to `map`. In a large estate some repo always defines a
+  // method of that name, so the call resolved to it — a false edge — or was counted as
+  // ambiguous, filling the blind-spot figure with the language itself.
+  const src = [
+    "export class Repo { find(x: number) { return x; } }",
+    "export function go(rows: number[], p: Promise<number>) {",
+    "  rows.map(r => r);",
+    "  rows.filter(r => r > 1);",
+    "  p.then(v => v).catch(e => e);",
+    "  return rows.find(r => r > 2);",
+    "}",
+  ].join("\n");
+  const out = extractSymbols("svc", "master", "/r", "a.ts", src);
+  const called = out.edges.filter((e) => e.kind === "calls").map((e) => e.raw);
+
+  for (const builtin of ["map", "filter", "then", "catch", "find"]) {
+    assert.ok(!called.includes(builtin), `"${builtin}" was recorded as a call into the codebase`);
+  }
+});
+
+test("a builtin NAME on a declared type still resolves", () => {
+  // `this.orderModel.find()` is a real call to a real method. Skipping every `find` would
+  // throw away the qualified ones, which are the accurate half.
+  const src = [
+    "import { Repo } from '@acme/repo';",
+    "export class S {",
+    "  constructor(private readonly repo: Repo) {}",
+    "  go() { return this.repo.find(1); }",
+    "}",
+  ].join("\n");
+  const out = extractSymbols("svc", "master", "/r", "a.ts", src);
+  assert.ok(out.edges.some((e) => e.raw === "Repo.find"),
+    `a qualified builtin name was dropped: ${out.edges.map((e) => e.raw).join(", ")}`);
+});

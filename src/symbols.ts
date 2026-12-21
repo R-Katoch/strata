@@ -88,6 +88,39 @@ import { languageOf, extensionOf } from "./languages.js";
 /** Kept as the module's own name for an extension, now answered in one place. */
 export const extOf = extensionOf;
 
+/**
+ * Methods that belong to the language, not to this codebase.
+ *
+ * `rows.map(...)` records a call to `map`. If any repository also defines a method called
+ * `map` — and in a large estate one always does — the call is counted as AMBIGUOUS, and the
+ * blind-spot figure fills with builtins. It read as 74,000 unresolvable calls when the great
+ * majority were `Array.prototype.map` and `Promise.prototype.then`.
+ *
+ * Skipped only when the receiver's type is unknown. `this.repository.find(...)` on a declared
+ * type still resolves, because there the name is qualified and means something specific.
+ *
+ * This is about honesty in the number, not about hiding work: a metric that counts the
+ * language itself as a gap cannot be used to judge whether the index is improving.
+ */
+const BUILTIN_METHODS = new Set([
+  // Array and iterable
+  "map", "filter", "reduce", "forEach", "find", "findIndex", "some", "every", "includes",
+  "push", "pop", "shift", "unshift", "slice", "splice", "concat", "join", "sort", "reverse",
+  "flat", "flatMap", "indexOf", "lastIndexOf", "fill", "keys", "values", "entries",
+  // Promise
+  "then", "catch", "finally", "all", "allSettled", "race", "resolve", "reject",
+  // String
+  "split", "trim", "trimStart", "trimEnd", "replace", "replaceAll", "toLowerCase",
+  "toUpperCase", "startsWith", "endsWith", "padStart", "padEnd", "repeat", "substring",
+  "substr", "charAt", "charCodeAt", "codePointAt", "normalize", "localeCompare", "match",
+  "matchAll", "search",
+  // Object, Map, Set, JSON, number, date
+  "toString", "valueOf", "hasOwnProperty", "toFixed", "toPrecision", "getTime", "toISOString",
+  "stringify", "parse", "assign", "freeze", "add", "delete", "clear", "has",
+  // Node and timers
+  "on", "once", "off", "emit", "bind", "call", "apply", "setTimeout", "setInterval",
+]);
+
 export const symbolId = (repo: string, path: string, name: string): string => `${repo}:${path}:${name}`;
 
 export function extractSymbols(
@@ -314,6 +347,9 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
           } else if (ts.isIdentifier(recv)) {
             holder = typeOf.get(recv.text) ?? "";
           }
+          // An unqualified builtin is a call into the language, not into this codebase.
+          if (!holder && BUILTIN_METHODS.has(method)) { n.forEachChild(walk); return; }
+
           const via = holder ? importedFrom.get(holder) : undefined;
           const when = guards.length ? guards[guards.length - 1] : undefined;
           edges.push({
