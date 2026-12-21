@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { resolve, dirname, join } from "node:path";
-import { existsSync, realpathSync, readFileSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { existsSync, realpathSync, readFileSync, writeFileSync, statSync, readdirSync } from "node:fs";
 import { loadConfig, findConfigWithSource, rememberConfig, type GraphConfig } from "./config.js";
 import { buildAll, saveIndex, saveGraph, loadIndex, loadGraph } from "./build.js";
 import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
@@ -137,7 +138,39 @@ function indexFor(cfg: GraphConfig, ticket: string | undefined, json: boolean): 
   return applyTicket(base, tg);
 }
 
+/**
+ * Warn when the compiled binary is older than the source it was built from.
+ *
+ * Every command runs `dist/cli.js`, so an uncompiled edit means the index is built by the
+ * PREVIOUS version of the code — silently, with no error and a plausible-looking result. It
+ * cost a verification round here: line numbers that had been fixed were still wrong in the
+ * index because the fix had never been compiled.
+ *
+ * A warning rather than a refusal: someone running the dev entry point directly is not stale,
+ * and blocking a working command over a timestamp would be worse than the bug.
+ */
+function warnIfStaleBuild(): void {
+  try {
+    const here = fileURLToPath(new URL(".", import.meta.url));
+    // Only meaningful when running the COMPILED entry point from a checkout that has src/.
+    if (!here.includes("dist")) return;
+    const srcDir = resolve(here, "..", "src");
+    if (!existsSync(srcDir)) return;
+    const builtAt = statSync(resolve(here, "cli.js")).mtimeMs;
+    let newest = 0;
+    for (const f of readdirSync(srcDir)) {
+      if (!f.endsWith(".ts")) continue;
+      newest = Math.max(newest, statSync(join(srcDir, f)).mtimeMs);
+    }
+    if (newest > builtAt + 1000) {
+      console.error(`[warning: src/ is newer than dist/ — run \`npm run build\`. ` +
+        `Until then every command, including \`build\`, runs the previous version of the code.]`);
+    }
+  } catch { /* a missing checkout is not an error; this is a convenience. */ }
+}
+
 async function main(): Promise<number> {
+  warnIfStaleBuild();
   const argv = process.argv.slice(2);
   const cmd = argv[0];
   if (!cmd || cmd === "help" || cmd === "--help") { console.log(HELP); return 0; }
