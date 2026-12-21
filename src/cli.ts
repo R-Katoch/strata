@@ -735,7 +735,49 @@ async function main(): Promise<number> {
   return 2;
 }
 
+/**
+ * Report a failure in the form its reader can act on.
+ *
+ * Two kinds of error reach here and they deserve different treatment. One is operational —
+ * no index yet, a lock held, a datastore unreachable — and its message IS the answer; a stack
+ * trace on top of it is noise that buries the instruction. The other is a defect in this tool,
+ * where the message alone ("Cannot read properties of undefined") tells nobody anything and
+ * the stack is the only useful part.
+ *
+ * Printing the stack for everything trains people to ignore it. Printing it for nothing makes
+ * a bug report worthless.
+ */
+function report(err: unknown): void {
+  const e = err as Error;
+  const programmingError = e instanceof TypeError || e instanceof RangeError ||
+    e instanceof ReferenceError || e instanceof SyntaxError || !(err instanceof Error);
+
+  console.error(String(e?.message ?? err));
+  if (programmingError || process.env.STRATA_DEBUG) {
+    console.error(e?.stack ?? "(no stack)");
+    if (!process.env.STRATA_DEBUG) {
+      console.error(`\nThis looks like a defect in strata rather than a problem with your setup.`);
+    }
+  } else {
+    console.error(`(set STRATA_DEBUG=1 for the stack trace)`);
+  }
+}
+
+// A promise nobody awaited, or a throw outside the command, would otherwise print a bare
+// warning and exit zero on some versions of Node — a build that "succeeded" having written
+// nothing is the worst possible outcome.
+process.on("unhandledRejection", (reason) => {
+  console.error("strata failed on an unhandled promise rejection:");
+  report(reason);
+  process.exit(1);
+});
+process.on("uncaughtException", (err) => {
+  console.error("strata failed on an uncaught exception:");
+  report(err);
+  process.exit(1);
+});
+
 main().then((c) => process.exit(c)).catch((err) => {
-  console.error(String((err as Error)?.message ?? err));
+  report(err);
   process.exit(1);
 });
