@@ -589,7 +589,7 @@ async function main(): Promise<number> {
     const a = streamGraph(g, arg(argv, "repo") ? { repo: arg(argv, "repo")! } : {});
     show(a, a.result.length
       ? [`${a.result.length} service-to-service stream edge(s):`,
-         ...a.result.map((e) => `  ${e.from} ~> ${e.to}   topic ${e.topic}\n` +
+         ...a.result.map((e) => `  ${e.from} ~> ${e.to}   ${e.transport} ${e.topic}\n` +
            `      produced ${e.producedAt}\n      consumed ${e.consumedAt}`)]
       : [`no topic is both produced and consumed by indexed services.`], json);
     return 0;

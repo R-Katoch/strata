@@ -255,6 +255,8 @@ export interface StreamEdge {
   from: string;
   to: string;
   topic: string;
+  /** kafka or sqs — the two behave alike here, but a reader needs to know which. */
+  transport: string;
   /** Where the produce and the consume were found. */
   producedAt: string;
   consumedAt: string;
@@ -293,7 +295,7 @@ export function streamGraph(g: SymbolGraph, opts: { repo?: string } = {}): Answe
         if (seen.has(k)) continue;
         seen.add(k);
         result.push({
-          from: p.repo, to: c.repo, topic,
+          from: p.repo, to: c.repo, topic, transport: p.transport ?? "kafka",
           producedAt: `${p.repo}/${p.file}:${p.line}`,
           consumedAt: `${c.repo}/${c.file}:${c.line}`,
         });

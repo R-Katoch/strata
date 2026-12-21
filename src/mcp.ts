@@ -386,7 +386,7 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
       const a = streamGraph(g, args.repo ? { repo: String(args.repo) } : {});
       const body = a.result.length
         ? [`${a.result.length} service-to-service stream edge(s):`,
-           ...a.result.map((e) => `  ${e.from} -> ${e.to} via topic "${e.topic}"\n` +
+           ...a.result.map((e) => `  ${e.from} -> ${e.to} via ${e.transport} "${e.topic}"\n` +
              `      produced ${e.producedAt}\n      consumed ${e.consumedAt}`)].join("\n")
         : `No topic is both produced and consumed by indexed services.`;
       return text(body + footer(a));

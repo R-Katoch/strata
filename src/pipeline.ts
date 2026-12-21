@@ -29,7 +29,17 @@ export type StreamRole = "produces" | "consumes";
 export interface Topic {
   repo: string;
   ref: string;
+  /** The topic, or for a queue the environment variable that names it. */
   topic: string;
+  /**
+   * How the message travels.
+   *
+   * Kafka and SQS are both "a service puts a message somewhere and another takes it out", and
+   * the question people ask of them is identical. Modelling only Kafka left a whole transport
+   * invisible — in this estate the first hop of the alert pipeline is SQS, so the chain simply
+   * started in the middle.
+   */
+  transport: "kafka" | "sqs";
   role: StreamRole;
   file: string;
   line: number;
@@ -108,6 +118,21 @@ const SINK_ENGINES: Array<[RegExp, string]> = [
   [/snowflake/i, "snowflake"],
 ];
 
+/**
+ * Which environment variable most likely names THIS queue.
+ *
+ * A file can carry several transports — the alert producer here speaks both SQS and RabbitMQ —
+ * so taking the first match attributed an SQS send to `RABBITMQ_ALERT_QUEUE`. Ranked: a name
+ * mentioning the right transport first, then a URL, then anything queue-shaped, and another
+ * transport's queue last.
+ */
+function rankQueueVar(name: string): number {
+  if (/RABBIT|AMQP|KAFKA/.test(name)) return 3;
+  if (/SQS/.test(name)) return 0;
+  if (/QUEUE_URL$/.test(name)) return 1;
+  return 2;
+}
+
 function engineFrom(context: string): string {
   for (const [re, name] of SINK_ENGINES) if (re.test(context)) return name;
   return "unknown";
@@ -168,7 +193,7 @@ function pythonPipeline(
       const topic = resolve(cons[1]);
       if (topic && !/^[A-Z_]+$/.test(topic)) {
         const decoded = decodeCdcTopic(topic, cdcTemplate);
-        topics.push({ repo, ref, topic, role: "consumes", file, line: ln, ...(decoded ? { source: decoded } : {}) });
+        topics.push({ repo, ref, topic, transport: "kafka", role: "consumes", file, line: ln, ...(decoded ? { source: decoded } : {}) });
       }
     }
 
@@ -178,7 +203,7 @@ function pythonPipeline(
       const topic = resolve(prod[1]);
       if (topic && !/^[A-Z_]+$/.test(topic)) {
         const decoded = decodeCdcTopic(topic, cdcTemplate);
-        topics.push({ repo, ref, topic, role: "produces", file, line: ln, ...(decoded ? { source: decoded } : {}) });
+        topics.push({ repo, ref, topic, transport: "kafka", role: "produces", file, line: ln, ...(decoded ? { source: decoded } : {}) });
       }
     }
 
@@ -235,7 +260,7 @@ function dedupeSources(sources: Source[]): Source[] {
 function tsPipeline(
   repo: string, ref: string, file: string, src: string, cdcTemplate: string,
 ): { topics: Topic[]; sinks: Sink[] } {
-  if (!/kafka|@EventPattern|@MessagePattern|producer|consumer|emit\(/i.test(src)) {
+  if (!/kafka|@EventPattern|@MessagePattern|producer|consumer|emit\(|SendMessage|ReceiveMessage|Sqs|SQS/i.test(src)) {
     return { topics: [], sinks: [] };
   }
   const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true);
@@ -258,12 +283,59 @@ function tsPipeline(
     if (!topic || topic.length < 3) return;
     const decoded = decodeCdcTopic(topic, cdcTemplate);
     topics.push({
-      repo, ref, topic, role, file, line: lineOf(node.getStart(sf)),
+      repo, ref, topic, transport: "kafka", role, file, line: lineOf(node.getStart(sf)),
       ...(decoded ? { source: decoded } : {}),
     });
   };
 
+  /**
+   * The queue this file talks to, named by the environment variable that carries its URL.
+   *
+   * The URL itself is configuration and the SDK call takes it as a value, so the variable NAME
+   * is the only stable identity available — and it is the same name on both sides, which is
+   * what lets a producer and a consumer be matched at all.
+   */
+  const queueVars = [...new Set(
+    [...src.matchAll(/\b([A-Z][A-Z0-9_]*(?:QUEUE|SQS)[A-Z0-9_]*)\b/g)].map((m) => m[1]!),
+  )].sort((a, b) => rankQueueVar(a) - rankQueueVar(b));
+  /**
+   * A queue nobody named gets an identity unique to its FILE.
+   *
+   * A shared placeholder would be worse than no fact at all: every unnamed queue in the estate
+   * would compare equal, and the stream graph would join unrelated services through a name
+   * that means "we could not tell". A per-file identity records the direction honestly while
+   * guaranteeing it can never match anything else.
+   */
+  const queueName = (): string => queueVars[0] ?? `sqs:unnamed(${repo}/${file})`;
+
   const walk = (n: ts.Node): void => {
+    // ── SQS ─────────────────────────────────────────────────────────────────────────────
+    // `new SendMessageCommand({...})` and `new ReceiveMessageCommand({...})` are the AWS SDK
+    // v3 shapes; `@SqsMessageHandler` is the Nest decorator. All three say which DIRECTION the
+    // message goes, which is the fact worth having even when the queue cannot be named.
+    if (ts.isNewExpression(n) && ts.isIdentifier(n.expression)) {
+      const cls = n.expression.text;
+      if (/^SendMessage(Batch)?Command$/.test(cls)) {
+        topics.push({ repo, ref, topic: queueName(), transport: "sqs", role: "produces",
+          file, line: lineOf(n.getStart(sf)) });
+      } else if (/^ReceiveMessageCommand$/.test(cls)) {
+        topics.push({ repo, ref, topic: queueName(), transport: "sqs", role: "consumes",
+          file, line: lineOf(n.getStart(sf)) });
+      }
+    }
+    if (ts.canHaveDecorators(n)) {
+      for (const d of ts.getDecorators(n) ?? []) {
+        const e = d.expression;
+        if (ts.isCallExpression(e) && ts.isIdentifier(e.expression) &&
+            /^SqsMessageHandler$/.test(e.expression.text)) {
+          const named = e.arguments[0];
+          const q = named && ts.isStringLiteral(named) ? named.text : queueName();
+          topics.push({ repo, ref, topic: q, transport: "sqs", role: "consumes",
+            file, line: lineOf(d.getStart(sf)) });
+        }
+      }
+    }
+
     if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer &&
         (ts.isStringLiteral(n.initializer) || ts.isNoSubstitutionTemplateLiteral(n.initializer))) {
       consts.set(n.name.text, n.initializer.text);
@@ -306,7 +378,18 @@ function tsPipeline(
   };
 
   sf.forEachChild(walk);
-  return { topics, sinks };
+  // One fact per queue, direction and file. The SDK call appears once per code path, and five
+  // identical "sends to this queue" lines say nothing the first does not.
+  const seen = new Set<string>();
+  return {
+    topics: topics.filter((t) => {
+      const k = `${t.topic}|${t.role}|${t.transport}|${t.file}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    }),
+    sinks,
+  };
 }
 
 

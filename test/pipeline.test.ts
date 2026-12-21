@@ -255,3 +255,54 @@ test("change-data-capture naming is detected from evidence, not assumed", async 
   // A different depth is a different convention and must not be read as Debezium.
   assert.ok(!looksLikeCdc([t("a.b.c.d"), t("e.f.g.h"), t("i.j.k.l")]));
 });
+
+test("an SQS send and receive are recorded, with the queue named by its env var", () => {
+  // The first hop of the alert pipeline here is SQS. Modelling only Kafka left a whole
+  // transport invisible, so the chain started in the middle.
+  const send = extractPipeline("svc", "master", "producer.ts",
+    "import { SendMessageCommand } from '@aws-sdk/client-sqs';\n" +
+    "const url = process.env.ALERT_QUEUE_URL;\n" +
+    "export async function go(){ await client.send(new SendMessageCommand({ QueueUrl: url })); }", CDC);
+  assert.equal(send.topics.length, 1);
+  assert.equal(send.topics[0]!.transport, "sqs");
+  assert.equal(send.topics[0]!.role, "produces");
+  assert.equal(send.topics[0]!.topic, "ALERT_QUEUE_URL");
+
+  const recv = extractPipeline("svc2", "master", "sqs.strategy.ts",
+    "import { ReceiveMessageCommand } from '@aws-sdk/client-sqs';\n" +
+    "const q = process.env.ALERT_QUEUE_URL;\n" +
+    "export async function poll(){ return new ReceiveMessageCommand({ QueueUrl: q }); }", CDC);
+  assert.equal(recv.topics[0]!.role, "consumes");
+  assert.equal(recv.topics[0]!.topic, "ALERT_QUEUE_URL");
+});
+
+test("the right transport's queue variable is chosen when a file speaks several", () => {
+  // The alert producer speaks both SQS and RabbitMQ; the first match attributed an SQS send
+  // to `RABBITMQ_ALERT_QUEUE`.
+  const out = extractPipeline("svc", "master", "producer.ts",
+    "const rabbit = process.env.RABBITMQ_ALERT_QUEUE;\n" +
+    "const sqsUrl = process.env.ALERT_QUEUE_URL;\n" +
+    "export async function go(){ await c.send(new SendMessageCommand({ QueueUrl: sqsUrl })); }", CDC);
+  assert.equal(out.topics[0]!.topic, "ALERT_QUEUE_URL", "picked another transport's queue");
+});
+
+test("an unnameable queue can never be matched to another service's", async () => {
+  // A shared placeholder is worse than no fact: every unnamed queue compares equal, and the
+  // stream graph joins unrelated services through a name that means "we could not tell".
+  // This fabricated two edges before it was caught.
+  const { streamGraph } = await import("../src/query-api.js");
+  const a = extractPipeline("repo-a", "master", "a.ts",
+    "export async function go(){ await c.send(new SendMessageCommand({ QueueUrl: url })); }", CDC);
+  const b = extractPipeline("repo-b", "master", "b.ts",
+    "export async function poll(){ return new ReceiveMessageCommand({ QueueUrl: url }); }", CDC);
+
+  assert.notEqual(a.topics[0]!.topic, b.topics[0]!.topic, "two unnamed queues share an identity");
+
+  const g = {
+    version: 1 as const, builtAt: "now", nodes: [], edges: [], coverage: {},
+    calls: { resolved: 0, ambiguous: 0, external: 0, crossRepo: 0 },
+    endpoints: [], outbound: [], links: [], unlinked: [], sinks: [], sources: [],
+    topics: [...a.topics, ...b.topics],
+  };
+  assert.equal(streamGraph(g).result.length, 0, "fabricated an edge through an unnamed queue");
+});
