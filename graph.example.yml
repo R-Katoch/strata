@@ -1,0 +1,105 @@
+# strata — an example configuration.
+#
+# `strata init` writes this file for you: it lists your repositories, asks how your branches
+# are named, and fills in the datastores from the variables your code actually reads. This
+# copy exists to show the shape, and to explain the settings that look redundant until they
+# are wrong.
+
+organisation: Acme
+root: ..                         # the directory holding your clones
+out: .strata                     # where the index is written, relative to root
+
+# The branches to index when a repo names none of its own.
+#
+# Usually the branch most repos share. A repo's own `refs:` below always wins.
+refs: [master]
+
+# How this organisation names its long-lived branches, as regular expressions.
+#
+# Asked rather than guessed, because the convention is unguessable from outside: one estate's
+# integration branch is `develop`, another's is `dev_v16`, and in a third the higher version
+# number is the dead one. `strata init` previews what a pattern matches before accepting it.
+branchPatterns:
+  production: master|main
+  integration: dev|develop|dev_v\d+
+
+# Each repo lists the branches that are ALIVE for it, newest first.
+#
+# Explicit on purpose. An index built from one branch answers confidently about that branch
+# while the reader assumes it covers the system, and code live on an integration branch for
+# weeks is simply invisible.
+repos:
+  - name: example-service
+    refs: [master, develop]
+  - name: example-monolith
+    refs: [master, dev_v2]
+  - name: example-pipeline
+    refs: [master]
+    # Paths never parsed in this repo, on top of the global excludes.
+    exclude: [fixtures/]
+
+# Datastores to read schema from.
+#
+# Only the CATALOG is read — table and column names, never a row — and the session is
+# read-only on the server as well. `urlEnv` names the variable in `.env`; the value never
+# reaches the index. Add `userEnv`/`passwordEnv` when credentials are kept apart from the URL.
+#
+# A datastore marked `env: prod` is SKIPPED unless `strata catalog --allow-prod`: a schema
+# barely differs between environments, so the value of reading production is small and the
+# cost of being wrong about it is not.
+datastores:
+  - name: pg-dev
+    engine: postgres             # postgres | mysql | clickhouse | mongodb
+    env: dev
+    urlEnv: PG_DEV_URL
+  - name: ch-dev
+    engine: clickhouse
+    env: dev
+    urlEnv: CH_DEV_URL
+    userEnv: CH_DEV_USER
+    passwordEnv: CH_DEV_PASSWORD
+  - name: mongo-dev
+    engine: mongodb
+    env: dev
+    urlEnv: MONGO_DEV_URL
+    # Mongo has no declared schema, so field names are inferred from a sample. Only NAMES are
+    # kept. Dev only — never point this at production.
+    sample: 80
+
+patterns:
+  # How your change-data-capture topics are named. This is the only place the link between a
+  # source table and the warehouse table fed from it is written down, so without it
+  # `strata lineage` reports the sink but not where the data came from. `init` detects the
+  # common Debezium shape automatically.
+  cdcTopic: "{server}.{schema}.{table}"
+
+  # Internal package prefixes — tells your own packages from third-party ones.
+  internalPackages: ['@acme/']
+
+  # Which repository answers a given base-URL variable. Configuration rather than inference:
+  # the variable name is chosen by whoever wrote the deployment, and nothing in the calling
+  # code reveals which service responds.
+  serviceUrls:
+    ALLOCATION_SERVICE_URL: allocation
+
+  # Extra path fragments never parsed, on top of the built-in excludes.
+  exclude: []
+
+# Golden queries: facts you already know, re-checked on every build.
+#
+# An index degrades quietly. A parser change or a repo that stopped being fetched makes answers
+# emptier, not obviously wrong, and "nothing found" always looks like a valid result. Add a few
+# things you know to be true; `strata check` exits non-zero when one stops holding.
+checks:
+  - name: orders reach the warehouse
+    subject: orders
+    expectRepos: [example-service, example-pipeline]
+    minSites: 10
+
+  - name: the monolith writes the shift table
+    subject: shifts.started_at
+    expectKind: WRITES
+
+  - name: a CTE name is never indexed as a table
+    subject: ft
+    expectNowhere: true

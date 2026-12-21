@@ -1,0 +1,72 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import { loadConfig } from "../src/config.js";
+
+/**
+ * What a publish would ship.
+ *
+ * Without a `files` whitelist npm ships the whole checkout, which on a working installation
+ * means `graph.yml` — an organisation's repository names and the variables holding its
+ * database credentials. Nobody reviews a tarball, so this is asserted instead.
+ */
+const root = join(import.meta.dirname, "..");
+const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+  files?: string[]; scripts: Record<string, string>; engines?: { node?: string };
+  dependencies?: Record<string, string>; optionalDependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>; bin?: Record<string, string>;
+};
+
+test("only the built tool and its documentation are published", () => {
+  assert.ok(pkg.files?.length, "no `files` whitelist — npm would ship the entire checkout");
+  for (const unwanted of ["src", "test", "graph.yml", ".env", ".strata"]) {
+    assert.ok(!pkg.files!.some((f) => f.replace(/\/$/, "") === unwanted),
+      `${unwanted} is in the published files`);
+  }
+  assert.ok(pkg.files!.some((f) => f.startsWith("dist")), "dist is not published, so the bin is missing");
+});
+
+test("the real configuration is never the example", () => {
+  // The example must describe the shape without naming anyone's repositories.
+  const example = join(root, "graph.example.yml");
+  assert.ok(existsSync(example), "no example config ships, so a new user has nothing to copy");
+  const text = readFileSync(example, "utf8");
+  assert.ok(!/pidge/i.test(text), "the example still contains real organisation names");
+
+  // And it must actually load — a broken example is worse than none.
+  const cfg = loadConfig(example);
+  assert.ok(cfg.repos.length, "the example parses to no repos");
+  assert.ok(cfg.datastores.length, "the example shows no datastores");
+  assert.ok(cfg.checks.length, "the example shows no golden queries");
+});
+
+test("dist cannot be missing or stale when installed", () => {
+  // `prepare` runs on install-from-git and before publish. Without it the bin points at a
+  // file that may not exist.
+  assert.match(pkg.scripts.prepare ?? "", /build/, "no prepare script — dist could be missing");
+  assert.match(pkg.scripts.prepublishOnly ?? "", /check|test/, "a publish would skip the tests");
+  assert.ok(pkg.bin?.strata?.includes("dist"), "the bin does not point into dist");
+});
+
+test("database drivers are optional, and type packages are not shipped", () => {
+  // A driver is only needed when that datastore is configured; as a hard dependency it is
+  // downloaded by everyone, including people who never read a schema.
+  for (const driver of ["pg", "mongodb"]) {
+    assert.ok(!pkg.dependencies?.[driver], `${driver} is a hard dependency`);
+    assert.ok(pkg.optionalDependencies?.[driver], `${driver} should be an optional dependency`);
+  }
+  for (const types of Object.keys(pkg.dependencies ?? {})) {
+    assert.ok(!types.startsWith("@types/"), `${types} is a runtime dependency but only used at build time`);
+  }
+});
+
+test("the declared node version supports what the code uses", () => {
+  // `import.meta.dirname` is 20.11+. Declaring >=20 would install cleanly and then fail.
+  const engines = pkg.engines?.node ?? "";
+  const min = /(\d+)\.?(\d+)?/.exec(engines);
+  assert.ok(min, `no node engine declared: ${engines}`);
+  const major = Number(min[1]), minor = Number(min[2] ?? 0);
+  assert.ok(major > 20 || (major === 20 && minor >= 11),
+    `engines.node is ${engines}, but the code uses APIs added in 20.11`);
+});

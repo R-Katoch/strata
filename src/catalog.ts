@@ -136,6 +136,8 @@ const CATALOG_SQL: Record<string, string> = {
   postgres: `SELECT table_schema AS s, table_name AS t, column_name AS c
              FROM information_schema.columns
              WHERE table_schema NOT IN ('pg_catalog','information_schema')`,
+  // MySQL's catalog query, kept ready — but there is no MySQL client, so `readOne` refuses it
+  // rather than letting it reach the Postgres driver.
   mysql: `SELECT table_schema AS s, table_name AS t, column_name AS c
           FROM information_schema.columns
           WHERE table_schema NOT IN ('mysql','sys','performance_schema','information_schema')`,
@@ -143,9 +145,31 @@ const CATALOG_SQL: Record<string, string> = {
                WHERE database NOT IN ('system','INFORMATION_SCHEMA','information_schema')`,
 };
 
+/**
+ * Load an optional driver, and say what to do when it is absent.
+ *
+ * `pg` and `mongodb` are optional dependencies: most people index code and never read a
+ * schema, and making everyone download a database driver for that is rude. The cost is that a
+ * missing one surfaces as `Cannot find module 'pg'`, which tells the reader nothing about
+ * which datastore caused it or how to fix it.
+ */
+async function optionalDriver<T>(name: string, load: () => Promise<T>): Promise<T> {
+  try {
+    return await load();
+  } catch (e) {
+    const why = String((e as Error)?.message ?? e);
+    if (/Cannot find (module|package)/i.test(why)) {
+      throw new Error(
+        `the "${name}" driver is not installed. It is an optional dependency, so run ` +
+        `\`npm install ${name}\` in the strata install, or remove this datastore from graph.yml.`);
+    }
+    throw e;
+  }
+}
+
 async function readPostgres(url: string, sql: string): Promise<TableShape[]> {
   assertReadOnly(sql);
-  const { Client } = await import("pg");
+  const { Client } = await optionalDriver("pg", () => import("pg"));
   const client = new Client({
     connectionString: url,
     statement_timeout: LIMITS.statementMs,
@@ -213,7 +237,7 @@ async function readClickHouse(url: string, sql: string, cred?: { user: string; p
  * limited to a sample and why a production connection should never be configured for it.
  */
 async function readMongo(url: string, sample: number): Promise<TableShape[]> {
-  const { MongoClient } = await import("mongodb" as string) as {
+  const { MongoClient } = await optionalDriver("mongodb", () => import("mongodb" as string)) as {
     MongoClient: new (u: string, o?: unknown) => {
       connect(): Promise<void>; close(): Promise<void>;
       db(): { collections(): Promise<Array<{ collectionName: string; find(q: unknown, o: unknown): { toArray(): Promise<Array<Record<string, unknown>>> } }>> };
@@ -339,9 +363,20 @@ async function readOne(
     : undefined;
 
   if (engine === "mongodb" || engine === "mongo") return readMongo(url, ds.sample ?? 50);
+
   const sql = CATALOG_SQL[engine];
   if (!sql) throw new Error(`no catalog adapter for engine "${ds.engine}"`);
   if (engine === "clickhouse") return readClickHouse(url, sql, cred);
+
+  // Dispatch is explicit, with no default. MySQL shares `information_schema` with Postgres and
+  // so had a catalog query, but no MySQL client — it fell through to the Postgres driver and
+  // failed against a real server with a connection error that named neither problem. An
+  // engine without a driver says so.
+  if (engine !== "postgres") {
+    throw new Error(
+      `"${ds.engine}" has a catalog query but no driver yet, so it cannot be read. ` +
+      `Supported today: postgres, clickhouse, mongodb.`);
+  }
   // Postgres and MySQL take credentials in the connection string; splice them in when they
   // were configured separately rather than requiring the URL be rewritten.
   if (cred?.user) {
