@@ -85,9 +85,24 @@ const ENGINES: Array<[RegExp, string]> = [
  * to fill in — noise the reader has to recognise and dismiss, which is exactly what makes a
  * generated file get ignored.
  */
-const CONNECTION = /(_|^)(URL|URI|DSN|CONNECTION|CONNECTION_STRING|ENDPOINT|HOST|HOSTS)$/;
+const CONNECTION = /(_|^)(URL|URI|DSN|CONNECTION|CONNECTION_STRING|ENDPOINT)$/;
+
+/**
+ * A bare host is NOT a connection string.
+ *
+ * `PG_HOST=10.0.0.4` cannot be handed to a driver: there is no port, no database, no
+ * credentials. Generating a datastore entry for one produces a configuration that can never
+ * work and that the reader has to recognise and delete — which teaches them the generated file
+ * is not to be trusted. The variable is still listed in `.env` under what was found; it just
+ * does not become a datastore on its own.
+ */
+const HOST_ONLY = /(_|^)(HOST|HOSTS|HOSTNAME)$/;
 
 function classify(name: string): { kind: DiscoveredVar["kind"]; engine?: string } {
+  if (HOST_ONLY.test(name)) {
+    for (const [re, engine] of ENGINES) if (re.test(name)) return { kind: "other", engine };
+    return { kind: "other" };
+  }
   for (const [re, engine] of ENGINES) {
     if (re.test(name)) {
       // Redis is a cache, not a schema source — recorded, but not something the catalog step

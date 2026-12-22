@@ -88,3 +88,19 @@ test("a missing argument is a usage error, not an empty result", async () => {
   assert.equal(run(["frobnicate"]), 2, "an unknown command should exit 2");
   assert.equal(run(["--help"]), 0, "help should succeed");
 });
+
+test("a bare host never becomes a datastore", async () => {
+  // `PG_HOST=10.0.0.4` cannot be handed to a driver — no port, no database, no credentials.
+  // Generating an entry for it produces configuration that can never work, which teaches the
+  // reader that the generated file is not to be trusted.
+  const { datastoreEntries } = await import("../src/discover.js");
+  const v = (name: string) => ({ name, kind: "datastore" as const, sites: ["a.ts:1"], count: 1 });
+  const vars = [
+    { name: "PG_HOST", kind: "other" as const, sites: ["a.ts:1"], count: 1 },
+    { name: "CH_HOST", kind: "other" as const, sites: ["a.ts:2"], count: 1 },
+    v("POSTGRES_URL"), v("MONGODB_URI"),
+  ];
+  const entries = datastoreEntries(vars).map((e) => e.urlEnv);
+  assert.deepEqual(entries.sort(), ["MONGODB_URI", "POSTGRES_URL"],
+    `a host-only variable became a datastore: ${entries.join(", ")}`);
+});
