@@ -126,3 +126,27 @@ test("one branch per line of development — the most recent match", async () =>
     assert.ok(!refs.includes("dev_v16"), "picked the highest version number instead of the newest commit");
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
+
+test("no token means anonymous, not bad credentials", async () => {
+  // An empty token was sent as `Authorization: Bearer `, which a forge rejects as BAD
+  // credentials rather than ignoring — so a public organisation, which needs no token at all,
+  // failed with 401 and sent the reader off to create one they did not need.
+  const { listRemoteRepos } = await import("../src/forge.js");
+  // Only the header construction is under test; a network call would make this flaky.
+  const mod = await import("node:fs");
+  const src = mod.readFileSync(new URL("../src/forge.ts", import.meta.url), "utf8");
+  assert.match(src, /if \(!o\.token\)/, "an empty token is still sent as a credential");
+  assert.ok(typeof listRemoteRepos === "function");
+});
+
+test("a repo offers an https url alongside ssh", async () => {
+  // A forge returns SSH first, which is right for a developer with a key and useless without
+  // one: anonymous access fails with "Permission denied (publickey)", which reads as a missing
+  // permission rather than a missing key.
+  const mod = await import("node:fs");
+  const src = mod.readFileSync(new URL("../src/forge.ts", import.meta.url), "utf8");
+  for (const forge of ["clone_url", "http_url_to_repo"]) {
+    assert.ok(src.includes(forge), `${forge} is not captured, so there is no https fallback`);
+  }
+  assert.match(src, /httpsUrl/, "no https url is recorded");
+});

@@ -180,7 +180,26 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
 
   if (st.phase === "access") {
     const token = env[st.tokenEnv];
+
+    // No token is not automatically a blocker. A public organisation can be listed
+    // anonymously, and demanding a credential the reader does not need sends them off to
+    // create one before discovering it was unnecessary. Try first; ask only if asked to.
     if (!token) {
+      try {
+        await listRemoteRepos({
+          kind: st.forge, workspace: st.workspace, token: "",
+          ...(st.baseUrl ? { baseUrl: st.baseUrl } : {}),
+        });
+        say(`\n${st.workspace} is readable without a token — continuing anonymously.`);
+        say(`(a token is only needed for private repositories)`);
+        st.phase = "select";
+        saveState(cfgPath, st);
+      } catch {
+        // Genuinely needs credentials; fall through to asking for them.
+      }
+    }
+
+    if (st.phase === "access" && !token) {
       // Stop and ask, in the file rather than at the prompt — a token is pasted into an editor,
       // not typed into a terminal where it lands in shell history.
       const required: DiscoveredVar[] = [
@@ -200,8 +219,10 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
       say();
       return st;
     }
-    st.phase = "select";
-    saveState(cfgPath, st);
+    if (st.phase === "access") {
+      st.phase = "select";
+      saveState(cfgPath, st);
+    }
   }
 
   // ---------------------------------------------------------------- phase: select
@@ -263,9 +284,15 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
       if (!existsSync(join(dir, ".git"))) {
         if (!r.cloneUrl) { say(`  ${r.name}: not on disk and no clone URL — skipped`); continue; }
         process.stdout.write(`  cloning ${r.name}… `);
-        const c = await clone(r.cloneUrl, dir);
-        say(c.ok ? "done" : `failed (${c.why}) — skipped`);
-        if (!c.ok) continue;
+        let c = await clone(r.cloneUrl, dir);
+        // SSH first because it is what a developer with a key expects; HTTPS second because
+        // it is what works without one. Trying both beats guessing which the reader has.
+        if (!c.ok && r.httpsUrl && r.httpsUrl !== r.cloneUrl && /publickey|Permission denied|Host key/i.test(c.why)) {
+          c = await clone(r.httpsUrl, dir);
+          if (c.ok) say("done (over https)");
+        }
+        if (c.ok && !/https/.test(String(c.why))) say("done");
+        if (!c.ok) { say(`failed (${c.why}) — skipped`); continue; }
       }
       ready.push(r);
     }

@@ -27,6 +27,15 @@ export interface RemoteRepo {
   /** The forge's idea of the default branch. */
   defaultBranch: string;
   cloneUrl: string;
+  /**
+   * The same repository over HTTPS.
+   *
+   * A forge returns an SSH URL first, which is right for a developer with a key loaded and
+   * useless for anyone without one — anonymous access to a public estate fails with
+   * "Permission denied (publickey)", which reads as a missing permission rather than a
+   * missing key. Kept so a clone can retry over HTTPS instead of giving up.
+   */
+  httpsUrl?: string;
   /** Present for a local scan. */
   path?: string;
 }
@@ -54,7 +63,18 @@ export interface ForgeOptions {
   baseUrl?: string;
 }
 
+/**
+ * Credentials, or none at all.
+ *
+ * An empty token used to be sent as `Authorization: Bearer `, which a forge rejects as BAD
+ * credentials rather than ignoring — so a public organisation, which needs no token, failed
+ * with "401 Bad credentials" and sent the reader hunting for one they do not need. Sending no
+ * header falls back to anonymous access, which is enough to read any public estate.
+ */
 function authHeader(o: ForgeOptions): Record<string, string> {
+  if (!o.token) {
+    return o.kind === "github" ? { Accept: "application/vnd.github+json" } : {};
+  }
   if (o.kind === "bitbucket") {
     // An app password needs Basic user:password; an access token is a Bearer. Both exist in
     // the wild, so the shape of what was supplied decides.
@@ -102,6 +122,7 @@ export async function listRemoteRepos(o: ForgeOptions): Promise<RemoteRepo[]> {
           updatedAt: v.updated_on ?? "",
           defaultBranch: v.mainbranch?.name ?? "",
           cloneUrl: ssh ?? https ?? "",
+          ...(https ? { httpsUrl: https } : {}),
         });
       }
       url = page.next ?? "";
@@ -126,6 +147,7 @@ export async function listRemoteRepos(o: ForgeOptions): Promise<RemoteRepo[]> {
           updatedAt: String(r.pushed_at ?? r.updated_at ?? ""),
           defaultBranch: String(r.default_branch ?? ""),
           cloneUrl: String(r.ssh_url ?? r.clone_url ?? ""),
+          ...(r.clone_url ? { httpsUrl: String(r.clone_url) } : {}),
         });
       }
       if (rows.length < 100) break;
@@ -145,6 +167,7 @@ export async function listRemoteRepos(o: ForgeOptions): Promise<RemoteRepo[]> {
           updatedAt: String(r.last_activity_at ?? ""),
           defaultBranch: String(r.default_branch ?? ""),
           cloneUrl: String(r.ssh_url_to_repo ?? r.http_url_to_repo ?? ""),
+          ...(r.http_url_to_repo ? { httpsUrl: String(r.http_url_to_repo) } : {}),
         });
       }
       if (rows.length < 100) break;
