@@ -66,6 +66,124 @@ function skill(name: string, description: string, body: string): { name: string;
   };
 }
 
+/**
+ * What an organisation needs to own its graph.
+ *
+ * The tool and the graph have different owners, and that split only holds if the organisation
+ * can keep theirs current without the person who set it up. So the bootstrap leaves behind
+ * everything maintenance needs: the config, a scheduled job that rebuilds it, and a note
+ * saying which parts are theirs to edit.
+ *
+ * Written once and never overwritten. These are files a team edits — a schedule changed, a
+ * repo added, a check written — and a tool that silently replaces them teaches people to move
+ * their work somewhere it will not be clobbered.
+ */
+export function emitWorkspace(root: string, organisation: string, configPath: string): string[] {
+  const written: string[] = [];
+  const put = (rel: string, body: string) => {
+    const p = join(root, rel);
+    if (existsSync(p)) return;               // never clobber what a team has edited
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, body);
+    written.push(p);
+  };
+
+  const cfgName = configPath.replace(/^.*\//, "");
+
+  put(".github/workflows/strata.yml", `# Keeps ${organisation}'s graph current.
+#
+# The graph belongs to this repository; strata is the tool that builds it. This job is the
+# whole of maintenance: it rebuilds on a schedule and fails if a golden query stops holding.
+name: strata
+
+on:
+  schedule:
+    - cron: "0 6 * * *"      # daily, before the working day
+  workflow_dispatch:
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+
+      - name: Install strata
+        run: npm install -g strata
+
+      # Credentials live in the repository's secrets, never in the config. Only a schema is
+      # read — table and column names, never a row.
+      - name: Rebuild
+        env:
+          BITBUCKET_TOKEN: \${{ secrets.BITBUCKET_TOKEN }}
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: strata build --fetch --config ${cfgName}
+
+      # A golden query that stops holding means the index quietly got worse. Non-zero here is
+      # the point: emptier answers are not obviously wrong, so nothing else would notice.
+      - name: Check
+        run: strata check --config ${cfgName}
+
+      - name: Publish the page
+        run: strata ui --out strata-graph.html --config ${cfgName}
+      - uses: actions/upload-artifact@v4
+        with: { name: strata-graph, path: strata-graph.html }
+`);
+
+  put("STRATA.md", `# ${organisation}'s estate graph
+
+This graph belongs to this repository. **strata** is the tool that builds it; the graph, the
+configuration and the golden queries are yours.
+
+## Yours to edit
+
+| File | What it is |
+|---|---|
+| \`${cfgName}\` | which repos and branches are indexed, which datastores are read, and the golden queries |
+| \`.env\` | credentials. Never committed — the index contains none, and secrets are redacted from it |
+| \`.github/workflows/strata.yml\` | the schedule that keeps it current |
+
+## Keeping it current
+
+\`\`\`bash
+strata build --fetch     # re-read every repository at its live branches
+strata check             # re-run the golden queries; non-zero if one stops holding
+strata ui                # one self-contained page of the whole estate
+\`\`\`
+
+The scheduled job does all three. Nothing here needs the person who set it up.
+
+## Adding a repository
+
+Add it to \`repos:\` in \`${cfgName}\` with the branches that are ALIVE for it, then rebuild.
+The branch list is explicit on purpose: an index built from one branch answers confidently
+about that branch while the reader assumes it covers the system.
+
+## Adding a golden query
+
+A check is a fact you already know. An index degrades quietly — a parser change or a repo
+that stopped being fetched makes answers emptier, not obviously wrong — so these are the
+canary:
+
+\`\`\`yaml
+checks:
+  - name: orders reach the warehouse
+    subject: orders
+    expectRepos: [service-a, pipeline]
+    minSites: 10
+\`\`\`
+
+## What it will not do
+
+It reads git, and optionally a database **catalog** — table and column names, never a row.
+The session is read-only on the server as well, and a datastore marked \`env: prod\` is skipped
+unless someone passes \`--allow-prod\`.
+`);
+
+  return written;
+}
+
 export function emitSkills(cfg: GraphConfig, ix: Index, root: string, configPath: string): EmitResult {
   const org = ix.organisation;
   const repos = [...new Set(ix.refs.map((r) => r.repo))];

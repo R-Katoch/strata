@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { existsSync, realpathSync, readFileSync, writeFileSync, statSync, readdirSync } from "node:fs";
+import { existsSync, realpathSync, readFileSync, writeFileSync, statSync, readdirSync, mkdirSync } from "node:fs";
 import { loadConfig, findConfigWithSource, rememberConfig, type GraphConfig } from "./config.js";
-import { buildAll, saveIndex, saveGraph, loadIndex, loadGraph } from "./build.js";
+import { buildAll, saveIndex, saveGraph, loadIndex, loadGraph, strataVersion } from "./build.js";
 import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
 import { staleness, type Index } from "./index-model.js";
 import { serve } from "./mcp.js";
@@ -12,8 +12,10 @@ import {
   findWorktrees, buildTicket, applyTicket, ticketImpact,
   saveTicket, loadTicket, listTickets, applyTicketGraph,
 } from "./overlay.js";
-import { emitSkills } from "./emit.js";
+import { emitSkills, emitWorkspace } from "./emit.js";
 import { looksLikeCdc, DEBEZIUM_TEMPLATE } from "./pipeline.js";
+import { buildUiData } from "./ui.js";
+import { renderPage } from "./ui-page.js";
 import { readCatalog, saveCatalog, loadCatalog, envFor, envFile, LIMITS } from "./catalog.js";
 import { endpoints, serviceGraph, endpointCallers, didYouMean, lineage, pipelineSummary, streamGraph, branches } from "./query-api.js";
 
@@ -248,6 +250,12 @@ async function main(): Promise<number> {
     }
 
     const root = dirname(configPath);
+    const workspace = emitWorkspace(root, cfg.organisation, configPath);
+    if (workspace.length) {
+      console.log(`\nWrote ${workspace.length} file(s) so this graph can be maintained without me:`);
+      for (const f of workspace) console.log(`  ${f}`);
+    }
+
     const out = emitSkills(cfg, ix, root, configPath);
     console.log(`\nWrote ${out.skills.length} Claude skills:`);
     for (const s of out.skills) console.log(`  ${s}`);
@@ -365,6 +373,25 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  if (cmd === "ui") {
+    const ix = loadIndex(cfg);
+    const g = loadGraph(cfg);
+    const version = (() => {
+      try {
+        const pkg = resolve(fileURLToPath(new URL(".", import.meta.url)), "..", "package.json");
+        return (JSON.parse(readFileSync(pkg, "utf8")) as { version?: string }).version ?? "unknown";
+      } catch { return "unknown"; }
+    })();
+    const out = resolve(arg(argv, "out") ?? join(resolve(cfg.root, cfg.out), "graph.html"));
+    const html = renderPage(buildUiData(ix, g, version));
+    mkdirSync(dirname(out), { recursive: true });
+    writeFileSync(out, html);
+    console.log(`${out}  (${Math.round(html.length / 1024)}kB)`);
+    console.log(`\nOne file, no server and no network — open it, send it, or put it behind a link.`);
+    if (!g) console.log(`No symbol layer in this index, so the service map is empty. Run \`strata build\`.`);
+    return 0;
+  }
+
   if (cmd === "status") {
     const ix = loadIndex(cfg);
     if (json) { console.log(JSON.stringify(ix.refs, null, 2)); return 0; }
@@ -379,6 +406,16 @@ async function main(): Promise<number> {
       console.log(`\n  indexed but EMPTY — answers every question with nothing:`);
       for (const e of ix.empty) console.log(`    · ${e.repo}@${e.ref}`);
     }
+    // The tool and the graph have different owners and therefore drift. A graph built by an
+    // older strata can be missing a whole layer while looking complete, so say so rather than
+    // letting someone wonder why a query returns nothing.
+    const built = ix.generator?.version;
+    const running = strataVersion();
+    if (built && running !== "unknown" && built !== running) {
+      console.log(`\n  built by strata ${built}; you are running ${running}` +
+        `\n  — rebuild with \`strata build\` so the index has everything this version can read`);
+    }
+
     const cat = loadCatalog(cfg);
     if (cat) {
       console.log(`\n  catalog read ${cat.readAt.slice(0, 16).replace("T", " ")}:`);

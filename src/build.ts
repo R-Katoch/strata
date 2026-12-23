@@ -1,5 +1,6 @@
 import { writeFileSync, mkdirSync, readFileSync, existsSync, statSync, renameSync, rmSync, openSync, closeSync, unlinkSync, writeSync } from "node:fs";
 import { join, resolve, extname } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { GraphConfig } from "./config.js";
 import { repoPath } from "./config.js";
 import { isRepo, resolveRefs, listTree, readBlobs, remoteSha, behindBy, fetchRemote } from "./git.js";
@@ -54,6 +55,14 @@ export interface BuildOptions {
   onProgress?: (line: string) => void;
 }
 
+/** The version of strata doing the building, stamped into what it produces. */
+export function strataVersion(): string {
+  try {
+    const pkg = resolve(fileURLToPath(new URL(".", import.meta.url)), "..", "package.json");
+    return (JSON.parse(readFileSync(pkg, "utf8")) as { version?: string }).version ?? "unknown";
+  } catch { return "unknown"; }
+}
+
 export interface BuildOutput { index: Index; graph: SymbolGraph }
 
 
@@ -104,7 +113,7 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
 }
 
 async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise<BuildOutput> {
-  const ix = emptyIndex(cfg.organisation);
+  const ix = emptyIndex(cfg.organisation, { tool: "strata", version: strataVersion() });
   const wantSymbols = opts.symbols !== false;
   const nodes: SymbolNode[] = [];
   let edges: Edge[] = [];

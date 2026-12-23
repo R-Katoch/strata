@@ -104,3 +104,33 @@ test("a bare host never becomes a datastore", async () => {
   assert.deepEqual(entries.sort(), ["MONGODB_URI", "POSTGRES_URL"],
     `a host-only variable became a datastore: ${entries.join(", ")}`);
 });
+
+test("the bootstrap never clobbers what a team has edited", async () => {
+  // The workspace files are a team's to change — a schedule, a repo list, a check. A tool that
+  // silently replaces them teaches people to move their work somewhere it will not be lost.
+  const { emitWorkspace } = await import("../src/emit.js");
+  const { mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+
+  const dir = mkdtempSync(join(tmpdir(), "strata-ws-"));
+  try {
+    const first = emitWorkspace(dir, "Acme", join(dir, "graph.yml"));
+    assert.ok(first.length >= 2, "the bootstrap left nothing behind to maintain it with");
+
+    // Edit one, as a team would.
+    const edited = join(dir, "STRATA.md");
+    writeFileSync(edited, "# our own notes\n");
+    const second = emitWorkspace(dir, "Acme", join(dir, "graph.yml"));
+    assert.deepEqual(second, [], "a second bootstrap rewrote existing files");
+    assert.equal(readFileSync(edited, "utf8"), "# our own notes\n", "a team's edit was overwritten");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the index records which strata built it", async () => {
+  // The tool and the graph have different owners and drift. A graph built by an older strata
+  // can be missing a whole layer while looking complete.
+  const { emptyIndex } = await import("../src/index-model.js");
+  const ix = emptyIndex("Acme", { tool: "strata", version: "1.2.3" });
+  assert.deepEqual(ix.generator, { tool: "strata", version: "1.2.3" });
+  assert.equal(emptyIndex("Acme").generator, undefined, "a stamp was invented when none was given");
+});

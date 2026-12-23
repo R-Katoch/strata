@@ -109,6 +109,15 @@ export interface Index {
   version: number;
   organisation: string;
   builtAt: string;
+  /**
+   * Which strata built this, and when it was last touched by a person.
+   *
+   * The tool and the graph have different owners: strata is maintained in one place and the
+   * graph belongs to the organisation whose code it describes. They therefore drift, and a
+   * graph built by an older strata can be missing a whole layer while looking complete. The
+   * stamp makes that visible instead of mysterious.
+   */
+  generator?: { tool: string; version: string };
   refs: RefState[];
   usages: Usage[];
   gaps: Gap[];
@@ -124,11 +133,12 @@ export interface Index {
   empty: Array<{ repo: string; ref: string; why: string }>;
 }
 
-export function emptyIndex(organisation: string): Index {
+export function emptyIndex(organisation: string, generator?: { tool: string; version: string }): Index {
   return {
     version: INDEX_VERSION,
     organisation,
     builtAt: new Date().toISOString(),
+    ...(generator ? { generator } : {}),
     refs: [],
     usages: [],
     gaps: [],
