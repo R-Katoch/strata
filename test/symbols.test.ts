@@ -312,3 +312,49 @@ test("a builtin NAME on a declared type still resolves", () => {
   assert.ok(out.edges.some((e) => e.raw === "Repo.find"),
     `a qualified builtin name was dropped: ${out.edges.map((e) => e.raw).join(", ")}`);
 });
+
+test("two classes in one file do not share a collaborator's type", () => {
+  // One flat type map per file meant the later class overwrote the earlier for BOTH, so
+  // OrderService.save() recorded a call to UserRepository.save — and if that name resolved
+  // uniquely elsewhere, the result was a confident edge to the wrong class.
+  const src = `
+class OrderService {
+  constructor(private readonly repository: OrderRepository) {}
+  async save() { this.repository.save(1); }
+}
+class UserService {
+  constructor(private readonly repository: UserRepository) {}
+  async save() { this.repository.save(2); }
+}`;
+  const { edges } = extractSymbols("svc", "main", "", "s.ts", src);
+  const calls = edges.filter((e) => e.kind === "calls");
+  const of = (owner: string) => calls.find((e) => e.from.endsWith(owner))?.raw;
+  assert.equal(of("OrderService.save"), "OrderRepository.save");
+  assert.equal(of("UserService.save"), "UserRepository.save");
+});
+
+test("a name with two conflicting declared types is left unresolved, not guessed", () => {
+  const src = `
+function a() { const client: AlertClient = get(); client.raise(1); }
+function b() { const client: MailClient = get(); client.raise(2); }`;
+  const { edges } = extractSymbols("svc", "main", "", "s.ts", src);
+  for (const e of edges.filter((x) => x.kind === "calls")) {
+    assert.equal(e.raw, "raise", `a contested name was qualified anyway: ${e.raw}`);
+  }
+});
+
+test("same-named functions in one file get distinct ids", () => {
+  // The commonest shape in this estate is an array of route objects each with a `handler`
+  // property. They all got one id, so anything looking a symbol up by id found the first
+  // and the rest did not exist.
+  const src = `module.exports = [
+  { method: 'GET', path: '/a', handler: async (req, h) => { return 1; } },
+  { method: 'GET', path: '/b', handler: async (req, h) => { return 2; } },
+];`;
+  const { nodes } = extractSymbols("svc", "main", "", "routes.js", src);
+  const handlers = nodes.filter((n) => n.name === "handler");
+  assert.equal(handlers.length, 2);
+  assert.equal(new Set(handlers.map((n) => n.id)).size, 2, "both handlers share one id");
+  // The NAME is untouched, so searching by name still finds both.
+  assert.ok(handlers.every((n) => n.name === "handler"));
+});

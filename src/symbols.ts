@@ -154,7 +154,20 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
    * Only DECLARED types are used — an annotation someone wrote, or a `new X()`. Nothing is
    * inferred, so a name whose type is genuinely unknown stays unresolved rather than guessed.
    */
+  /**
+   * Keyed by ENCLOSING CLASS, not by bare name.
+   *
+   * One flat map per file meant two classes in one file that both inject a collaborator under
+   * the same parameter name — `repository`, `logger`, `service`, the everyday names in a
+   * dependency-injected codebase — overwrote each other. The later class won for BOTH, so
+   * `OrderService.save()` recorded a call to `UserRepository.save`, and if that name resolved
+   * uniquely elsewhere the result was a confident edge to entirely the wrong class. A false
+   * resolved edge is worse than an unresolved one: nothing downstream can tell it is wrong.
+   */
   const typeOf = new Map<string, string>();
+  /** Names whose type is genuinely contested at the same scope — never guessed at. */
+  const contested = new Set<string>();
+  const typeKey = (cls: string, name: string): string => `${cls}\u0000${name}`;
 
   /** Imported type name → the module it came from. The disambiguator for a shared class name. */
   const importedFrom = new Map<string, string>();
@@ -171,17 +184,32 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
     return "";
   };
 
-  const noteType = (name: string, t: ts.TypeNode | undefined, init?: ts.Expression): void => {
+  const noteType = (cls: string, name: string, t: ts.TypeNode | undefined, init?: ts.Expression): void => {
     if (!name) return;
-    const declared = typeName(t);
-    if (declared) { typeOf.set(name, declared); return; }
-    if (init && ts.isNewExpression(init) && ts.isIdentifier(init.expression)) {
-      typeOf.set(name, init.expression.text);
+    const declared = typeName(t) ||
+      (init && ts.isNewExpression(init) && ts.isIdentifier(init.expression) ? init.expression.text : "");
+    if (!declared) return;
+    const key = typeKey(cls, name);
+    const seen = typeOf.get(key);
+    // Two different declared types for one name in one scope: the file is telling us the name
+    // is reused. Refusing is the honest answer — a guess here becomes a wrong edge.
+    if (seen && seen !== declared) { contested.add(key); return; }
+    typeOf.set(key, declared);
+  };
+
+  /** The declared type of a name as seen from inside `cls`, falling back to file scope. */
+  const lookupType = (cls: string, name: string): string => {
+    for (const where of cls ? [cls, ""] : [""]) {
+      const key = typeKey(where, name);
+      if (contested.has(key)) return "";
+      const hit = typeOf.get(key);
+      if (hit) return hit;
     }
+    return "";
   };
 
   // Collect types first, so a call earlier in the file than its declaration still resolves.
-  const collectTypes = (n: ts.Node): void => {
+  const collectTypes = (n: ts.Node, cls = ""): void => {
     if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
       const spec = n.moduleSpecifier.text;
       const named = n.importClause?.namedBindings;
@@ -190,25 +218,45 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
       }
       if (n.importClause?.name) importedFrom.set(n.importClause.name.text, spec);
     }
+    const here = (ts.isClassDeclaration(n) || ts.isClassExpression(n)) && n.name ? n.name.text : cls;
     // `constructor(private readonly alertClient: AlertClient)` — the NestJS shape.
-    if (ts.isParameter(n) && ts.isIdentifier(n.name)) noteType(n.name.text, n.type, n.initializer);
+    if (ts.isParameter(n) && ts.isIdentifier(n.name)) noteType(here, n.name.text, n.type, n.initializer);
     // `private alertClient: AlertClient;`
-    if (ts.isPropertyDeclaration(n) && ts.isIdentifier(n.name)) noteType(n.name.text, n.type, n.initializer);
+    if (ts.isPropertyDeclaration(n) && ts.isIdentifier(n.name)) noteType(here, n.name.text, n.type, n.initializer);
     // `const client: AlertClient = …` / `const client = new AlertClient()`
-    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) noteType(n.name.text, n.type, n.initializer);
-    n.forEachChild(collectTypes);
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) noteType(here, n.name.text, n.type, n.initializer);
+    n.forEachChild((c) => collectTypes(c, here));
   };
   collectTypes(sf);
 
   /** Declarations in scope, innermost last — a call is attributed to the one enclosing it. */
   const scope: string[] = [];
   const self = () => scope[scope.length - 1];
+  /** Enclosing class names, innermost last — the scope a receiver's type is read from. */
+  const classes: string[] = [];
+  const inClass = () => classes[classes.length - 1] ?? "";
 
+  /** How many symbols in this file have already claimed each id. */
+  const claimed = new Map<string, number>();
+
+  /**
+   * Record a symbol, giving it an id nothing else in the file holds.
+   *
+   * A file-and-name id collides whenever one file declares the same name twice — and the
+   * commonest shape in this estate does exactly that: an array of route objects, each with a
+   * `handler` property. Every handler got the id `repo:routes.js:handler`, so anything looking
+   * a symbol up by id found the first and the rest did not exist. The line disambiguates, and
+   * `name` is left alone so searching by name still finds all of them.
+   */
   const add = (name: string, kind: SymbolKind, n: ts.Node, exported: boolean): string => {
-    const id = symbolId(repo, relPath, name);
+    const base = symbolId(repo, relPath, name);
+    const line = lineOf(n.getStart(sf));
+    const seen = claimed.get(base) ?? 0;
+    claimed.set(base, seen + 1);
+    const id = seen === 0 ? base : `${base}@${line}`;
     nodes.push({
       id, repo, ref, path: relPath, name, kind,
-      line: lineOf(n.getStart(sf)), endLine: lineOf(n.getEnd()), exported,
+      line, endLine: lineOf(n.getEnd()), exported,
     });
     return id;
   };
@@ -255,6 +303,7 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
           edges.push({ from: id, to: "", kind: "implements", repo, ref, raw: t.expression.getText(sf) });
         }
       }
+      classes.push(n.name.text);
       scope.push(id);
       for (const m of n.members) {
         if (ts.isMethodDeclaration(m) || ts.isConstructorDeclaration(m)) {
@@ -265,7 +314,7 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
           scope.push(mid); m.forEachChild(walk); scope.pop();
         } else walk(m);
       }
-      scope.pop(); return;
+      scope.pop(); classes.pop(); return;
     }
     if (ts.isInterfaceDeclaration(n)) { add(n.name.text, "interface", n, isExported(n)); return; }
     if (ts.isTypeAliasDeclaration(n)) { add(n.name.text, "type", n, isExported(n)); return; }
@@ -343,9 +392,9 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
           const recv = e.expression;
           let holder = "";
           if (ts.isPropertyAccessExpression(recv) && recv.expression.kind === ts.SyntaxKind.ThisKeyword) {
-            holder = typeOf.get(recv.name.text) ?? "";
+            holder = lookupType(inClass(), recv.name.text);
           } else if (ts.isIdentifier(recv)) {
-            holder = typeOf.get(recv.text) ?? "";
+            holder = lookupType(inClass(), recv.text);
           }
           // An unqualified builtin is a call into the language, not into this codebase.
           if (!holder && BUILTIN_METHODS.has(method)) { n.forEachChild(walk); return; }

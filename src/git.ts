@@ -80,9 +80,13 @@ export async function listTree(dir: string, commit: string): Promise<TreeEntry[]
     const tab = rec.indexOf("\t");
     if (tab < 0) continue;
     const meta = rec.slice(0, tab).split(/\s+/);
+    const mode = meta[0];
     const type = meta[1];
     const sha = meta[2];
-    if (type !== "blob" || !sha) continue;
+    // A symlink is reported as a blob too, and its "contents" are the TARGET PATH — so it
+    // would be parsed as if that text were the file's own source, under the link's name.
+    // Mode 120000 is the only thing that tells them apart.
+    if (type !== "blob" || !sha || mode === "120000") continue;
     out.push({ path: rec.slice(tab + 1), blob: sha });
   }
   return out;

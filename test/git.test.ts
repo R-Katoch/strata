@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveRefs, listTree, readBlobs } from "../src/git.js";
@@ -83,4 +83,21 @@ test("readBlobs is byte-exact, including non-ASCII", async () => {
     assert.match(got.get(shas[1]!) ?? "", /émoji 🚚/);
     assert.equal(got.get(shas[2]!), "plain\n", "the frame after multi-byte content desynced");
   } finally { clean(); }
+});
+
+test("a symlink is not listed as a source file", async () => {
+  // git reports a symlink as a blob; its contents are the TARGET PATH, which would then be
+  // parsed as that file's own source, under the link's name. Only the mode tells them apart.
+  const dir = mkdtempSync(join(tmpdir(), "strata-symlink-"));
+  try {
+    sh(dir, "init", "-q");
+    writeFileSync(join(dir, "real.ts"), "export const a = 1;\n");
+    symlinkSync("real.ts", join(dir, "alias.ts"));
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-q", "-m", "x");
+    const sha = sh(dir, "rev-parse", "HEAD");
+    const paths = (await listTree(dir, sha)).map((e) => e.path);
+    assert.ok(paths.includes("real.ts"), "the real file is missing");
+    assert.ok(!paths.includes("alias.ts"), "the symlink was listed as a source file");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

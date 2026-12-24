@@ -168,3 +168,49 @@ test("an empty table lookup points at the layer that does have the name", async 
   assert.deepEqual(didYouMean(g, "id"), []);
   assert.deepEqual(didYouMean(g, "completely_unrelated_name"), []);
 });
+
+test("a route declared in two places is refused, not picked by array order", () => {
+  // The ambiguity check looked only at how many REPOS served the route. Two declarations in
+  // one repo left repos.length === 1, and pool[0] then picked whichever came first — so the
+  // same index built twice could link to different lines, each reported with full confidence.
+  const endpoints: Endpoint[] = [
+    { repo: "svc", ref: "master", method: "GET", path: "/v1/thing", framework: "hapi", file: "a.js", line: 10 },
+    { repo: "svc", ref: "dev_v3", method: "GET", path: "/v1/thing", framework: "hapi", file: "b.js", line: 55 },
+  ];
+  const calls: Outbound[] = [
+    { repo: "caller", ref: "master", method: "GET", path: "/v1/thing", file: "c.js", line: 2 },
+  ];
+  const { links, unlinked } = linkCalls(endpoints, calls, {});
+  assert.equal(links.length, 0, "a guess was recorded");
+  assert.match(unlinked[0]!.why, /declared in 2 places/);
+});
+
+test("the same route on two branches is one route, and links deterministically", () => {
+  const endpoints: Endpoint[] = [
+    { repo: "svc", ref: "dev_v3", method: "GET", path: "/v1/thing", framework: "hapi", file: "a.js", line: 10 },
+    { repo: "svc", ref: "master", method: "GET", path: "/v1/thing", framework: "hapi", file: "a.js", line: 10 },
+  ];
+  const calls: Outbound[] = [
+    { repo: "caller", ref: "master", method: "GET", path: "/v1/thing", file: "c.js", line: 2 },
+  ];
+  const { links } = linkCalls(endpoints, calls, {});
+  assert.equal(links.length, 1);
+  // The caller's own branch wins, so a cross-branch answer is not invented.
+  assert.equal(links[0]!.to.ref, "master");
+});
+
+test("an object that is not an HTTP route is not published as one", () => {
+  // Any object with a string `method` and a "/..." `path` became an endpoint, so an ordinary
+  // batch-job config appeared in the service graph as a route.
+  const src = `const exportJob = { method: 'full', path: '/exports/full.csv', handler: processExport };`;
+  const { endpoints } = extractApi("svc", "main", "jobs.js", src);
+  assert.equal(endpoints.length, 0, `a non-route was published: ${JSON.stringify(endpoints)}`);
+});
+
+test("a real Hapi route is still found", () => {
+  const src = `module.exports = [{ method: 'GET', path: '/v1/riders', handler: ctl.list }];`;
+  const { endpoints } = extractApi("svc", "main", "routes.js", src);
+  assert.equal(endpoints.length, 1);
+  assert.equal(endpoints[0]!.method, "GET");
+  assert.equal(endpoints[0]!.path, "/v1/riders");
+});

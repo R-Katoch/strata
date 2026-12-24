@@ -233,7 +233,14 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
         }
       };
       readProps(n, 0);
-      if (method && routePath) {
+      // `method` has to be an HTTP verb. Without that, any object with a string `method` and
+      // a `path` beginning with "/" was published as a route — so an ordinary batch-job
+      // config, `{ method: "full", path: "/exports/full.csv", handler: processExport }`,
+      // became an endpoint in the service graph and could absorb an unrelated outbound call.
+      const verbs = method.split(",").map((v) => v.trim().toLowerCase()).filter(Boolean);
+      const isHttp = verbs.length > 0 && verbs.every((v) => VERBS.includes(v))
+        && routePath.startsWith("/");
+      if (isHttp) {
         // `admin_controller.getOwner` → `repo:controllers/admin/account.js:getOwner`, by
         // resolving the local name through the require that introduced it. Only rewritten
         // when the name IS a known import; anything else keeps its raw text.
@@ -249,7 +256,7 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
           }
         }
       }
-      if (method && routePath) {
+      if (isHttp) {
         for (const m of method.split(",")) {
           endpoints.push({
             repo, ref, method: m.trim().toUpperCase(), path: normalisePath(routePath),
@@ -465,7 +472,33 @@ export function linkCalls(
       continue;
     }
 
-    const to = pool[0]!;
+    /**
+     * One repository is not yet one answer.
+     *
+     * The same repo is indexed on several branches here, so a route declared in two different
+     * PLACES within it — moved between files, or declared twice — left several candidates
+     * with `repos.length === 1`. Nothing checked that, and `pool[0]` then picked whichever
+     * happened to be first: the same index built twice could link to different lines, both
+     * reported with full confidence.
+     *
+     * Several candidates at the SAME file and line are one route seen on several branches,
+     * which is not ambiguity. Several PLACES is, and is refused.
+     */
+    const places = [...new Set(pool.map((e) => `${e.file}:${e.line}`))].sort();
+    if (places.length > 1) {
+      unlinked.push({
+        call,
+        why: `${call.method} ${call.path} is declared in ${places.length} places in ` +
+             `${repos[0]} (${places.join(", ")}) and nothing in the call says which — ` +
+             `no link recorded rather than a guess`,
+      });
+      continue;
+    }
+
+    // One place, possibly on several branches: prefer the caller's own branch, and otherwise
+    // choose by name so the same index always produces the same link.
+    const to = pool.find((e) => e.ref === call.ref)
+      ?? [...pool].sort((a, b) => a.ref.localeCompare(b.ref))[0]!;
     links.push({
       from: {
         repo: call.repo, ref: call.ref, file: call.file, line: call.line,

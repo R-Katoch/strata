@@ -175,7 +175,11 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
       // Binary content and generated files are skipped, and the skip is recorded. A file named
       // `.ts` is not necessarily source: a 2MB blob of random bytes parses to nothing after
       // costing seconds, and a minified bundle yields facts about code no person maintains.
-      if (src.length > MAX_SOURCE_BYTES || src.includes("\u0000")) {
+      // Measured in BYTES, which is what the limit is named for. `src` is already decoded
+      // from UTF-8, and multi-byte characters collapse several bytes into one unit — so a
+      // 2.4 MB file of CJK text measured 800,000 and sailed past a 1,000,000 cap meant to
+      // stop exactly that.
+      if (Buffer.byteLength(src, "utf8") > MAX_SOURCE_BYTES || src.includes("\u0000")) {
         for (const ref of refs) {
           ix.gaps.push({
             repo: repo.name, ref,
