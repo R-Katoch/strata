@@ -141,6 +141,118 @@ export interface DispatchOptions {
   onProgress?: (line: string) => void;
 }
 
+
+/**
+ * Distinct values of one field, from Mongo.
+ *
+ * `distinct` rather than a scan: it is the operation the server is built for, it returns one
+ * value per shape rather than one per document, and it cannot turn into an export. Bounded by
+ * the same statement timeout as everything else, and a collection that cannot answer in time
+ * is skipped rather than allowed to hold the read open.
+ */
+async function readMongoValues(
+  store: string,
+  cols: Array<{ schema: string; table: string; column: string }>,
+  cfg: GraphConfig,
+  opts: DispatchOptions,
+  out: DispatchResult,
+  record: (store: string, table: string, column: string, values: string[]) => number,
+  say: (line: string) => void,
+): Promise<void> {
+  const ds = cfg.datastores.find((d) => d.name === store);
+  const url = ds?.urlEnv ? opts.env[ds.urlEnv] : undefined;
+  if (!url) { out.skipped.push(`${store}: no connection variable set`); return; }
+
+  let MongoClient: new (u: string, o?: unknown) => {
+    connect(): Promise<void>; close(): Promise<void>;
+    db(): {
+      collections(): Promise<Array<{ collectionName: string }>>;
+      collection(n: string): {
+        distinct(f: string, q: unknown, o: unknown): Promise<unknown[]>;
+        find(q: unknown, o: unknown): { toArray(): Promise<Array<Record<string, unknown>>> };
+      };
+    };
+  };
+  try {
+    ({ MongoClient } = await import("mongodb" as string) as never);
+  } catch {
+    out.skipped.push(`${store}: the mongodb driver is not installed`);
+    return;
+  }
+
+  const client = new MongoClient(url, {
+    serverSelectionTimeoutMS: LIMITS.connectMs,
+    connectTimeoutMS: LIMITS.connectMs,
+    readPreference: "secondaryPreferred",
+    maxPoolSize: 1,
+    appName: "strata-dispatch(read-only)",
+  });
+  try {
+    await client.connect();
+    const db = client.db();
+
+    /**
+     * Route-shaped fields, including NESTED ones.
+     *
+     * The schema reader records a document's top-level keys, and a configuration that names
+     * an endpoint almost never keeps it there — it is `action.url` or `options.url`, one or
+     * two levels down. Asking only about top-level fields found nothing in any real config
+     * collection. A handful of documents per collection is enough to learn the shape.
+     */
+    const fields = new Map<string, Set<string>>();
+    for (const c of cols) (fields.get(c.table) ?? fields.set(c.table, new Set()).get(c.table)!).add(c.column);
+    try {
+      for (const coll of await db.collections()) {
+        const name = coll.collectionName;
+        const docs = await db.collection(name)
+          .find({}, { limit: 5, maxTimeMS: LIMITS.statementMs, sort: { $natural: -1 } })
+          .toArray();
+        const found = fields.get(name) ?? fields.set(name, new Set()).get(name)!;
+        const walk = (o: Record<string, unknown>, prefix: string, depth: number): void => {
+          if (depth > 2) return;
+          for (const [k, v] of Object.entries(o)) {
+            const path = prefix ? `${prefix}.${k}` : k;
+            if (ROUTE_COLUMN.test(k) && (typeof v === "string" || v === null)) found.add(path);
+            else if (v && typeof v === "object" && !Array.isArray(v)) {
+              walk(v as Record<string, unknown>, path, depth + 1);
+            }
+          }
+        };
+        for (const d of docs) walk(d, "", 0);
+        if (!found.size) fields.delete(name);
+      }
+    } catch (err) {
+      out.skipped.push(`${store}: could not sample document shapes — ${(err as Error).message.slice(0, 80)}`);
+    }
+
+    const asked: Array<{ schema: string; table: string; column: string }> = [];
+    for (const [table, set] of fields) {
+      for (const column of set) asked.push({ schema: "", table, column });
+    }
+    for (const c of asked) {
+      try {
+        const values = await db.collection(c.table)
+          .distinct(c.column, {}, { maxTimeMS: LIMITS.statementMs });
+        const strings = values
+          .filter((v): v is string => typeof v === "string")
+          .slice(0, MAX_VALUES);
+        record(store, c.table, c.column, strings);
+      } catch (err) {
+        out.looked.push({
+          store, table: c.table, column: c.column, values: 0, matched: 0,
+          error: (err as Error).message.slice(0, 120),
+        });
+      }
+      await new Promise((r) => setTimeout(r, LIMITS.betweenMs));
+    }
+  } catch (err) {
+    out.skipped.push(`${store}: ${(err as Error).message.slice(0, 120)}`);
+  } finally {
+    try { await client.close(); } catch { /* already closed */ }
+  }
+  say(`  ${store}: ${out.looked.filter((l) => l.store === store).length} field(s) asked`);
+}
+
 export async function readDispatch(
   cfg: GraphConfig, catalog: Catalog, g: SymbolGraph, opts: DispatchOptions,
 ): Promise<DispatchResult> {
@@ -150,7 +262,8 @@ export async function readDispatch(
 
   // Candidate columns, from the schema strata already read. Nothing is connected to until
   // there is a reason to.
-  const targets: Array<{ store: string; schema: string; table: string; column: string }> = [];
+  const targets: Array<{ store: string; schema: string; table: string; column: string; engine: string }> = [];
+  const mongoStores = new Set<string>();
   for (const [store, shape] of Object.entries(catalog.stores)) {
     if (opts.only?.length && !opts.only.includes(store)) continue;
     const ds = cfg.datastores.find((d) => d.name === store);
@@ -159,15 +272,25 @@ export async function readDispatch(
       out.skipped.push(`${store}: production — pass --allow-prod to read values from it`);
       continue;
     }
-    if (ds.engine.toLowerCase() !== "postgres" && ds.engine.toLowerCase() !== "postgresql") {
-      out.skipped.push(`${store}: ${ds.engine} — values are read from Postgres only so far`);
+    const engine = ds.engine.toLowerCase();
+    if (engine !== "postgres" && engine !== "postgresql" && engine !== "mongodb" && engine !== "mongo") {
+      out.skipped.push(`${store}: ${ds.engine} — values are read from Postgres and Mongo only`);
       continue;
     }
     for (const t of shape.tables) {
       for (const c of t.columns) {
         if (!ROUTE_COLUMN.test(c)) continue;
-        targets.push({ store, schema: t.schema, table: t.table, column: c });
+        targets.push({ store, schema: t.schema, table: t.table, column: c, engine });
       }
+    }
+    // Mongo is asked about even when the schema reader found no candidate.
+    //
+    // A document's route field is almost never top-level — it is `action.url`, one or two
+    // levels down — and the schema reader records top-level keys only. Requiring a candidate
+    // before connecting meant the nested discovery, which is the only thing that would FIND
+    // one, could never run. The collection shapes are read from the documents themselves.
+    if (engine === "mongodb" || engine === "mongo") {
+      mongoStores.add(store);
     }
   }
 
@@ -185,8 +308,35 @@ export async function readDispatch(
 
   const byStore = new Map<string, typeof targets>();
   for (const t of targets) (byStore.get(t.store) ?? byStore.set(t.store, []).get(t.store)!).push(t);
+  for (const store of mongoStores) if (!byStore.has(store)) byStore.set(store, []);
+
+  const record = (
+    store: string, table: string, column: string, values: string[],
+  ): number => {
+    let matched = 0;
+    for (const value of values) {
+      const route = routeOf(value);
+      if (!route) continue;
+      const hit = matchRoute(route, endpoints);
+      if (!hit) continue;
+      matched++;
+      out.edges.push({
+        store, table, column, value,
+        methods: hit.methods, path: hit.path, repo: hit.repo,
+      });
+    }
+    out.looked.push({ store, table, column, values: values.length, matched });
+    if (matched) {
+      say(`  ${table}.${column}: ${matched} of ${values.length} value(s) name a route this index serves`);
+    }
+    return matched;
+  };
 
   for (const [store, cols] of byStore) {
+    if (mongoStores.has(store)) {
+      await readMongoValues(store, cols, cfg, opts, out, record, say);
+      continue;
+    }
     const ds = cfg.datastores.find((d) => d.name === store);
     if (!ds?.urlEnv) { out.skipped.push(`${store}: no connection variable configured`); continue; }
     const url = opts.env[ds.urlEnv];
@@ -212,21 +362,8 @@ export async function readDispatch(
         if (!/\bLIMIT\s+\d+\s*$/i.test(sql)) throw new Error("refusing an unbounded value read");
         try {
           const r = await client.query<{ v: unknown }>(sql);
-          let matched = 0;
-          for (const row of r.rows) {
-            const value = typeof row.v === "string" ? row.v : String(row.v ?? "");
-            const route = routeOf(value);
-            if (!route) continue;
-            const hit = matchRoute(route, endpoints);
-            if (!hit) continue;
-            matched++;
-            out.edges.push({
-              store, table: `${c.schema}.${c.table}`, column: c.column, value,
-              methods: hit.methods, path: hit.path, repo: hit.repo,
-            });
-          }
-          out.looked.push({ store, table: `${c.schema}.${c.table}`, column: c.column, values: r.rows.length, matched });
-          if (matched) say(`  ${c.schema}.${c.table}.${c.column}: ${matched} of ${r.rows.length} value(s) name a route this index serves`);
+          record(store, `${c.schema}.${c.table}`, c.column,
+            r.rows.map((row) => (typeof row.v === "string" ? row.v : String(row.v ?? ""))));
         } catch (err) {
           out.looked.push({
             store, table: `${c.schema}.${c.table}`, column: c.column, values: 0, matched: 0,
