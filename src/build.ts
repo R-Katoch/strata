@@ -5,6 +5,7 @@ import type { GraphConfig } from "./config.js";
 import { repoPath } from "./config.js";
 import { isRepo, resolveRefs, listTree, readBlobs, remoteSha, behindBy, fetchRemote } from "./git.js";
 import { extractSql, extractDefinitions, MAX_SOURCE_BYTES } from "./extract.js";
+import { extractOrm, type ModelDecl, type OrmSite } from "./orm.js";
 import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
 import { extractApi, linkCalls, type Endpoint, type Outbound, type Link } from "./api.js";
@@ -122,6 +123,14 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
   const endpoints: Endpoint[] = [];
   const outbound: Outbound[] = [];
   const topics: Topic[] = [];
+  /**
+   * ORM call sites and the model declarations that give them a table.
+   *
+   * Held until the whole ref is read, because `@Table({ tableName })` is in the model's own
+   * file and the call site is in a service somewhere else.
+   */
+  const ormModels = new Map<string, ModelDecl[]>();
+  const ormSites = new Map<string, Array<OrmSite & { path: string }>>();
   const sinks: Sink[] = [];
   const sources: Source[] = [];
   const coverage: SymbolGraph["coverage"] = {};
@@ -193,6 +202,7 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
         continue;
       }
 
+      const orm = extractOrm(path, src);
       const sql = extractSql(src, path);
       const defs = extname(path) === ".sql" || /migration|model|entit/i.test(path)
         ? extractDefinitions(src, path)
@@ -209,6 +219,23 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
           coverage[ext] = c;
           nodes.push(...sym.nodes);
           edges.push(...sym.edges);
+
+          if (orm.models.length || orm.sites.length || orm.unresolved.length) {
+            const key = `${repo.name}|${ref}`;
+            if (orm.models.length) {
+              (ormModels.get(key) ?? ormModels.set(key, []).get(key)!).push(...orm.models);
+            }
+            if (orm.sites.length) {
+              const list = ormSites.get(key) ?? ormSites.set(key, []).get(key)!;
+              for (const site of orm.sites) list.push({ ...site, path });
+            }
+            for (const u of orm.unresolved) {
+              ix.gaps.push({
+                repo: repo.name, ref, why: u.why,
+                evidence: { repo: repo.name, path, line: u.line, text: u.evidence },
+              } satisfies Gap);
+            }
+          }
 
           const api = extractApi(repo.name, ref, path, src);
           endpoints.push(...api.endpoints);
@@ -318,6 +345,8 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
     const r = resolveEdges(nodes, edges);
     edges = r.edges;
     calls = { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external, crossRepo: r.crossRepo };
+    resolveOrm(ix, ormModels, ormSites);
+    // After the ORM facts exist, so they are attributed to their function like any other.
     linkUsages(ix, nodes, topics);
   }
 
@@ -419,6 +448,60 @@ export function enclosing(nodes: SymbolNode[]): (repo: string, ref: string, path
     }
     return (callable ?? any)?.id;
   };
+}
+
+/**
+ * Join ORM call sites to the tables their models declare.
+ *
+ * Split in two because the halves live in different files: `@Table({ tableName })` sits on
+ * the model class, and the call that uses it sits in a service. A site whose model never
+ * declared a table becomes a GAP rather than a fact — Sequelize would infer the name from
+ * the class, and an inferred table is a fact about a table that may not exist.
+ */
+function resolveOrm(
+  ix: Index,
+  models: Map<string, ModelDecl[]>,
+  sites: Map<string, Array<OrmSite & { path: string }>>,
+): void {
+  for (const [key, list] of sites) {
+    const [repo = "", ref = ""] = key.split("|");
+    const byName = new Map<string, string>();
+    const clashes = new Set<string>();
+    for (const m of models.get(key) ?? []) {
+      const seen = byName.get(m.name);
+      // Two models of one name mapping to different tables is not something to pick between.
+      if (seen && seen !== m.table) clashes.add(m.name);
+      byName.set(m.name, m.table);
+    }
+
+    for (const site of list) {
+      const table = byName.get(site.model);
+      if (!table || clashes.has(site.model)) {
+        // An uncertain receiver is not evidence of anything — `rows.find(...)` is not a
+        // missing model mapping, and reporting it as one buries the real ones.
+        if (!site.certain) continue;
+        ix.gaps.push({
+          repo, ref,
+          why: clashes.has(site.model)
+            ? `the model ${site.model} maps to more than one table in this repository, so ` +
+              `this ${site.op}() was not attributed to either`
+            : `${site.op}() on the model ${site.model}, whose table could not be found in ` +
+              `this repository — the columns it touches are not in the index`,
+          evidence: { repo, path: site.path, line: site.line, text: site.evidence },
+        } satisfies Gap);
+        continue;
+      }
+      const evidence = { repo, path: site.path, line: site.line, text: site.evidence };
+      for (const c of site.columns) {
+        ix.usages.push({
+          repo, ref, table, column: c.column.toLowerCase(), kind: c.kind, evidence,
+        });
+      }
+      if (site.tableLevel) {
+        ix.usages.push({ repo, ref, table, column: "", kind: site.tableLevel, evidence });
+      }
+    }
+  }
 }
 
 function linkUsages(ix: Index, nodes: SymbolNode[], topics: Topic[]): void {
