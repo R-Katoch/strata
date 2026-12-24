@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { extractApi, linkCalls, normalisePath } from "../src/api.js";
+import { extractApi, linkCalls, normalisePath, type Endpoint, type Outbound } from "../src/api.js";
 
 /** Framework shapes here were read off a real estate, not invented. */
 
@@ -156,8 +156,9 @@ test("an empty table lookup points at the layer that does have the name", async 
   const r = resolveEdges(sym.nodes, sym.edges);
   const g = {
     version: 1 as const, builtAt: "now", nodes: sym.nodes, edges: r.edges, coverage: {},
-    calls: { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external },
+    calls: { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external, crossRepo: r.crossRepo },
     endpoints: api.endpoints, outbound: [], links: [], unlinked: [],
+    topics: [], sinks: [], sources: [],
   };
 
   const hints = didYouMean(g, "titan_timeout_alert");
@@ -177,7 +178,7 @@ test("a route declared twice on ONE branch is refused, not picked by array order
     { repo: "svc", ref: "master", method: "GET", path: "/v1/thing", framework: "hapi", file: "b.js", line: 55 },
   ];
   const calls: Outbound[] = [
-    { repo: "caller", ref: "master", method: "GET", path: "/v1/thing", file: "c.js", line: 2 },
+    { repo: "caller", ref: "master", method: "GET", path: "/v1/thing", file: "c.js", line: 2, raw: "/v1/thing" },
   ];
   const { links, unlinked } = linkCalls(endpoints, calls, {});
   assert.equal(links.length, 0, "a guess was recorded");
@@ -193,7 +194,7 @@ test("the same route on two branches is one route, even at different lines", () 
     { repo: "svc", ref: "master", method: "POST", path: "/v1/thing", framework: "hapi", file: "a.js", line: 302 },
   ];
   const calls: Outbound[] = [
-    { repo: "caller", ref: "master", method: "POST", path: "/v1/thing", file: "c.js", line: 2 },
+    { repo: "caller", ref: "master", method: "POST", path: "/v1/thing", file: "c.js", line: 2, raw: "/v1/thing" },
   ];
   const { links } = linkCalls(endpoints, calls, {});
   assert.equal(links.length, 1, "a real link was refused as ambiguous");

@@ -282,8 +282,13 @@ async function readMongo(
       // what it raced. This loop kept querying the server for as long as it took, after the
       // build had already declared the datastore timed out and moved to the next one.
       if (ctx.signal?.aborted) {
-        throw new Error(`timed out after ${LIMITS.totalMs / 1000}s ` +
-          `(stopped after ${out.length} of ${take.length} collections)`);
+        // Return what was read, not nothing. Throwing here discarded every collection
+        // already inspected — so a database large enough to hit the ceiling reported an
+        // empty schema instead of the hundreds of collections it had just answered for,
+        // which is the opposite of the `partial` field added for exactly this case.
+        ctx.notes.push(`stopped at the ${LIMITS.totalMs / 1000}s ceiling after ` +
+          `${out.length} of ${take.length} collections; the rest were not inspected`);
+        return out;
       }
       // `maxTimeMS` is the server's own ceiling; a collection that cannot answer in time is
       // skipped rather than allowed to hold the read open.

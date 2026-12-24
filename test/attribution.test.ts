@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { enclosing } from "../src/build.js";
-import type { SymbolNode } from "../src/graph.js";
+import type { SymbolNode } from "../src/symbols.js";
 
 /**
  * Which symbol owns a fact.

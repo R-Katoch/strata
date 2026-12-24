@@ -217,6 +217,33 @@ test("the page answers a path question the same way the command line does", asyn
   assert.ok(steps.textContent.includes("contains"), "the containment hop was not named");
 });
 
+test("a class in the page lists its own methods", async () => {
+  // Containment is stripped from the pack and rebuilt in the browser. Service and table
+  // containment were rebuilt; class containment was not, so a class and its own methods were
+  // structurally unconnected — and once rebuilt, keying it without the branch made the map
+  // point at one ref's class while the reader was focused on the other's.
+  const { ix, g } = fixture();
+  g.nodes.push(
+    { id: "api:h.ts:Helper", repo: "api", ref: "main", path: "h.ts", name: "Helper", kind: "class", line: 30, endLine: 60, exported: true },
+    { id: "api:h.ts:Helper.load", repo: "api", ref: "main", path: "h.ts", name: "Helper.load", kind: "method", line: 32, endLine: 40, exported: true },
+  );
+  const html = renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g));
+  const dom = stubDom(html);
+  await dom.run();
+
+  const q = dom.ids.get("gq")!;
+  q.value = "Helper"; q.oninput();
+  await new Promise((r) => setTimeout(r, 150));
+  const cls = dom.ids.get("hits")!.find(
+    (x: any) => x.tag === "button" && x.textContent.startsWith("class"))[0];
+  assert.ok(cls, "the class is not findable");
+  cls.onclick();
+  const groups = dom.ids.get("expMain")!.find((x: any) => x.tag === "h4").map((h: any) => h.textContent);
+  assert.ok(groups.some((t: string) => t.startsWith("contains")),
+    `the class lists none of its methods: ${groups.join(" | ")}`);
+  assert.ok(dom.ids.get("expMain")!.textContent.includes("Helper.load"));
+});
+
 test("a path across services is found and reads as a sentence", async () => {
   const { ix, g } = fixture();
   const html = renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g));

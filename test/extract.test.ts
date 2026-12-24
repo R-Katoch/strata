@@ -10,10 +10,10 @@ import { extractSql } from "../src/extract.js";
 
 /** Columns the extractor attributed to `table`, as a sorted list. */
 function cols(src: string, table: string): string[] {
-  return [...new Set(extractSql(src).hits.filter((h) => h.table === table).map((h) => h.column))].sort();
+  return [...new Set(extractSql(src, "q.js").hits.filter((h) => h.table === table).map((h) => h.column))].sort();
 }
 function tables(src: string): string[] {
-  return [...new Set(extractSql(src).hits.map((h) => h.table))].sort();
+  return [...new Set(extractSql(src, "q.js").hits.map((h) => h.table))].sort();
 }
 
 test("a nested template inside ${} does not swallow the JavaScript after it", () => {
@@ -28,7 +28,7 @@ test("a nested template inside ${} does not swallow the JavaScript after it", ()
   const t = tables(src);
   assert.deepEqual(t, ["orders", "riders"]);
   for (const bad of ["const", "await", "new", "raw"]) {
-    assert.ok(!extractSql(src).hits.some((h) => h.column === bad), `${bad} leaked in as a column`);
+    assert.ok(!extractSql(src, "q.js").hits.some((h) => h.column === bad), `${bad} leaked in as a column`);
   }
 });
 
@@ -49,7 +49,7 @@ test("a CTE name is not a table, and its columns are not invented", () => {
 
 test("an undeclared qualifier is a gap, never an invented table", () => {
   const src = "const s = `SELECT zz.something FROM riders r WHERE r.id = 1`;";
-  const out = extractSql(src);
+  const out = extractSql(src, "q.js");
   assert.ok(!out.hits.some((h) => h.table === "zz"), "invented a table from an unknown alias");
   assert.ok(out.unsure.some((u) => u.why.includes("zz")), "the unresolved qualifier was not recorded");
 });
@@ -89,7 +89,7 @@ test("a CTE body and a subquery are read, not skipped", () => {
   // CTEs, so that was the majority of the estate's queries.
   const src = "const s = `with ft as ( select t.trip_id from trips t where t.failed_reason is not null )" +
     " select r.name from riders r where r.id in ( select o.rider_id from orders o where o.status = 2 )`;";
-  const got = extractSql(src).hits.map((h) => `${h.table}.${h.column}`);
+  const got = extractSql(src, "q.js").hits.map((h) => `${h.table}.${h.column}`);
   for (const want of ["trips.trip_id", "trips.failed_reason", "riders.name", "riders.id",
                       "orders.rider_id", "orders.status"]) {
     assert.ok(got.includes(want), `missing ${want} (got ${[...new Set(got)].sort().join(", ")})`);
@@ -98,7 +98,7 @@ test("a CTE body and a subquery are read, not skipped", () => {
 
 test("a subquery's WHERE does not leak into the outer query", () => {
   const src = "const s = `select r.name from riders r where r.id in ( select o.rider_id from orders o where o.status = 2 )`;";
-  const o = extractSql(src);
+  const o = extractSql(src, "q.js");
   assert.ok(!o.hits.some((h) => h.table === "riders" && h.column === "status"), "status leaked onto riders");
   assert.ok(!o.hits.some((h) => h.table === "orders" && h.column === "name"), "name leaked onto orders");
 });
@@ -116,7 +116,7 @@ test("each fact reports the line it is actually on, not where the query opened",
     "    AND ra.status = 'ACTIVE'",             // 6
     "`;",
   ].join("\n");
-  const at = (col: string) => extractSql(src).hits.find((h) => h.column === col)?.line;
+  const at = (col: string) => extractSql(src, "q.js").hits.find((h) => h.column === col)?.line;
   assert.equal(at("login_time_real"), 2);
   assert.equal(at("logout_time_real"), 3);
   assert.equal(at("rider_id"), 5);
@@ -128,7 +128,7 @@ test("an interpolated table name does not make its alias the table", () => {
   // straight through to `ft`, inventing a table named after the alias. The fill has to be a
   // character an identifier cannot contain.
   const src = "const q = `SELECT ft.trip_id FROM ${TT.flatTrips} ft WHERE ft.id = 1`;";
-  const out = extractSql(src);
+  const out = extractSql(src, "q.js");
   assert.ok(!out.hits.some((h) => h.table === "ft"), `invented a table from an alias: ${
     out.hits.map((h) => h.table).join(", ")}`);
   // And it is reported as a runtime-chosen table rather than silently dropped.
@@ -144,7 +144,7 @@ test("a quoted literal is blanked without shifting the lines after it", () => {
     "    AND ra.status = 2",
     "`;",
   ].join("\n");
-  assert.equal(extractSql(src).hits.find((h) => h.column === "status")?.line, 4);
+  assert.equal(extractSql(src, "q.js").hits.find((h) => h.column === "status")?.line, 4);
 });
 
 test("a generated statement cannot dominate the index", () => {
@@ -152,7 +152,7 @@ test("a generated statement cannot dominate the index", () => {
   // estate's. The index is then about a file nobody wrote, and every "N sites" count is
   // distorted by it.
   const cols = Array.from({ length: 5000 }, (_, i) => `r.c${i}`).join(", ");
-  const out = extractSql(`const q = \`SELECT ${cols} FROM riders r\`;`);
+  const out = extractSql(`const q = \`SELECT ${cols} FROM riders r\`;`, "q.js");
   assert.ok(out.hits.length <= 400, `${out.hits.length} facts from one statement`);
   // Capped, never silently truncated: the reader has to know the list is partial.
   assert.ok(out.unsure.some((u) => u.why.includes("generated")),
@@ -164,7 +164,7 @@ test("an ordinary query is nowhere near the cap", () => {
   const src = "const q = `SELECT ra.rider_id, ra.shift_id, ra.login_time_real, ra.status " +
     "FROM rider_attendances ra WHERE ra.business_id = 1 AND ra.deleted_at IS NULL " +
     "ORDER BY ra.created_at`;";
-  const out = extractSql(src);
+  const out = extractSql(src, "q.js");
   assert.ok(out.hits.length > 0 && out.hits.length < 400);
   assert.ok(!out.unsure.some((u) => u.why.includes("generated")), "a normal query hit the cap");
 });
@@ -177,7 +177,7 @@ test("a brace inside an interpolation does not end the template", () => {
   const src =
     "const sql = `SELECT * FROM orders WHERE id IN (${ids.map(i => { return i; }).join(',') + `X`})`;\n" +
     "const other = `SELECT * FROM riders WHERE status = 'active'`;\n";
-  const tables = new Set(extractSql(src).hits.map((h) => h.table));
+  const tables = new Set(extractSql(src, "q.js").hits.map((h) => h.table));
   assert.ok(tables.has("orders"), "the interpolated query was lost");
   assert.ok(tables.has("riders"), "the query AFTER the interpolated one was lost");
 });
@@ -189,14 +189,14 @@ test("a quoted value cannot register as a common table expression", () => {
   const src =
     "const sql1 = `SELECT * FROM orders WHERE note = 'label as (nested value)'`;\n" +
     "const sql2 = `SELECT * FROM label`;\n";
-  const tables = new Set(extractSql(src).hits.map((h) => h.table));
+  const tables = new Set(extractSql(src, "q.js").hits.map((h) => h.table));
   assert.ok(tables.has("label"), "a real table was dropped by the CTE heuristic");
   assert.ok(tables.has("orders"));
 });
 
 test("a real common table expression is still not counted as a table", () => {
   const src = "const q = `WITH recent AS (SELECT id FROM orders) SELECT id FROM recent`;";
-  const tables = new Set(extractSql(src).hits.map((h) => h.table));
+  const tables = new Set(extractSql(src, "q.js").hits.map((h) => h.table));
   assert.ok(tables.has("orders"));
   assert.ok(!tables.has("recent"), "the CTE was reported as a table");
 });
@@ -222,4 +222,29 @@ test("a .sql file is read as SQL, not hunted for string literals", () => {
   assert.ok(hits.some((h) => h.table === "stock" && h.kind === "WRITES"));
   // The same text in a .js file is not SQL at the top level and must stay empty.
   assert.equal(extractSql(src, "report.js").hits.length, 0);
+});
+
+test("a statement preceded by a comment reports its own line", () => {
+  // trimStart() stops at a leading `-- comment`, because a comment is not whitespace — so a
+  // documented statement was reported at the line of the comment above it.
+  const src = "SELECT 1;\n-- a documenting comment\nSELECT o.id FROM orders o;\n";
+  const hit = extractSql(src, "x.sql").hits.find((h) => h.table === "orders");
+  assert.equal(hit?.line, 3, "reported the comment's line instead of the statement's");
+});
+
+test("a dollar-quoted function body is not split into statements", () => {
+  // Left unblanked, every `;` inside `AS $$ BEGIN … END; $$` splits the function into
+  // nonsense fragments and invents tables from its body.
+  const src = [
+    "CREATE FUNCTION f() RETURNS int AS $$",
+    "BEGIN",
+    "  SELECT id FROM rider_shifts;",
+    "END;",
+    "$$ LANGUAGE plpgsql;",
+    "",
+    "SELECT id FROM orders;",
+  ].join("\n");
+  const tables = new Set(extractSql(src, "fn.sql").hits.map((h) => h.table));
+  assert.ok(!tables.has("rider_shifts"), "a table inside the function body was read as a statement");
+  assert.ok(tables.has("orders"), "the real statement after the function was lost");
 });

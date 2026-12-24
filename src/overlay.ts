@@ -294,7 +294,7 @@ export async function buildTicket(
       tg.sinks.push(...pipe.sinks);
       tg.sources.push(...pipe.sources);
 
-      const sql = extractSql(src);
+      const sql = extractSql(src, path);
       const defs = extname(path) === ".sql" || /migration|model|entit/i.test(path)
         ? extractDefinitions(src, path) : [];
       for (const h of [...sql.hits, ...defs]) {

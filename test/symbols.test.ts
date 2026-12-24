@@ -26,7 +26,8 @@ function graph(nodes: ReturnType<typeof extractSymbols>["nodes"], edges: ReturnT
   const r = resolveEdges(nodes, edges);
   return {
     version: 1, builtAt: "now", nodes, edges: r.edges, coverage: {},
-    calls: { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external },
+    calls: { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external, crossRepo: r.crossRepo },
+    endpoints: [], outbound: [], links: [], unlinked: [], topics: [], sinks: [], sources: [],
   };
 }
 
@@ -102,7 +103,7 @@ test("symbolsTouching reports the branch asked for, not whichever parsed last", 
   const dev = extractSymbols("svc", "dev", "/root", "a.ts", "export function q() { return 1; }\n");
   const g = graph([...main.nodes, ...dev.nodes], []);
   const ix = {
-    version: 1, organisation: "t", builtAt: "now", refs: [], gaps: [], missing: [],
+    version: 1, organisation: "t", builtAt: "now", refs: [], gaps: [], missing: [], empty: [],
     usages: [
       { repo: "svc", ref: "main", table: "riders", column: "name", kind: "PROJECTS" as const,
         evidence: { repo: "svc", path: "a.ts", line: 1, text: "" }, symbol: "svc:a.ts:q" },
@@ -385,4 +386,19 @@ test("a configuration object does not become a pile of functions", () => {
   const src = `const config = { host: "localhost", port: 5432, retries: 3 };`;
   const { nodes } = extractSymbols("svc", "main", "", "cfg.js", src);
   assert.deepEqual(nodes.filter((n) => n.kind === "function").map((n) => n.name), []);
+});
+
+test("a named class expression resolves its own collaborators", () => {
+  // The type map is keyed by enclosing class. collectTypes keyed a class EXPRESSION by its
+  // name, but the walk only tracked class DECLARATIONS — so the lookup missed and a call
+  // that used to resolve silently stopped.
+  const src = `
+import { AlertClient } from "@pidge/alerts";
+const Watcher = class Named {
+  constructor(private readonly alertClient: AlertClient) {}
+  go() { this.alertClient.raise("x"); }
+};`;
+  const { edges } = extractSymbols("svc", "main", "", "s.ts", src);
+  const call = edges.find((e) => e.kind === "calls");
+  assert.equal(call?.raw, "AlertClient.raise", `receiver type was lost: ${call?.raw}`);
 });

@@ -584,7 +584,10 @@ function cleanSql(text: string): string {
     // A comment is prose. Its words are not columns, and a semicolon inside one must not end
     // a statement.
     .replace(/--[^\n]*/g, blank)
-    .replace(/\/\*[\s\S]*?\*\//g, blank);
+    .replace(/\/\*[\s\S]*?\*\//g, blank)
+    // A dollar-quoted body is a function definition, not a sequence of statements. Left in,
+    // every `;` inside `AS $$ BEGIN … END; $$` splits the function into nonsense fragments.
+    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)?\$[\s\S]*?\$\1?\$/g, blank);
 }
 
 /**
@@ -606,10 +609,31 @@ function sqlStatements(src: string): Array<{ text: string; line: number }> {
   const push = (end: number, startLine: number): void => {
     const text = src.slice(start, end);
     if (!text.trim()) return;
-    // Report from the statement's first real character, not from the semicolon before it.
-    const lead = text.length - text.trimStart().length;
+    // Report from the statement's first real SQL character.
+    //
+    // Whitespace alone is not enough to skip: a statement is routinely introduced by a
+    // comment, and `-- note` is not whitespace, so the fact was filed under the comment's
+    // line. Blanking the comment first does not help either — the blank is still a
+    // character. Both have to be stepped over explicitly.
+    let lead = 0;
+    for (;;) {
+      while (lead < text.length && /\s/.test(text[lead]!)) lead++;
+      if (text.startsWith("--", lead)) {
+        while (lead < text.length && text[lead] !== "\n") lead++;
+        continue;
+      }
+      if (text.startsWith("/*", lead)) {
+        const close = text.indexOf("*/", lead);
+        lead = close < 0 ? text.length : close + 2;
+        continue;
+      }
+      break;
+    }
     const skipped = text.slice(0, lead).split("\n").length - 1;
-    out.push({ text, line: startLine + skipped });
+    // The text is sliced to the same point the line now names. Every fact's line is computed
+    // as this line plus its offset INSIDE the fragment, so leaving the comment in the text
+    // while skipping it in the line counted those newlines twice.
+    out.push({ text: text.slice(lead), line: startLine + skipped });
   };
   let startLine = 1;
   for (let i = 0; i < cleaned.length; i++) {
@@ -623,7 +647,15 @@ function sqlStatements(src: string): Array<{ text: string; line: number }> {
   return out;
 }
 
-export function extractSql(src: string, path = ""): Extraction {
+/**
+ * `path` is REQUIRED, not defaulted.
+ *
+ * It decides whether the file is SQL end to end or JavaScript with SQL inside it. As an
+ * optional parameter it was silently omitted at one of the two call sites, so `.sql` files
+ * were read correctly by `strata build` and not at all by the ticket overlay — the same bug,
+ * fixed in one place and left in the other, with nothing to catch it.
+ */
+export function extractSql(src: string, path: string): Extraction {
   const hits: Hit[] = [];
   const unsure: Extraction["unsure"] = [];
 

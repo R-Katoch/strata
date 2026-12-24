@@ -296,6 +296,15 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
       const id = add(n.name.text, "function", n, isExported(n));
       scope.push(id); n.forEachChild(walk); scope.pop(); return;
     }
+    // A named class EXPRESSION — `const X = class Foo { … }` — is tracked the same way.
+    // collectTypes already keys its properties under "Foo", so without pushing the name
+    // here the lookup during the walk missed them and a call that used to resolve stopped.
+    if (ts.isClassExpression(n) && n.name) {
+      classes.push(n.name.text);
+      n.forEachChild(walk);
+      classes.pop();
+      return;
+    }
     if (ts.isClassDeclaration(n) && n.name) {
       const id = add(n.name.text, "class", n, isExported(n));
       for (const h of n.heritageClauses ?? []) {
@@ -335,7 +344,9 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
           // as `let mx = { add_log() {…}, … }` — the commonest shape in this estate's helper
           // modules — contributed a single file-spanning `const`, so every fact inside it was
           // attributed to `mx` rather than to the function that actually reads the column.
-          if (!fnLike && ts.isObjectLiteralExpression(init)) walk(init);
+          // …and the same for a class expression: descending past it meant the branch that
+          // tracks the enclosing class name never saw it.
+          if (!fnLike && (ts.isObjectLiteralExpression(init) || ts.isClassExpression(init))) walk(init);
           else init.forEachChild(walk);
           scope.pop();
         }

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { extractPipeline, decodeCdcTopic } from "../src/pipeline.js";
+import type { SymbolGraph } from "../src/graph.js";
+import { extractPipeline, decodeCdcTopic, type Topic } from "../src/pipeline.js";
 import { extractMongo, normaliseModel } from "../src/mongo.js";
 
 const CDC = "{server}.{schema}.{table}";
@@ -133,16 +134,16 @@ test("a filterless read still registers the collection", () => {
 
 test("a topic produced by one service and consumed by another is an edge", async () => {
   const { streamGraph } = await import("../src/query-api.js");
-  const g = {
+  const g: SymbolGraph = {
     version: 1 as const, builtAt: "now", nodes: [], edges: [], coverage: {},
     calls: { resolved: 0, ambiguous: 0, external: 0, crossRepo: 0 },
-    endpoints: [], outbound: [], links: [], unlinked: [], sinks: [],
+    endpoints: [], outbound: [], links: [], unlinked: [], sinks: [], sources: [],
     topics: [
-      { repo: "a", ref: "master", topic: "notification", role: "produces" as const, file: "p.js", line: 1 },
-      { repo: "b", ref: "master", topic: "notification", role: "consumes" as const, file: "c.ts", line: 2 },
-      { repo: "a", ref: "master", topic: "internal", role: "produces" as const, file: "p.js", line: 3 },
-      { repo: "a", ref: "master", topic: "internal", role: "consumes" as const, file: "q.js", line: 4 },
-      { repo: "c", ref: "master", topic: "orphan", role: "produces" as const, file: "z.js", line: 5 },
+      { repo: "a", ref: "master", topic: "notification", role: "produces" as const, transport: "kafka" as const, file: "p.js", line: 1 },
+      { repo: "b", ref: "master", topic: "notification", role: "consumes" as const, transport: "kafka" as const, file: "c.ts", line: 2 },
+      { repo: "a", ref: "master", topic: "internal", role: "produces" as const, transport: "kafka" as const, file: "p.js", line: 3 },
+      { repo: "a", ref: "master", topic: "internal", role: "consumes" as const, transport: "kafka" as const, file: "q.js", line: 4 },
+      { repo: "c", ref: "master", topic: "orphan", role: "produces" as const, transport: "kafka" as const, file: "z.js", line: 5 },
     ],
   };
   const a = streamGraph(g);
@@ -179,7 +180,7 @@ test("branches finds what only runs when a config value is set", async () => {
   const g = {
     version: 1 as const, builtAt: "now", nodes: out.nodes, edges: r.edges, coverage: {},
     calls: { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external, crossRepo: r.crossRepo },
-    endpoints: [], outbound: [], links: [], unlinked: [], topics: [], sinks: [],
+    endpoints: [], outbound: [], links: [], unlinked: [], topics: [], sinks: [], sources: [],
   };
   const a = branches(g, "smart_allocation");
   assert.ok(a.result.some((x) => x.calls === "parallel"), `missed the guarded call: ${JSON.stringify(a.result)}`);
@@ -239,7 +240,8 @@ test("one source per engine per file, however the connector is spelled", () => {
 
 test("change-data-capture naming is detected from evidence, not assumed", async () => {
   const { looksLikeCdc } = await import("../src/pipeline.js");
-  const t = (topic: string) => ({ repo: "r", ref: "m", topic, role: "consumes" as const, file: "f", line: 1 });
+  const t = (topic: string): Topic =>
+    ({ repo: "r", ref: "m", topic, role: "consumes", transport: "kafka", file: "f", line: 1 });
 
   // The shape: most topics have three dot-separated parts.
   assert.ok(looksLikeCdc([t("dev.public.orders"), t("dev.public.riders"), t("dev.public.trips")]));
@@ -298,7 +300,7 @@ test("an unnameable queue can never be matched to another service's", async () =
 
   assert.notEqual(a.topics[0]!.topic, b.topics[0]!.topic, "two unnamed queues share an identity");
 
-  const g = {
+  const g: SymbolGraph = {
     version: 1 as const, builtAt: "now", nodes: [], edges: [], coverage: {},
     calls: { resolved: 0, ambiguous: 0, external: 0, crossRepo: 0 },
     endpoints: [], outbound: [], links: [], unlinked: [], sinks: [], sources: [],

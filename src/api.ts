@@ -74,6 +74,8 @@ export interface ApiExtract {
 
 /** HTTP verbs, as they appear in decorators and method names. */
 const VERBS = ["get", "post", "put", "patch", "delete", "head", "options", "all"];
+/** Hapi's "any method" wildcard. A real route, and it is not spelled like a verb. */
+const ANY_METHOD = "*";
 
 /**
  * Path parameters, normalised.
@@ -238,8 +240,8 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
       // config, `{ method: "full", path: "/exports/full.csv", handler: processExport }`,
       // became an endpoint in the service graph and could absorb an unrelated outbound call.
       const verbs = method.split(",").map((v) => v.trim().toLowerCase()).filter(Boolean);
-      const isHttp = verbs.length > 0 && verbs.every((v) => VERBS.includes(v))
-        && routePath.startsWith("/");
+      const isHttp = verbs.length > 0 && routePath.startsWith("/")
+        && verbs.every((v) => v === ANY_METHOD || VERBS.includes(v));
       if (isHttp) {
         // `admin_controller.getOwner` → `repo:controllers/admin/account.js:getOwner`, by
         // resolving the local name through the require that introduced it. Only rewritten

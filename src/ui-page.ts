@@ -471,10 +471,21 @@ function boot(P) {
   // "contains" was never stored — it is implied by a node's own repo, and by a column label
   // being table.column. Rebuilding it here costs one pass and saved ~60% of the payload.
   const byRepo = new Map(), colsOf = new Map(), svcOf = new Map();
+  // Class containment is dropped from the pack like the others, and has to be rebuilt here
+  // too. Without it a class and its own methods were structurally unconnected — the same
+  // "one hop reports no connection" bug that was fixed for services, one level down.
+  const clsOf = new Map(), methodsOf = new Map();
+  // The REF is part of the key. Without it the same class on master and dev_v1 collapsed to
+  // one entry, so the map pointed at one branch's node while the reader was focused on the
+  // other's — and the class listed none of its own methods.
+  const clsKey = function (repo, ref, file, name) {
+    return repo + "\u0000" + ref + "\u0000" + file + "\u0000" + name;
+  };
   for (let i = 0; i < n; i++) {
     const k = kindOf(i);
     if (k === "service") { svcOf.set(P.L[i], i); continue; }
     const r = repoOf(i);
+    if (k === "class") clsOf.set(clsKey(r, refOf(i), fileOf(i), P.L[i]), i);
     // Endpoints carry a repo but are SERVED, not contained, and that edge survives in the
     // pack. Bucketing them here too invented a second relationship and listed every route
     // twice under one service.
@@ -488,6 +499,18 @@ function boot(P) {
   }
   const tblOf = new Map();
   for (let i = 0; i < n; i++) if (kindOf(i) === "table") tblOf.set(P.L[i], i);
+  // A method's label is written Class.method, and a class name carries no dot — so the
+  // owner is the part before the FIRST dot, in the same repo and file.
+  const classOfMethod = new Array(n);
+  for (let i = 0; i < n; i++) {
+    if (kindOf(i) !== "method") continue;
+    const dot = P.L[i].indexOf(".");
+    if (dot <= 0) continue;
+    const owner = clsOf.get(clsKey(repoOf(i), refOf(i), fileOf(i), P.L[i].slice(0, dot)));
+    if (owner === undefined) continue;
+    classOfMethod[i] = owner;
+    let a = methodsOf.get(owner); if (!a) methodsOf.set(owner, a = []); a.push(i);
+  }
 
   const degree = function (i) {
     return (out[i] ? out[i].length : 0) + (inc[i] ? inc[i].length : 0);
@@ -550,9 +573,16 @@ function boot(P) {
     if (k === "service") {
       const own = byRepo.get(P.L[i]) || [];
       for (const j of own) push(o, j, "contains", "", "out");
+    } else if (k === "class") {
+      for (const j of (methodsOf.get(i) || [])) push(o, j, "contains", "", "out");
+      const svc = svcOf.get(repoOf(i));
+      if (svc !== undefined) push(n2, svc, "contains", "", "in");
     } else if (k === "table") {
       for (const j of (colsOf.get(P.L[i]) || [])) push(o, j, "contains", "", "out");
     } else if (k !== "endpoint") {
+      // A method belongs to its class; everything else belongs to its service.
+      const owner = classOfMethod[i];
+      if (owner !== undefined) push(n2, owner, "contains", "", "in");
       const svc = svcOf.get(repoOf(i));
       if (svc !== undefined) push(n2, svc, "contains", "", "in");
       if (k === "column") {
