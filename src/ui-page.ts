@@ -872,6 +872,284 @@ function boot(P) {
       : "";
   }
 
+
+  // ── the map ───────────────────────────────────────────────────────────────────────
+  //
+  // What the graph opens on, and what it is FOR: how data moves between the services. Sixty
+  // thousand functions is not a picture of that; twenty-nine services, the tables they share
+  // and the queues between them is.
+  //
+  // Zoom is the level of detail, the way it is on a real map. Zoomed out you see services and
+  // the calls between them. Zoom in and the tables they share appear, then the columns of
+  // those tables. Nothing is hidden that the detailed graph would not also show - the map is
+  // an aggregate of the same edges, and clicking anything drops into them.
+  const MAP = P.mp || { sv: [], ca: [], tb: [], tc: [], tp: [] };
+  let mode = MAP.sv.length ? "map" : "graph";
+
+  // How wide the viewBox has to be before a level of detail is dropped. Wider means further
+  // away, so bigger numbers are coarser.
+  const ZOOM_TABLES = 2600;
+  const ZOOM_COLUMNS = 900;
+
+  function mapLevel() {
+    if (view.w > ZOOM_TABLES) return 0;
+    if (view.w > ZOOM_COLUMNS) return 1;
+    return 2;
+  }
+
+  /** Tables worth drawing: the ones more than one service touches. */
+  const sharedTables = (function () {
+    const by = new Map();
+    for (const tc of MAP.tc) {
+      const set = by.get(tc[1]) || by.set(tc[1], new Set()).get(tc[1]);
+      set.add(tc[0]);
+    }
+    return [...by.entries()].filter(function (e) { return e[1].size > 1; })
+      .sort(function (a, b) { return b[1].size - a[1].size; })
+      .map(function (e) { return e[0]; });
+  })();
+
+  const mapPos = new Map();
+  function mapKey(kind, i) { return kind + ":" + i; }
+
+  function seedMap() {
+    // Services on a ring, ordered by how much data they touch. Deterministic: the same
+    // estate always opens on the same picture, so two people can point at the same thing.
+    const order = MAP.sv.map(function (s, i) { return i; })
+      .sort(function (a, b) { return MAP.sv[b].f - MAP.sv[a].f; });
+    const R = 420;
+    order.forEach(function (i, k) {
+      const a = (k / order.length) * Math.PI * 2 - Math.PI / 2;
+      mapPos.set(mapKey("sv", i), { x: Math.cos(a) * R, y: Math.sin(a) * R, vx: 0, vy: 0, pinned: false });
+    });
+    sharedTables.forEach(function (t, k) {
+      const a = (k / Math.max(1, sharedTables.length)) * Math.PI * 2;
+      const r = 120 + (k % 5) * 26;
+      mapPos.set(mapKey("tb", t), { x: Math.cos(a) * r, y: Math.sin(a) * r, vx: 0, vy: 0, pinned: false });
+    });
+  }
+
+  /** The nodes and edges the map shows at the current zoom. */
+  function mapView() {
+    const level = mapLevel();
+    const nodes = [];
+    const edges = [];
+    for (let i = 0; i < MAP.sv.length; i++) nodes.push({ k: "sv", i: i, label: MAP.sv[i].n });
+    for (const c of MAP.ca) {
+      edges.push({ a: mapKey("sv", c[0]), b: mapKey("sv", c[1]), kind: c[2] + " route(s)", cls: "http" });
+    }
+    if (level >= 1) {
+      const shown = new Set(sharedTables.slice(0, level >= 2 ? 44 : 24));
+      for (const t of shown) nodes.push({ k: "tb", i: t, label: MAP.tb[t].n });
+      for (const tc of MAP.tc) {
+        if (!shown.has(tc[1])) continue;
+        edges.push({
+          a: mapKey("sv", tc[0]), b: mapKey("tb", tc[1]),
+          kind: tc[2].toLowerCase(), cls: tc[2] === "WRITES" || tc[2] === "DEFINES" ? "write" : "read",
+        });
+      }
+      if (level >= 2) {
+        // The columns themselves, on the most-shared tables only. Drawing every column of
+        // forty-four tables is four hundred dots and no information.
+        for (const t of sharedTables.slice(0, 12)) {
+          for (const node of MAP.tb[t].cn) {
+            nodes.push({ k: "cl", i: node, label: P.L[node], table: t });
+            edges.push({ a: mapKey("tb", t), b: mapKey("cl", node), kind: "", cls: "col" });
+          }
+        }
+      }
+    }
+    return { level: level, nodes: nodes, edges: edges };
+  }
+
+  function tickMap() {
+    const v = mapView();
+    const ids = v.nodes.map(function (n) { return mapKey(n.k, n.i); });
+    for (const id of ids) {
+      if (!mapPos.has(id)) mapPos.set(id, { x: (Math.cos(ids.indexOf(id)) * 200), y: 0, vx: 0, vy: 0, pinned: false });
+    }
+    for (let x = 0; x < ids.length; x++) {
+      const A = mapPos.get(ids[x]);
+      for (let y = x + 1; y < ids.length; y++) {
+        const B = mapPos.get(ids[y]);
+        let dx = B.x - A.x, dy = B.y - A.y;
+        let d2 = dx * dx + dy * dy;
+        if (d2 < 1) { dx = 1; dy = 1; d2 = 2; }
+        const f = 26000 / d2, d = Math.sqrt(d2);
+        A.vx -= dx / d * f; A.vy -= dy / d * f;
+        B.vx += dx / d * f; B.vy += dy / d * f;
+      }
+    }
+    for (const e of v.edges) {
+      const A = mapPos.get(e.a), B = mapPos.get(e.b);
+      if (!A || !B) continue;
+      const dx = B.x - A.x, dy = B.y - A.y;
+      const d = Math.sqrt(dx * dx + dy * dy) || 1;
+      const f = (d - 230) * 0.012;
+      A.vx += dx / d * f; A.vy += dy / d * f;
+      B.vx -= dx / d * f; B.vy -= dy / d * f;
+    }
+    for (const id of ids) {
+      const p = mapPos.get(id);
+      if (p.pinned) { p.vx = 0; p.vy = 0; continue; }
+      p.vx -= p.x * 0.003; p.vy -= p.y * 0.003;
+      p.vx *= 0.82; p.vy *= 0.82;
+      p.x += p.vx; p.y += p.vy;
+    }
+  }
+
+  function drawMap() {
+    const v = mapView();
+    svg.innerHTML = "";
+    const gE = mk("g", {}), gL = mk("g", {}), gN = mk("g", {});
+    for (const e of v.edges) {
+      const A = mapPos.get(e.a), B = mapPos.get(e.b);
+      if (!A || !B) continue;
+      const hot = mapSel === e.a || mapSel === e.b;
+      gE.appendChild(mk("path", {
+        d: "M" + A.x + " " + A.y + "L" + B.x + " " + B.y,
+        class: "ge m-" + e.cls + (hot ? " hot" : "") + (mapSel && !hot ? " faded" : ""),
+      }));
+      if (hot || v.level === 0) {
+        const t = mk("text", { x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 - 3, "text-anchor": "middle", class: "ge-lab" });
+        t.textContent = e.kind;
+        gL.appendChild(t);
+      }
+    }
+    for (const nd of v.nodes) {
+      const id = mapKey(nd.k, nd.i);
+      const p = mapPos.get(id);
+      if (!p) continue;
+      const isSv = nd.k === "sv", isCol = nd.k === "cl";
+      const meta = isSv ? MAP.sv[nd.i] : isCol ? null : MAP.tb[nd.i];
+      const r = isSv ? 14 + Math.min(16, Math.round(Math.log2(1 + meta.f) * 2.2))
+                     : isCol ? 4
+                     : 7 + Math.min(10, Math.round(Math.log2(1 + meta.c) * 1.6));
+      const g2 = mk("g", { class: "gn" + (mapSel === id ? " sel" : "") + (mapSel && mapSel !== id ? "" : "") });
+      g2.appendChild(mk("circle", {
+        cx: p.x, cy: p.y, r: r,
+        stroke: isSv ? "var(--accent)" : isCol ? "var(--muted)" : "var(--d)",
+        fill: mapSel === id ? "var(--accent-soft)" : "var(--panel)",
+      }));
+      const t = mk("text", { x: p.x, y: p.y - r - 6, "text-anchor": "middle" });
+      // A column's label is table.column; on a map that already shows the table, the column
+      // alone is what the reader needs.
+      t.textContent = isCol ? nd.label.slice(nd.label.lastIndexOf(".") + 1) : nd.label;
+      if (isCol) t.setAttribute("class", "ge-lab");
+      g2.appendChild(t);
+      if (isSv && v.level >= 1) {
+        const sub = mk("text", { x: p.x, y: p.y + r + 13, "text-anchor": "middle", class: "ge-lab" });
+        sub.textContent = meta.f.toLocaleString() + " facts · " + meta.e + " routes";
+        g2.appendChild(sub);
+      }
+      const title = document.createElementNS(NS, "title");
+      title.textContent = isSv
+        ? meta.n + " — " + meta.f.toLocaleString() + " data facts, " + meta.e + " routes"
+        : isCol ? nd.label
+        : meta.n + " — " + meta.c + " column(s) the index knows";
+      g2.appendChild(title);
+      g2.onclick = function (ev) { ev.stopPropagation(); selectMap(id, nd); };
+      g2.ondblclick = function (ev) { ev.stopPropagation(); enterGraph(nd); };
+      g2.onpointerdown = function (ev) { startMapDrag(ev, id); };
+      gN.appendChild(g2);
+    }
+    svg.appendChild(gE); svg.appendChild(gL); svg.appendChild(gN);
+    const names = ["services and the calls between them", "services and the tables they share",
+                   "services, shared tables and their columns"];
+    hint.textContent = v.nodes.length + " node(s)  ·  " + names[v.level]
+      + "  ·  scroll to zoom in for more detail, double-click to open one";
+  }
+
+  let mapSel = null, mapDrag = null;
+
+  function startMapDrag(ev, id) {
+    ev.stopPropagation(); ev.preventDefault();
+    const p = toGraph(ev), node = mapPos.get(id);
+    mapDrag = { id: id, dx: node.x - p.x, dy: node.y - p.y };
+    svg.setPointerCapture(ev.pointerId);
+  }
+
+  function selectMap(id, nd) {
+    mapSel = id;
+    drawMap();
+    const isSv = nd.k === "sv";
+    if (nd.k === "cl") {
+      say(P.L[nd.i] + " — double-click to see every function that reads or writes it.");
+      return;
+    }
+    if (isSv) {
+      const s = MAP.sv[nd.i];
+      const tables = MAP.tc.filter(function (t) { return t[0] === nd.i; })
+        .sort(function (a, b) { return b[3] - a[3]; });
+      const streams = MAP.tp.filter(function (t) { return t[0] === nd.i; });
+      say(s.n + " — " + s.f.toLocaleString() + " data fact(s), " + s.e + " route(s), "
+        + tables.length + " table(s)"
+        + (streams.length ? ", " + streams.length + " topic(s)" : "")
+        + ". Double-click to open it.");
+    } else {
+      const t = MAP.tb[nd.i];
+      const svc = MAP.tc.filter(function (x) { return x[1] === nd.i; })
+        .sort(function (a, b) { return b[3] - a[3]; })
+        .map(function (x) { return MAP.sv[x[0]].n + " (" + x[2].toLowerCase() + ", " + x[3] + ")"; });
+      say(t.n + " — " + t.c + " column(s), touched by " + svc.length + " service(s): "
+        + svc.join(", ") + ". Double-click to open it.");
+    }
+  }
+
+  /** Leave the map for the detailed graph, centred on what was double-clicked. */
+  function enterGraph(nd) {
+    const node = nd.k === "sv" ? MAP.sv[nd.i].node : nd.k === "cl" ? nd.i : MAP.tb[nd.i].node;
+    if (node === undefined || node < 0) { say("That is not in the detailed graph."); return; }
+    mode = "graph";
+    clear();
+    add(node);
+    selected = node;
+    expand(node, 14);
+    view = { x: -500, y: -300, w: 1000, h: 600 };
+    settle();
+    drawBar(); drawDetail(); drawList();
+    say("Opened " + P.L[node] + ". Back to the map with the Map button.");
+  }
+
+  function settleMap(steps) {
+    if (anim) { cancelAnimationFrame(anim); anim = null; }
+    let i = 0;
+    const total = steps || (reduceMotion ? 1 : 70);
+    if (reduceMotion) { for (let k = 0; k < 140; k++) tickMap(); fitMap(); drawMap(); return; }
+    const step = function () {
+      for (let k = 0; k < 3; k++) tickMap();
+      i++;
+      if (i === 1 || i % 8 === 0) fitMap();
+      drawMap();
+      if (i < total) anim = requestAnimationFrame(step); else { anim = null; drawMap(); }
+    };
+    anim = requestAnimationFrame(step);
+  }
+
+  function fitMap() {
+    const v = mapView();
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const nd of v.nodes) {
+      const p = mapPos.get(mapKey(nd.k, nd.i));
+      if (!p) continue;
+      x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y);
+      x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y);
+    }
+    if (!isFinite(x0)) return;
+    const pad = 110;
+    // Only fit while zoomed OUT. Once a reader has zoomed in to see tables, refitting would
+    // pull them straight back out again, and the zoom control would feel broken.
+    if (view.w <= ZOOM_TABLES) return;
+    // Fitting must not CHANGE the level. Shrinking the view to hug the services dropped it
+    // below the tables threshold, so the map opened one level in and the first scroll looked
+    // like it did nothing.
+    const w = Math.max(ZOOM_TABLES * 1.04, x1 - x0 + pad * 2);
+    const h = Math.max(420, (y1 - y0 + pad * 2) * (w / Math.max(1, x1 - x0 + pad * 2)));
+    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    view = { x: cx - w / 2, y: cy - h / 2, w: w, h: h };
+    apply();
+  }
+
   // ── interaction ───────────────────────────────────────────────────────────────────
   let drag = null, pan = null;
   function toGraph(ev) {
@@ -894,6 +1172,13 @@ function boot(P) {
     svg.setPointerCapture(ev.pointerId);
   };
   svg.onpointermove = function (ev) {
+    if (mapDrag) {
+      const p = toGraph(ev), node = mapPos.get(mapDrag.id);
+      node.x = p.x + mapDrag.dx; node.y = p.y + mapDrag.dy; node.pinned = true;
+      node.vx = 0; node.vy = 0;
+      drawMap();
+      return;
+    }
     if (drag) {
       const p = toGraph(ev), node = live.get(drag.id);
       // Dragging pins the node: a person moving something means it to stay there.
@@ -909,9 +1194,12 @@ function boot(P) {
       apply();
     }
   };
-  svg.onpointerup = function () { drag = null; pan = null; svg.classList.remove("dragging"); };
+  svg.onpointerup = function () { drag = null; mapDrag = null; pan = null; svg.classList.remove("dragging"); };
   svg.onpointercancel = svg.onpointerup;
-  svg.onclick = function () { if (!pan || !drag) select(null); };
+  svg.onclick = function () {
+    if (mode === "map") { mapSel = null; drawMap(); return; }
+    if (!pan || !drag) select(null);
+  };
   svg.onwheel = function (ev) {
     ev.preventDefault();
     const p = toGraph(ev);
@@ -920,6 +1208,8 @@ function boot(P) {
     view.y = p.y - (p.y - view.y) * f;
     view.w *= f; view.h *= f;
     apply();
+    // On the map the zoom level decides what is drawn, so zooming has to redraw.
+    if (mode === "map") { settleMap(18); }
   };
 
   function where(i) {
@@ -1081,6 +1371,15 @@ function boot(P) {
   function drawBar() {
     bar.innerHTML = "";
     const has = selected !== null;
+    bar.appendChild(btn("Map", "The estate: services, the tables they share, and what flows between",
+      function () {
+        mode = "map"; mapSel = null; selected = null;
+        if (!mapPos.size) seedMap();
+        view = { x: -1500, y: -1500, w: 3000, h: 3000 };
+        apply(); settleMap(); drawBar(); drawDetail();
+        say("Scroll to zoom in: tables appear, then their columns. Double-click to open one.");
+      }, mode === "map"));
+    bar.appendChild(el("span", "sep"));
     bar.appendChild(el("span", "lbl", "Ask"));
     bar.appendChild(btn("What breaks?", "Everything two hops out that would feel a change here",
       function () { if (has) blastRadius(selected); }, false));
@@ -1343,12 +1642,19 @@ function boot(P) {
     timer = setTimeout(function () { tab = "search"; drawTabs(); drawHits(search(q.value)); }, 90);
   };
 
-  apply();
+  if (mode === "map") {
+    seedMap();
+    view = { x: -1500, y: -1500, w: 3000, h: 3000 };
+    apply();
+    settleMap();
+  } else {
+    apply();
+    draw();
+  }
   drawBar();
   drawTabs();
   drawList();
   drawDetail();
-  draw();
 }
 
 </script>

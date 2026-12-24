@@ -44,6 +44,8 @@ export interface Endpoint {
 }
 
 export interface Outbound {
+  /** The third-party host, when the URL named one outright. */
+  host?: string;
   repo: string;
   ref: string;
   method: string;
@@ -94,6 +96,24 @@ function handlerSymbol(
   return undefined;
 }
 
+/** `{ baseURL: … }` in a request's options, which is where the service is named. */
+function baseUrlOf(
+  args: ts.NodeArray<ts.Expression>,
+  readUrl: (n: ts.Node) => { envVar?: string; host?: string; path?: string; raw: string },
+): { host?: string; envVar?: string } {
+  for (const a of args) {
+    if (!ts.isObjectLiteralExpression(a)) continue;
+    for (const p of a.properties) {
+      if (!ts.isPropertyAssignment(p) || !p.name) continue;
+      const key = p.name.getText().replace(/['"]/g, "");
+      if (key !== "baseURL" && key !== "baseUrl") continue;
+      const u = readUrl(p.initializer);
+      return { ...(u.host ? { host: u.host } : {}), ...(u.envVar ? { envVar: u.envVar } : {}) };
+    }
+  }
+  return {};
+}
+
 const VERBS = ["get", "post", "put", "patch", "delete", "head", "options", "all"];
 /** Hapi's "any method" wildcard. A real route, and it is not spelled like a verb. */
 const ANY_METHOD = "*";
@@ -121,6 +141,15 @@ function joinPath(base: string, sub: string): string {
   const s = sub.replace(/^\/+/, "");
   return normalisePath(`${b}/${s}`);
 }
+
+/**
+ * A spec file's HTTP calls are not the service's dependencies.
+ *
+ * `request(app.getHttpServer()).post(…)` is supertest driving the application under test.
+ * 103 of those were being reported as outbound calls whose URL could not be read — which is
+ * true and completely beside the point. They are not calls the service makes in production.
+ */
+const IS_TEST = /(^|\/)(__tests__|__mocks__|test|tests|e2e)\/|\.(spec|test|e2e-spec)\.[jt]sx?$/;
 
 export function extractApi(
   repo: string, ref: string, path: string, src: string, root = "",
@@ -182,22 +211,49 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
    * a call nobody could resolve is still readable by a person. Nothing is invented: a URL built
    * from a value this file never saw yields raw text and nothing else.
    */
-  const readUrl = (node: ts.Node): { envVar?: string; path?: string; raw: string } => {
+  const readUrl = (node: ts.Node): { envVar?: string; path?: string; host?: string; raw: string } => {
     const raw = node.getText(sf).slice(0, 200);
 
-    const fromText = (text: string): { envVar?: string; path?: string } => {
+    /**
+     * An ABSOLUTE url is not a mystery — it names its host and its path outright.
+     *
+     * Treating one as unreadable reported `https://api.ravenapp.dev/v1/apps/…/events/send`
+     * as "built at runtime", which is the opposite of true: it is the most completely known
+     * call in the file. It also hid every third-party dependency the estate has.
+     */
+    const absolute = (text: string): { path?: string; host?: string } | null => {
+      const m = /^(https?:\/\/[^/\s'"`$]+)(\/[^\s'"`$]*)?/.exec(text);
+      if (!m?.[1]) return null;
+      try {
+        const u = new URL(m[2] ? m[1] + m[2] : m[1]);
+        return { host: u.host, ...(u.pathname && u.pathname !== "/" ? { path: normalisePath(u.pathname) } : {}) };
+      } catch { return null; }
+    };
+
+    const fromText = (text: string): { envVar?: string; path?: string; host?: string } => {
       const env = /(?:process\.env\.|process\.env\[['"`]|configService\.get(?:<[^>]*>)?\(['"`]|ENV\[['"`])([A-Z][A-Z0-9_]{2,})/.exec(text);
       // The literal path is whatever follows the interpolation, or a bare quoted path.
       const after = /\}([/][^`'"${\s]*)/.exec(text) ?? /^['"`](\/[^'"`${\s]*)/.exec(text);
-      const out: { envVar?: string; path?: string } = {};
+      const out: { envVar?: string; path?: string; host?: string } = {};
       if (env?.[1]) out.envVar = env[1];
       if (after?.[1]) out.path = normalisePath(after[1]);
+      // A template that begins with a real host: `https://api.x.com/v1/${id}`.
+      const lead = /^['"`](https?:\/\/[^\s'"`$]+)/.exec(text);
+      if (lead?.[1]) Object.assign(out, absolute(lead[1]) ?? {});
       return out;
     };
 
     if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
       const t = node.text;
-      return t.startsWith("/") ? { path: normalisePath(t), raw } : { raw };
+      if (t.startsWith("/")) return { path: normalisePath(t), raw };
+      const abs = absolute(t);
+      if (abs) return { ...abs, raw };
+      // `axios.post(base, "v2/quote")` — a relative path is still a path, and rejecting it
+      // for want of a slash filed a perfectly literal route under "built at runtime".
+      if (/^[a-z0-9][\w.-]*(\/[\w.{}$:-]*)+$/i.test(t) && !t.includes(" ")) {
+        return { path: normalisePath("/" + t), raw };
+      }
+      return { raw };
     }
     if (ts.isTemplateExpression(node)) return { ...fromText(raw), raw };
     if (ts.isIdentifier(node)) {
@@ -303,6 +359,11 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
       }
       if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init) || ts.isTemplateExpression(init)) {
         consts.set(n.name.text, init.getText(sf));
+      } else if (/process\.env\.|configService\.get|ENV\[/.test(init.getText(sf))) {
+        // `const base_url = process.env.PAYTM_API_URL` is not a literal, but it names the
+        // variable that configures the dependency — which is what the deployment calls it,
+        // and the only identification such a call will ever have.
+        consts.set(n.name.text, init.getText(sf).slice(0, 200));
       }
     }
 
@@ -338,18 +399,27 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
         }
 
         // Outbound: axios / httpService / got / request, by verb.
-        if (VERBS.includes(fn) && /\b(axios|httpservice|http|got|client|api|request|fetch)\b/i.test(recv) &&
+        if (VERBS.includes(fn) && !IS_TEST.test(file) &&
+            /\b(axios|httpservice|http|got|client|api|request|fetch)\b/i.test(recv) &&
             !/\b(app|router|server)\b/i.test(recv) && first) {
           const u = readUrl(first);
+          // `axios.post("/oauth2/v2/token", data, { baseURL: base_url })` — the path is in
+          // the first argument and the SERVICE is in the options. Read on its own, the path
+          // looks like a route this estate should serve; together they name a third party.
+          const base = baseUrlOf(n.arguments, readUrl);
           outbound.push({
             repo, ref, method: fn.toUpperCase(), ...u,
+            ...(u.host || u.envVar ? {} : base),
             file, line: lineOf(n.getStart(sf)), ...(here() ? { caller: here()! } : {}),
           });
         }
       }
 
       // `fetch(url, { method })` and `axios({ url, method })`.
-      if (ts.isIdentifier(e) && /^(fetch|axios|request|got)$/i.test(e.text) && n.arguments[0]) {
+      // `request(app.getHttpServer())` lands here too, which is supertest driving the
+      // application under test — not a call the service makes.
+      if (ts.isIdentifier(e) && !IS_TEST.test(file) &&
+          /^(fetch|axios|request|got)$/i.test(e.text) && n.arguments[0]) {
         const first = n.arguments[0]!;
         let method = "GET";
         let target: ts.Node = first;
@@ -480,7 +550,26 @@ export function linkCalls(
     candidates = candidates.filter((e) => e.repo !== call.repo);
 
     if (!candidates.length) {
-      unlinked.push({ call, why: `no indexed service serves ${call.method} ${call.path}` });
+      // A call to a named third-party host is fully understood — it simply does not go to
+      // anything in this estate. Filing it under "no indexed service serves it" put 400
+      // perfectly-known dependencies in the same bucket as genuine blind spots.
+      /**
+       * Three different things used to share one message.
+       *
+       * A named host, and a base URL read from an environment variable that maps to no
+       * indexed service, are both DEPENDENCIES — fully understood calls that leave the
+       * estate. Only the third case, where nothing identifies the other end, is a gap. Saying
+       * "no indexed service serves it" about all three put 400 known third parties in the
+       * same bucket as genuine blind spots, and made the index look far less complete than
+       * it was.
+       */
+      const dep = call.host ?? (call.envVar && !envHints[call.envVar] ? call.envVar : "");
+      unlinked.push({
+        call,
+        why: dep
+          ? `goes to ${dep}, which is not one of this organisation's indexed services`
+          : `no indexed service serves ${call.method} ${call.path}`,
+      });
       continue;
     }
 

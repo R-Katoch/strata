@@ -172,6 +172,28 @@ async function openPage(ix: Index, g: SymbolGraph) {
            detail: () => dom.ids.get("expMain")!, note: () => dom.ids.get("bar")!.textContent };
 }
 
+test("zooming the map changes what it shows, not just its size", async () => {
+  // The map IS the levels of detail: services, then the tables they share, then the columns
+  // of those tables. If zooming only scaled the same picture it would be a diagram, not a map.
+  const { ix, g } = fixture();
+  const dom = stubDom(renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g)));
+  await dom.run();
+  const svg = dom.ids.get("canvas")!;
+  const count = () => svg.find((x: any) => x.tag === "circle").length;
+  const hint = () => dom.ids.get("hint")!.textContent;
+
+  const start = count();
+  assert.ok(start >= 2, "the map drew nothing");
+  assert.match(hint(), /services and the calls between them/);
+
+  for (let i = 0; i < 10; i++) {
+    svg.onwheel({ deltaY: -1, clientX: 400, clientY: 250, preventDefault() {} });
+  }
+  await new Promise((r) => setTimeout(r, 250));
+  assert.ok(count() > start, `zooming in revealed nothing: ${start} then ${count()}`);
+  assert.match(hint(), /tables/);
+});
+
 test("the graph opens on named regions rather than an empty canvas", async () => {
   // An explorer that opens on a search box asks the reader to already know the name of the
   // thing they are looking for. Regions and flows are what give it somewhere to start.
@@ -208,7 +230,11 @@ test("the shipped page script boots and offers its questions", async () => {
   for (const q of ["What breaks?", "Who calls this?", "What data?", "Path"]) {
     assert.ok(bar.includes(q), `the toolbar is missing: ${q}`);
   }
-  assert.equal(canvas().nodes, 0, "the canvas should start empty");
+  // It opens on the MAP: the services and what joins them. An explorer that opens on an
+  // empty canvas asks the reader to already know the name of what they are looking for.
+  assert.ok(canvas().nodes >= 2, `the map drew ${canvas().nodes} node(s) on open`);
+  assert.ok(/services/.test(dom.ids.get("hint")!.textContent),
+    `the canvas does not say what it is showing: ${dom.ids.get("hint")!.textContent}`);
   const shell = dom.ids.get("exp")!.textContent;
   assert.ok(!/could not/.test(shell), `the explorer reported a failure: ${shell}`);
 });

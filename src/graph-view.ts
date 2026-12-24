@@ -22,7 +22,7 @@ import type { SymbolGraph } from "./graph.js";
 
 export type NodeKind =
   | "service" | "function" | "method" | "class" | "interface" | "type" | "enum" | "const"
-  | "table" | "column" | "endpoint" | "topic";
+  | "table" | "column" | "endpoint" | "topic" | "external";
 
 export type EdgeKind =
   | "contains"      // service → symbol, table → column
@@ -81,6 +81,7 @@ export const nodeId = {
    */
   endpoint: (repo: string, method: string, path: string) => `endpoint:${repo}:${method} ${path}`,
   topic: (topic: string) => `topic:${topic}`,
+  external: (host: string) => `external:${host}`,
 };
 
 const READ_KINDS = new Set(["FILTERS", "PROJECTS", "JOINS", "STAR"]);
@@ -189,6 +190,29 @@ export function projectGraph(ix: Index, g: SymbolGraph | null): GraphView {
         ? nodeId.symbol(l.from.caller, l.from.ref) : nodeId.service(l.from.repo);
       addEdge({ from, to, kind: "requests", ref: l.from.ref,
         where: `${l.from.repo}/${l.from.file}:${l.from.line}` });
+    }
+
+    /**
+     * Third-party services this estate depends on.
+     *
+     * Every one was already in the index as an outbound call that linked to nothing. Drawn
+     * as a node, "which of our services call Stripe, and from where" becomes a question the
+     * graph answers — and the dependency stops looking like a gap in the data.
+     */
+    // Only calls that LINKED to an indexed service are services; the rest are dependencies,
+    // named by their host when the URL gave one and by the variable that configures them
+    // otherwise. The variable name is what the deployment calls that dependency, so it is
+    // the name the people running this estate would recognise.
+    const linkedAt = new Set(g.links.map((l) => `${l.from.repo}|${l.from.file}|${l.from.line}`));
+    for (const o of g.outbound) {
+      const name = o.host ?? o.envVar ?? "";
+      if (!name) continue;
+      if (linkedAt.has(`${o.repo}|${o.file}|${o.line}`)) continue;
+      const id = addNode({ id: nodeId.external(name), kind: "external", label: name });
+      const from = o.caller && nodes.has(nodeId.symbol(o.caller, o.ref))
+        ? nodeId.symbol(o.caller, o.ref) : nodeId.service(o.repo);
+      addEdge({ from, to: id, kind: "requests", ref: o.ref,
+        where: `${o.repo}/${o.file}:${o.line}` });
     }
 
     for (const t of g.topics) {

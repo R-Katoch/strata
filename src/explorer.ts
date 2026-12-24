@@ -67,12 +67,125 @@ interface Packed {
   /** Named routes through the code, from a request to the data it reaches. */
   fl: Array<{ l: string; e: string; s: number[] }>;
   /**
+   * The estate at a glance: services, the tables they touch, and what joins them.
+   *
+   * This is what the graph opens on. Sixty thousand functions is not a picture of how data
+   * moves; twenty-nine services and the tables between them is. Everything here is an
+   * aggregate of edges already in the pack, so zooming in lands on the same facts.
+   */
+  mp: {
+    /** Service name, how many data facts it has, how many routes it serves. */
+    sv: Array<{ n: string; f: number; e: number; node: number }>;
+    /** service -> service, over HTTP: [fromIndex, toIndex, routeCount]. */
+    ca: number[][];
+    /**
+     * Tables, with the columns the index knows.
+     *
+     * `cn` holds real node indices rather than names, so zooming into a table lands on the
+     * same nodes the detailed graph uses - the map is a view of the graph, not a second one.
+     * Capped per table: nobody reads a sixty-column fan, and the full list is one click away.
+     */
+    tb: Array<{ n: string; c: number; node: number; cn: number[] }>;
+    /** service -> table: [serviceIndex, tableIndex, strongestKind, sites]. */
+    tc: Array<[number, number, string, number]>;
+    /** service -> topic: [serviceIndex, topic, "produces" | "consumes"]. */
+    tp: Array<[number, string, string]>;
+  };
+  /**
    * Unreferenced constants left out, per repository.
    *
    * The page must be able to say so. A service panel listing 6,001 symbols when `strata node`
    * says 13,713 is the kind of quiet disagreement that makes people stop trusting both.
    */
   drop: Record<string, number>;
+}
+
+const KIND_RANK: Record<string, number> = {
+  WRITES: 0, DEFINES: 1, FILTERS: 2, JOINS: 3, PROJECTS: 4, STAR: 5,
+};
+
+/**
+ * The estate as a map: who serves what, who touches which table, and what flows between.
+ *
+ * Aggregated from the same facts everything else uses, so a service drawn here opens into
+ * exactly the functions and columns the detailed graph would show.
+ */
+function buildMap(ix: Index, g: SymbolGraph | null, slot: Map<string, number>): Packed["mp"] {
+  const repos = [...new Set(ix.refs.map((r) => r.repo))].sort();
+  const svIndex = new Map(repos.map((r, i) => [r, i]));
+
+  const facts = new Map<string, number>();
+  for (const u of ix.usages) facts.set(u.repo, (facts.get(u.repo) ?? 0) + 1);
+  const routes = new Map<string, number>();
+  for (const e of g?.endpoints ?? []) routes.set(e.repo, (routes.get(e.repo) ?? 0) + 1);
+
+  const sv = repos.map((n) => ({
+    n, f: facts.get(n) ?? 0, e: routes.get(n) ?? 0,
+    node: slot.get(`service:${n}`) ?? -1,
+  }));
+
+  // service -> service, counted by distinct route rather than by call site: two services are
+  // joined by what they ask of each other, not by how often.
+  const pairRoutes = new Map<string, Set<string>>();
+  for (const l of g?.links ?? []) {
+    if (l.from.repo === l.to.repo) continue;
+    const k = `${l.from.repo}|${l.to.repo}`;
+    (pairRoutes.get(k) ?? pairRoutes.set(k, new Set()).get(k)!).add(`${l.to.method} ${l.to.path}`);
+  }
+  const ca: number[][] = [];
+  for (const [k, set] of pairRoutes) {
+    const [from = "", to = ""] = k.split("|");
+    const a = svIndex.get(from), b = svIndex.get(to);
+    if (a === undefined || b === undefined) continue;
+    ca.push([a, b, set.size]);
+  }
+
+  // Tables, and which services touch them. A table only one service touches is that
+  // service's business; the map is for the ones that are everyone's.
+  const cols = new Map<string, Set<string>>();
+  const touch = new Map<string, { kind: string; sites: number }>();
+  for (const u of ix.usages) {
+    if (u.column) (cols.get(u.table) ?? cols.set(u.table, new Set()).get(u.table)!).add(u.column);
+    const k = `${u.repo}|${u.table}`;
+    const cur = touch.get(k);
+    if (!cur) touch.set(k, { kind: u.kind, sites: 1 });
+    else {
+      cur.sites++;
+      if ((KIND_RANK[u.kind] ?? 9) < (KIND_RANK[cur.kind] ?? 9)) cur.kind = u.kind;
+    }
+  }
+  const tableNames = [...new Set(ix.usages.map((u) => u.table))].sort();
+  const tbIndex = new Map(tableNames.map((t, i) => [t, i]));
+  const tb = tableNames.map((n) => {
+    const names = [...(cols.get(n) ?? [])].sort();
+    const cn: number[] = [];
+    for (const c of names) {
+      const at = slot.get(`column:${n}.${c}`);
+      if (at !== undefined) cn.push(at);
+      if (cn.length >= 10) break;
+    }
+    return { n, c: names.length, node: slot.get(`table:${n}`) ?? -1, cn };
+  });
+  const tc: Array<[number, number, string, number]> = [];
+  for (const [k, v] of touch) {
+    const [repo = "", table = ""] = k.split("|");
+    const a = svIndex.get(repo), b = tbIndex.get(table);
+    if (a === undefined || b === undefined) continue;
+    tc.push([a, b, v.kind, v.sites]);
+  }
+
+  const tp: Array<[number, string, string]> = [];
+  const seenTopic = new Set<string>();
+  for (const t of g?.topics ?? []) {
+    const a = svIndex.get(t.repo);
+    if (a === undefined) continue;
+    const k = `${a}|${t.topic}|${t.role}`;
+    if (seenTopic.has(k)) continue;
+    seenTopic.add(k);
+    tp.push([a, t.topic, t.role]);
+  }
+
+  return { sv, ca, tb, tc, tp };
 }
 
 /** The endpoint node id, which graph-view keys by repo as well as method and path. */
@@ -120,6 +233,7 @@ export function packExplorer(ix: Index, g: SymbolGraph | null): ExplorerPack {
   const p: Packed = {
     kt, rt, ft, xt, et, wt, drop,
     L: [], K: [], R: [], F: [], N: [], X: [], E: [], W: [], rg: [], fl: [],
+    mp: { sv: [], ca: [], tb: [], tc: [], tp: [] },
   };
 
   for (const nid of keep) {
@@ -182,6 +296,7 @@ export function packExplorer(ix: Index, g: SymbolGraph | null): ExplorerPack {
   );
   p.rg = regions.map((r) => ({ l: r.label, r: r.repo, c: Math.round(r.cohesion * 100) / 100, m: r.members }));
   p.fl = flows.map((f) => ({ l: f.label, e: f.ends, s: f.steps }));
+  p.mp = buildMap(ix, g, slot);
 
   const raw = JSON.stringify(p);
   const b64 = gzipSync(raw, { level: 9 }).toString("base64");
