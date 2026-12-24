@@ -11,6 +11,7 @@ import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symb
 import { extractApi, linkCalls, type Endpoint, type Outbound, type Link } from "./api.js";
 import { extractMongo } from "./mongo.js";
 import { extractDeploy, isDeployPath, type DeployFacts } from "./deploy.js";
+import { resolveEnvFor } from "./query-deploy.js";
 import { extractPipeline, type Topic, type Sink, type Source } from "./pipeline.js";
 import { loadCatalog, columnOwners, type Catalog } from "./catalog.js";
 import { redact, findsSecret } from "./redact.js";
@@ -401,6 +402,11 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
     resolveOrm(ix, ormModels, ormSites);
     // After the ORM facts exist, so they are attributed to their function like any other.
     linkUsages(ix, nodes, topics);
+    // The deployment finishes the sentence the code started: a topic the code names only as
+    // `process.env.ALERT_QUEUE_URL` becomes the topic that variable actually carries, once
+    // per environment. Until this runs, the producer writes `alerts` and the consumer reads
+    // `ALERT_QUEUE_URL` and the graph shows no edge between two services that talk constantly.
+    topics.push(...resolveTopicVars(ix, topics));
   }
 
   const { links, unlinked } = wantSymbols
@@ -581,6 +587,34 @@ function linkUsages(ix: Index, nodes: SymbolNode[], topics: Topic[]): void {
 }
 
 /** Is this file worth parsing? */
+/**
+ * Topic references the code could only name by an environment variable, resolved.
+ *
+ * Returns ADDITIONAL references rather than replacing the originals: the original is still
+ * the truth about the code, and dropping it would hide the fact that this service's topic is
+ * configured rather than written down.
+ */
+function resolveTopicVars(ix: Index, topics: Topic[]): Topic[] {
+  if (!ix.deploy) return [];
+  const out: Topic[] = [];
+  const seen = new Set<string>();
+  for (const t of topics) {
+    // An environment variable, not a topic: topics are lowercase and dotted in every estate
+    // seen so far, and a SHOUTING_NAME is how the extractors record "the code did not say".
+    if (!/^[A-Z][A-Z0-9_]{2,}$/.test(t.topic)) continue;
+    const r = resolveEnvFor(ix, t.repo, t.file, t.topic);
+    if (r.how !== "app" && r.how !== "unambiguous") continue;
+    for (const [envRef, value] of Object.entries(r.byEnv)) {
+      const environment = envRef.slice(0, envRef.indexOf("@"));
+      const key = `${t.repo}|${t.file}|${t.line}|${t.role}|${value}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ ...t, topic: value, resolvedFrom: { variable: t.topic, environment, how: r.how } });
+    }
+  }
+  return out;
+}
+
 export function keep(path: string, cfg: GraphConfig, repoExclude: string[]): boolean {
   if (!PARSEABLE.has(extname(path))) return false;
   return !isExcluded(path, cfg, repoExclude);

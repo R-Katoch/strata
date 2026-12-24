@@ -307,6 +307,17 @@ export function streamGraph(g: SymbolGraph, opts: { repo?: string } = {}): Answe
   const orphanProduced = [...producers.keys()].filter((t) => !consumers.has(t));
   const orphanConsumed = [...consumers.keys()].filter((t) => !producers.has(t));
   const blindSpots: string[] = [];
+
+  // A site whose queue arrives as a function PARAMETER is not a failure to look: the name
+  // genuinely is not in that file. Saying only "unnamed" left a reader with no next move,
+  // when the call graph answers it exactly.
+  const unnamed = [...producers.keys(), ...consumers.keys()].filter((t) => t.startsWith("sqs:unnamed("));
+  if (unnamed.length) {
+    const where = unnamed.map((t) => t.slice("sqs:unnamed(".length, -1));
+    blindSpots.push(`${unnamed.length} queue site(s) take the queue as an argument, so the name ` +
+      `is at the CALLER, not here: ${where.slice(0, 4).join(", ")}. ` +
+      `Run \`strata callers <function>\` on the enclosing function to find who passes it.`);
+  }
   if (orphanProduced.length) {
     blindSpots.push(`${orphanProduced.length} topic(s) are produced but consumed by nothing indexed ` +
       `— a consumer outside these repos, or a dead topic: ${orphanProduced.slice(0, 5).join(", ")}`);

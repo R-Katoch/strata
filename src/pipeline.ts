@@ -55,6 +55,17 @@ export interface Topic {
   caller?: string;
   /** Decoded from a change-data-capture topic name. */
   source?: { server: string; schema: string; table: string };
+  /**
+   * Filled in when the code named the topic by an environment variable and the deployment
+   * said what that variable carries.
+   *
+   * One topic reference becomes one entry PER ENVIRONMENT, because the same consumer reads a
+   * different topic in dev and in production — collapsing them to one would join two services
+   * that never meet. `how` records the strength of the match, and is printed with the answer:
+   * a value taken from the file's own app is a stronger claim than one that happened to be
+   * the same everywhere.
+   */
+  resolvedFrom?: { variable: string; environment: string; how: "app" | "unambiguous" };
 }
 
 export interface Sink {

@@ -43,12 +43,13 @@ export function deployOf(
   }
 
   const wanted = app.toLowerCase();
-  const rows = d.resolved.filter((r) => r.app.toLowerCase() === wanted
+  const rows = d.resolved.filter((r) =>
+    (r.app.toLowerCase() === wanted || r.workload.toLowerCase() === wanted)
     && (!opts.ref || r.ref === opts.ref)
     && (!opts.environment || r.environment === opts.environment));
 
   if (!rows.length) {
-    const near = [...new Set(d.resolved.map((r) => r.app))]
+    const near = [...new Set(d.resolved.flatMap((r) => [r.app, r.workload]))]
       .filter((a) => a.toLowerCase().includes(wanted) || wanted.includes(a.toLowerCase()));
     blindSpots.push(near.length
       ? `no app is named exactly "${app}". Close: ${near.slice(0, 8).join(", ")}`
@@ -222,4 +223,74 @@ export function envDiff(
     },
     freshness: [], blindSpots,
   };
+}
+
+/**
+ * What an environment variable carries for ONE service, named by its repo and file.
+ *
+ * The stream layer records a topic as `ALERT_QUEUE_URL` when that is all the code says. This
+ * is the only thing that can finish the sentence — but finishing it wrongly would invent a
+ * dependency between two services, so the rules are strict and the method is always reported:
+ *
+ *  - `app`         the file's own deployment sets it. The strongest answer.
+ *  - `unambiguous` several apps set it and they all agree, so which app this is does not
+ *                  change the value.
+ *  - `ambiguous`   several apps set it to different things. NO value is returned; the apps
+ *                  are named so a person can pick, which is the honest end of the road.
+ */
+export interface EnvResolution {
+  how: "app" | "unambiguous" | "ambiguous" | "unset";
+  /** environment -> value. Empty when `how` is "ambiguous" or "unset". */
+  byEnv: Record<string, string>;
+  /** The apps that set it, named whenever more than one does. */
+  apps: string[];
+  /** The app whose deployment was matched, when one was. */
+  matched?: string;
+}
+
+/** `apps/wrench/src/main.ts` -> `wrench`; `src/main.ts` -> the repo's own name. */
+export function appOfFile(repo: string, file: string): string[] {
+  const names = new Set<string>([repo]);
+  const m = /(?:^|\/)(?:apps|services|packages|cmd)\/([^/]+)\//.exec(file);
+  if (m) names.add(m[1]!);
+  return [...names];
+}
+
+export function resolveEnvFor(ix: Index, repo: string, file: string, name: string): EnvResolution {
+  const d = ix.deploy;
+  if (!d) return { how: "unset", byEnv: {}, apps: [] };
+  const wanted = name.toUpperCase();
+  const rows = d.resolved.filter((r) => r.name.toUpperCase() === wanted && r.value !== undefined);
+  if (!rows.length) return { how: "unset", byEnv: {}, apps: [] };
+
+  const apps = [...new Set(rows.map((r) => r.app))].sort();
+  const candidates = appOfFile(repo, file);
+  // Either name identifies the service: the chart it is deployed by, or the container the
+  // chart names. `apps/wrench` in the code is workload `wrench` of chart `alerts`.
+  const mine = rows.filter((r) => candidates.includes(r.app) || candidates.includes(r.workload));
+  if (mine.length) {
+    return {
+      how: "app", byEnv: byEnvOf(mine), apps, matched: mine[0]!.workload || mine[0]!.app,
+    };
+  }
+
+  // The same variable set to the same thing by everyone is still a fact about this service,
+  // whichever app it turns out to be.
+  const perEnv = new Map<string, Set<string>>();
+  for (const r of rows) {
+    const set = perEnv.get(r.environment) ?? new Set<string>();
+    set.add(r.value!);
+    perEnv.set(r.environment, set);
+  }
+  if ([...perEnv.values()].every((s) => s.size === 1)) {
+    return { how: "unambiguous", byEnv: byEnvOf(rows), apps };
+  }
+  return { how: "ambiguous", byEnv: {}, apps };
+}
+
+/** Last writer per environment — the rows are already scoped to one variable. */
+function byEnvOf(rows: ResolvedEnvVar[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const r of rows) if (r.value !== undefined) out[`${r.environment}@${r.ref}`] = r.value;
+  return out;
 }

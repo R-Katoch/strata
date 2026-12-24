@@ -105,6 +105,15 @@ export interface DeployEnvironment {
 /** One environment variable, as it resolves in one environment. */
 export interface ResolvedEnvVar {
   /**
+   * The workload that receives it.
+   *
+   * Distinct from `app`: one chart often deploys several containers — `alerts` deploys
+   * `watchtower` and `wrench` — and the name a person uses for the service is the workload's,
+   * not the chart's. Matching only on the chart name failed to connect `apps/wrench` in the
+   * code to the deployment that configures it.
+   */
+  workload: string;
+  /**
    * The deploy repo and branch this was read from.
    *
    * Not decoration: gitops keeps `argo-master` and `argo-dev` tens of thousands of commits
@@ -555,7 +564,10 @@ export function extractDeploy(repo: string, ref: string, files: Map<string, stri
   }
   const templatesOf = new Map<string, string[]>();
   for (const p of paths) {
-    const m = /^(.*)\/templates\/[^/]+$/.exec(p);
+    // `.+`, not `[^/]+`: a chart with more than one workload puts each in its own directory
+    // under `templates/`, and matching only direct children skipped those charts entirely —
+    // including every multi-workload service in this estate.
+    const m = /^(.*)\/templates\/.+$/.exec(p);
     if (m && chartDirs.has(m[1]!)) {
       const list = templatesOf.get(m[1]!) ?? [];
       list.push(p);
@@ -599,7 +611,7 @@ export function extractDeploy(repo: string, ref: string, files: Map<string, stri
           }
           for (const e of w.env) {
             facts.resolved.push({
-              repo, ref,
+              repo, ref, workload: w.name,
               environment: env.name, app: app.name, name: e.name, path: p, line: e.line,
               ...(e.value !== undefined ? { value: e.value } : {}),
               ...(e.from ? { from: e.from } : {}),
