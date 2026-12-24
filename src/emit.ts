@@ -459,6 +459,44 @@ If something is genuinely not here, say which branches were searched and when th
 last built. "Not found on master as of yesterday" is a fact; "it does not exist" is a guess.
       `,
     ),
+    skill(
+      "deployment-config",
+      `What a service in ${org} actually runs with — the value behind every environment ` +
+      `variable, per environment. Use when asked what a config value IS in dev or production, ` +
+      `why a service behaves differently between environments, which Kafka topic or database ` +
+      `host a variable carries, or which apps are enabled where.`,
+      `
+# What is this service actually configured with?
+
+Code reads \`process.env.TOPIC_NAME\` and stops there. The deploy repository is the only place
+that says the variable carries \`uat.public.trip_distance_day_wises\` in dev and
+\`prod.public.trip_distance_day_wises\` in production. Without it, every such read is a dead end.
+
+\`\`\`
+strata environments               # every environment, and how many apps each runs
+strata deploy <app>               # one app's variables, side by side across environments
+strata env <VAR_NAME>             # what a variable is set to, wherever it is set
+strata env-diff <envA> <envB>     # which apps are on in one and not the other
+\`\`\`
+
+## Read the branch, not just the environment
+
+A deploy repository usually has a branch per target, and they drift. Every row carries
+\`<environment>@<branch>\` for that reason: \`gcp-production@argo-dev\` is what the dev branch
+BELIEVES production runs, which is not the same fact as \`gcp-production@argo-master\`. When
+they disagree, say so — that disagreement is often the answer.
+
+## What this cannot see
+
+- A value that comes from a mounted secret. The deployment names the variable and where the
+  secret lives; the value itself is in the vault, never in git, and must not be guessed.
+- A variable set by the image's own entrypoint or a base chart outside these repositories.
+- Anything the template computes rather than reads. A \`{{ }}\` that is not a plain value
+  reference is reported unresolved WITH the path it wanted, never filled in.
+
+A variable reported as unresolved is a fact about the deployment, not a failure to look.
+      `,
+    ),
   ];
 
   const dir = join(root, ".claude", "skills");

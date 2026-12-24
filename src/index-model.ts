@@ -1,3 +1,4 @@
+import type { DeployFacts } from "./deploy.js";
 /**
  * How a piece of code touches a column, ordered by how much a change to it hurts.
  *
@@ -131,6 +132,14 @@ export interface Index {
    * branch indexed was a stub, or that the repo is in a language with no extractor.
    */
   empty: Array<{ repo: string; ref: string; why: string }>;
+  /**
+   * What each service is deployed with, per environment — the layer that joins
+   * `process.env.X` in code to the Kafka topic, database host or sibling URL it carries.
+   *
+   * Optional because an organisation may keep no deploy repo, and an index built before this
+   * layer existed is still readable.
+   */
+  deploy?: DeployFacts;
 }
 
 export function emptyIndex(organisation: string, generator?: { tool: string; version: string }): Index {

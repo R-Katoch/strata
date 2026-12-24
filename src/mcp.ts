@@ -5,6 +5,7 @@ import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, ty
 import { endpoints as apiEndpoints, serviceGraph, endpointCallers, didYouMean, lineage, streamGraph, branches, pipelineSummary } from "./query-api.js";
 import { loadTicket, applyTicket, ticketImpact, listTickets } from "./overlay.js";
 import { staleness } from "./index-model.js";
+import { deployOf, envValue, environments, envDiff } from "./query-deploy.js";
 
 /**
  * The MCP server — how an agent uses this the way it already uses a code-graph tool.
@@ -166,6 +167,51 @@ const TOOLS = [
     },
   },
   {
+    name: "strata_deploy",
+    description:
+      "What one service is actually deployed with — every environment variable, side by side " +
+      "across environments, plus its image and the secrets it mounts. Use when asked what a " +
+      "service's configuration IS, or why it behaves differently in production than in dev.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        app: { type: "string", description: "the app name as the deployment calls it" },
+        environment: { type: "string", description: "limit to one environment" },
+      },
+      required: ["app"],
+    },
+  },
+  {
+    name: "strata_env",
+    description:
+      "What an environment variable is SET TO, wherever it is set. The join between code and " +
+      "cluster: code reads process.env.X and stops, and only the deploy repository says X " +
+      "carries a particular Kafka topic, database host or sibling URL in each environment.",
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string", description: "the variable name, e.g. KAFKA_BROKERS" } },
+      required: ["name"],
+    },
+  },
+  {
+    name: "strata_environments",
+    description:
+      "Every environment the deployment describes, which cluster each runs on, and how many " +
+      "apps are enabled in it. Use to learn what environments exist before asking about one.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "strata_env_diff",
+    description:
+      "Which apps are enabled in one environment and not another. The question behind every " +
+      "\"it works in dev\" — answered from the overlay flags a person wrote, not inferred.",
+    inputSchema: {
+      type: "object",
+      properties: { a: { type: "string" }, b: { type: "string" } },
+      required: ["a", "b"],
+    },
+  },
+  {
     name: "strata_streams",
     description:
       "Which services are joined by a Kafka topic — who produces it and who consumes it. Use " +
@@ -267,6 +313,11 @@ function acceptedArgs(name: string): string[] {
  * followed by 120 of them. An agent reading that has no reason to ask for more, and will
  * answer a question about the missing 457 as though they do not exist.
  */
+/** The first `limit` of a list of objects; the caller discloses what it cut. */
+function trimRows<T>(rows: T[], limit: number): T[] {
+  return rows.slice(0, limit);
+}
+
 function trim(rows: string[], limit: number, what: string): string[] {
   if (rows.length <= limit) return rows;
   return [...rows.slice(0, limit),
@@ -417,6 +468,66 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
       }
     }
     return text((lines.join("\n") || `Nothing found for ${args.path}.`) + footer(a));
+  }
+
+  if (name === "strata_deploy" || name === "strata_env"
+    || name === "strata_environments" || name === "strata_env_diff") {
+    const ix = loadIndex(cfg);
+
+    if (name === "strata_environments") {
+      const a = environments(ix);
+      return text((a.result.length
+        ? [`${a.result.length} environment(s):`,
+           ...a.result.map((e) => `  ${e.name}@${e.ref} — runs as ${e.runsAs}` +
+             `${e.cluster ? ` on ${e.cluster}` : ""}, ${e.apps} app(s) on, ${e.disabled} off` +
+             `${e.enabled ? "" : " [this overlay is itself switched OFF]"}`)]
+        : [`No environment is described by any indexed repo.`]).join("\n") + footer(a));
+    }
+
+    if (name === "strata_env_diff") {
+      const a = envDiff(ix, String(args.a ?? ""), String(args.b ?? ""));
+      return text([
+        `${a.result.both} app(s) enabled in both, as ${a.result.ref || "the deploy branch"} sees them.`,
+        ``, `only in ${args.a}:`,
+        ...(a.result.onlyOnA.length ? a.result.onlyOnA.map((x) => `  + ${x}`) : [`  (none)`]),
+        ``, `only in ${args.b}:`,
+        ...(a.result.onlyOnB.length ? a.result.onlyOnB.map((x) => `  + ${x}`) : [`  (none)`]),
+      ].join("\n") + footer(a));
+    }
+
+    if (name === "strata_env") {
+      const a = envValue(ix, String(args.name ?? ""));
+      const body = a.result.length
+        ? [`${args.name} is set in ${a.result.length} place(s):`,
+           ...trim(a.result.map((r) => `  ${r.environment}@${r.ref}  ${r.app}  ` +
+             `${r.value !== undefined ? `= ${r.value}` : `-- ${r.unresolved}`}  (${r.where})`),
+             120, "setting(s)")].join("\n")
+        : `${args.name} is not set by any indexed deployment.`;
+      return text(body + footer(a));
+    }
+
+    const a = deployOf(ix, String(args.app ?? ""),
+      args.environment ? { environment: String(args.environment) } : {});
+    const r = a.result;
+    const lines = [`${r.app} — deployed to ${r.environments.join(", ") || "nothing indexed"}`];
+    if (r.images.length) {
+      lines.push(``, `image:`, ...r.images.map((i) => `  ${i.environment}  ${i.image}`));
+    }
+    lines.push(``, `${r.vars.length} environment variable(s):`);
+    for (const v of trimRows(r.vars, 120)) {
+      const vals = r.environments.map((e) => v.byEnv[e] ?? (v.unresolvedIn.includes(e) ? "?" : "-"));
+      const same = new Set(vals.filter((x) => x !== "-")).size <= 1;
+      lines.push(same
+        ? `  ${v.name} = ${vals.find((x) => x !== "-") ?? "-"}`
+        : `  ${v.name}\n` + r.environments.map((e, i) => `      ${e}  ${vals[i]}`).join("\n"));
+    }
+    if (r.vars.length > 120) lines.push(`  [and ${r.vars.length - 120} more variable(s)]`);
+    if (r.secrets.length) {
+      lines.push(``, `${r.secrets.length} secret(s) mounted as environment:`,
+        ...trim(r.secrets.map((x) => `  ${x.key}  ${x.remote ?? ""}` +
+          `${x.property ? ` . ${x.property}` : ""}`), 60, "secret(s)"));
+    }
+    return text(lines.join("\n") + footer(a));
   }
 
   if (name === "strata_streams" || name === "strata_branches") {

@@ -17,8 +17,15 @@ export interface SymbolGraph {
   builtAt: string;
   nodes: SymbolNode[];
   edges: Edge[];
-  /** Per-language file counts, so a repo that parsed nothing says so instead of looking fine. */
-  coverage: Record<string, { files: number; parsed: number; calls: number }>;
+  /**
+   * Per-language file counts, so a repo that parsed nothing says so instead of looking fine.
+   *
+   * `claimsSymbols` is false for an extension that has no symbol extractor BY DESIGN — a
+   * `.sql` file is read for its tables and declares no functions. Without it, "0/310" reads
+   * as 310 failures when nothing failed, which is the same disclosure bug as a silent cap,
+   * pointed the other way.
+   */
+  coverage: Record<string, { files: number; parsed: number; calls: number; claimsSymbols: boolean }>;
   /** Call sites by how they resolved. Never guessed — see `resolveEdges`. */
   calls: { resolved: number; ambiguous: number; external: number; crossRepo: number };
   /** Routes each service serves. */

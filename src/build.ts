@@ -10,6 +10,7 @@ import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
 import { extractApi, linkCalls, type Endpoint, type Outbound, type Link } from "./api.js";
 import { extractMongo } from "./mongo.js";
+import { extractDeploy, isDeployPath, type DeployFacts } from "./deploy.js";
 import { extractPipeline, type Topic, type Sink, type Source } from "./pipeline.js";
 import { loadCatalog, columnOwners, type Catalog } from "./catalog.js";
 import { redact, findsSecret } from "./redact.js";
@@ -31,7 +32,7 @@ export type { SymbolGraph } from "./graph.js";
  * build costs CPU and a handful of subprocesses, not tokens.
  */
 
-import { PARSEABLE_EXTENSIONS } from "./languages.js";
+import { PARSEABLE_EXTENSIONS, languageOf } from "./languages.js";
 
 /** Kept as this module's name for the set, now sourced from the one language table. */
 export const PARSEABLE = PARSEABLE_EXTENSIONS;
@@ -134,6 +135,9 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
   const sinks: Sink[] = [];
   const sources: Source[] = [];
   const coverage: SymbolGraph["coverage"] = {};
+  const deploy: DeployFacts = { workloads: [], environments: [], resolved: [], gaps: [] };
+  /** repo|ref that produced deployment facts, so it is not then reported as empty. */
+  const deployed = new Set<string>();
   const say = opts.onProgress ?? (() => {});
   const wanted = opts.only?.length ? new Set(opts.only) : null;
 
@@ -156,13 +160,19 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
 
     // One tree per ref, then the union of blobs — each read and parsed exactly once.
     const trees = new Map<string, Awaited<ReturnType<typeof listTree>>>();
+    const rawTrees = new Map<string, Awaited<ReturnType<typeof listTree>>>();
     const blobRefs = new Map<string, Set<string>>();   // blob -> refs containing it
     const blobPath = new Map<string, string>();        // blob -> a path (for evidence)
 
     // Read by SHA, not by ref name — see listTree. The sha is the one `resolveRefs` reported,
     // so what is parsed and what the index claims was parsed cannot drift apart.
     for (const { ref, sha } of found) {
-      const tree = (await listTree(dir, sha)).filter((e) => keep(e.path, cfg, repo.exclude ?? []));
+      const whole = await listTree(dir, sha);
+      // The deploy layer reads what the symbol layer filters OUT — `keep()` admits only
+      // extensions with an extractor, and a deploy repo is entirely YAML. Filtering first
+      // and then asking for the YAML is how gitops indexed as an empty repo.
+      rawTrees.set(ref, whole);
+      const tree = whole.filter((e) => keep(e.path, cfg, repo.exclude ?? []));
       trees.set(ref, tree);
       for (const e of tree) {
         if (!blobRefs.has(e.blob)) { blobRefs.set(e.blob, new Set()); blobPath.set(e.blob, e.path); }
@@ -212,7 +222,9 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
         const ext = extname(path);
         for (const ref of refs) {
           const sym = extractSymbols(repo.name, ref, dir, path, src);
-          const c = coverage[ext] ?? { files: 0, parsed: 0, calls: 0 };
+          const c = coverage[ext] ?? {
+            files: 0, parsed: 0, calls: 0, claimsSymbols: languageOf(path)?.symbols !== "none",
+          };
           c.files++;
           if (sym.parsed) c.parsed++;
           if (sym.calls) c.calls++;
@@ -289,6 +301,35 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
       }
     }
 
+    // The deploy layer needs the WHOLE tree at once: a workload's environment is a template
+    // in one file and its values are in four others, and the join is the fact. It also reads
+    // files the symbol layer excludes — YAML carries no symbols and every byte of it here is
+    // configuration.
+    for (const { ref, sha } of found) {
+      const yaml = (rawTrees.get(ref) ?? []).filter((e) => isDeployPath(e.path)
+        && !isExcluded(e.path, cfg, repo.exclude ?? []));
+      if (!yaml.length) continue;
+      const texts = await readBlobs(dir, yaml.map((e) => e.blob));
+      const files = new Map<string, string>();
+      for (const e of yaml) {
+        const t = texts.get(e.blob);
+        if (t !== undefined && !t.includes("\u0000")) files.set(e.path, t);
+      }
+      const d = extractDeploy(repo.name, ref, files);
+      if (!d.workloads.length && !d.environments.length) continue;
+      deploy.workloads.push(...d.workloads);
+      deploy.environments.push(...d.environments);
+      deploy.resolved.push(...d.resolved);
+      deploy.gaps.push(...d.gaps);
+      for (const g of d.gaps) {
+        ix.gaps.push({
+          repo: repo.name, ref, why: g.why,
+          evidence: { repo: repo.name, path: g.path, line: g.line, text: "" },
+        } satisfies Gap);
+      }
+      deployed.add(`${repo.name}|${ref}`);
+    }
+
     for (const { ref, sha } of found) {
       const rs = opts.checkRemote ? await remoteSha(dir, ref) : "";
       ix.refs.push({
@@ -302,19 +343,31 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
     }
     if (!blobs.length) {
       for (const { ref } of found) {
+        // A deploy repo has no source to parse and is still the most informative repo in the
+        // estate. Calling it empty is the one failure that looks exactly like success.
+        if (deployed.has(`${repo.name}|${ref}`)) continue;
         ix.empty.push({
           repo: repo.name, ref,
           why: `no parseable file on this branch — it may be a stub branch, a language with no ` +
                `extractor, or everything excluded by the patterns`,
         });
       }
-      say(`  ${repo.name}: NOTHING PARSED on ${found.map((f) => f.ref).join(", ")} — ` +
-          `this repo will answer every question with silence`);
+      const quiet = found.filter((f) => !deployed.has(`${repo.name}|${f.ref}`));
+      if (quiet.length) {
+        say(`  ${repo.name}: NOTHING PARSED on ${quiet.map((f) => f.ref).join(", ")} — ` +
+            `this repo will answer every question with silence`);
+      } else {
+        const envs = new Set(deploy.environments.map((e) => e.name));
+        say(`  ${repo.name}: deployment only — ${deploy.workloads.length} workload(s), ` +
+            `${envs.size} environment(s), ${deploy.resolved.length} resolved variable(s)`);
+      }
     } else {
       say(`  ${repo.name}: ${found.length} ref(s), ${blobs.length} unique file(s), ${usages} usage(s)` +
           (missing.length ? ` — missing ref(s): ${missing.join(", ")}` : ""));
     }
   }
+
+  if (deploy.workloads.length || deploy.environments.length) ix.deploy = deploy;
 
   // The schema settles most "which table does this bare column belong to" gaps outright.
   const resolvedGaps = resolveWithCatalog(ix, loadCatalog(cfg));
@@ -530,10 +583,15 @@ function linkUsages(ix: Index, nodes: SymbolNode[], topics: Topic[]): void {
 /** Is this file worth parsing? */
 export function keep(path: string, cfg: GraphConfig, repoExclude: string[]): boolean {
   if (!PARSEABLE.has(extname(path))) return false;
+  return !isExcluded(path, cfg, repoExclude);
+}
+
+/** The configured exclusions alone, without the extension test. */
+export function isExcluded(path: string, cfg: GraphConfig, repoExclude: string[]): boolean {
   for (const ex of [...cfg.patterns.exclude, ...repoExclude]) {
-    if (ex.endsWith("/") ? path.includes(ex) : path.endsWith(ex) || path.includes(`/${ex}`)) return false;
+    if (ex.endsWith("/") ? path.includes(ex) : path.endsWith(ex) || path.includes(`/${ex}`)) return true;
   }
-  return true;
+  return false;
 }
 
 export function indexFile(cfg: GraphConfig): string {

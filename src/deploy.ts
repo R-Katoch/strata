@@ -1,0 +1,640 @@
+import { parse } from "yaml";
+
+/**
+ * The deployment layer: what each service actually runs with.
+ *
+ * Code says `process.env.TDD_TOPIC_NAME`. Only the deploy repo knows that in gcp-dev that
+ * variable carries `uat.public.trip_distance_day_wises`, and in production something else.
+ * Without this layer every such read is a dead end — the graph can see the service reads an
+ * environment variable and nothing more. With it, the variable resolves to a Kafka topic, a
+ * database host or a sibling service's cluster URL, and the stream, lineage and service
+ * questions all join across the gap.
+ *
+ * Helm templates are not YAML — `{{- if .Values.x }}` is not a mapping key — so templates are
+ * READ BY LINE and value files are PARSED. The two are kept apart deliberately: a parser
+ * pointed at a template either throws or, worse, half-succeeds.
+ *
+ * Nothing here guesses. A `{{ .Values.a.b }}` that does not resolve in a given environment is
+ * recorded as unresolved WITH the path it wanted, never dropped and never filled in.
+ */
+
+export interface DeployEnvVar {
+  /** The variable the container sees. */
+  name: string;
+  /** The literal, when the template resolved. */
+  value?: string;
+  /** The values path it referenced, present whether or not it resolved. */
+  from?: string;
+  line: number;
+}
+
+export interface DeploySecretRef {
+  /** The variable the container sees. */
+  key: string;
+  /** Where the secret is kept — a Vault path, an AWS ARN. */
+  remote?: string;
+  /** The field within it. */
+  property?: string;
+  line: number;
+}
+
+export interface DeployWorkload {
+  repo: string;
+  ref: string;
+  /**
+   * The environment whose values rendered this, when one did.
+   *
+   * Absent for a chart read with only its own defaults — which is a different fact, and must
+   * not be reported as if some cluster ran it. The image tag is the reason this matters: the
+   * chart default is nobody's production tag.
+   */
+  environment?: string;
+  /** The overlay app name, which is what a person calls the service. */
+  app?: string;
+  /** The chart directory or manifest file this came from. */
+  path: string;
+  /** Deployment, StatefulSet, CronJob, Job, DaemonSet, ExternalSecret. */
+  kind: string;
+  /** The workload's name, resolved where the template allowed. */
+  name: string;
+  /** The container image, resolved where the template allowed. */
+  image?: string;
+  /** Whole secrets or config maps mounted as the environment. */
+  envFrom: string[];
+  env: DeployEnvVar[];
+  secrets: DeploySecretRef[];
+  /** The ports it listens on, as written in the template. */
+  ports: number[];
+}
+
+export interface DeployApp {
+  /** The app's name in the overlay that enables it. */
+  name: string;
+  /** The chart it deploys, relative to the charts root. */
+  chart: string;
+  namespace?: string;
+  enabled: boolean;
+  /** The value file stem under the environment's config directory. */
+  config?: string;
+}
+
+export interface DeployEnvironment {
+  /** The deploy repo and branch this overlay was read from — see ResolvedEnvVar. */
+  repo: string;
+  ref: string;
+  /** gcp-dev, production — the overlay's own name. */
+  name: string;
+  cluster?: string;
+  namespace?: string;
+  /** The config directory its value files come from. */
+  config?: string;
+  /** Is this overlay itself switched on? */
+  enabled: boolean;
+  /**
+   * The environment the apps believe they are in — `NODE_ENV` and friends.
+   *
+   * Not the same as the overlay name: the `gcp-dev` overlay deploys with `env: dev`, so an
+   * app there sees `dev`. Taking the overlay name reported a value no container ever holds.
+   */
+  runsAs: string;
+  apps: DeployApp[];
+  /** The file the overlay was read from. */
+  path: string;
+}
+
+/** One environment variable, as it resolves in one environment. */
+export interface ResolvedEnvVar {
+  /**
+   * The deploy repo and branch this was read from.
+   *
+   * Not decoration: gitops keeps `argo-master` and `argo-dev` tens of thousands of commits
+   * apart, and each describes every environment. Reading production's values off the dev
+   * branch is a real way to get a confidently wrong answer, so the branch travels with the
+   * fact.
+   */
+  repo: string;
+  ref: string;
+  environment: string;
+  app: string;
+  name: string;
+  value?: string;
+  from?: string;
+  /** Why it did not resolve, when it did not. */
+  unresolved?: string;
+  path: string;
+  line: number;
+}
+
+export interface DeployFacts {
+  workloads: DeployWorkload[];
+  environments: DeployEnvironment[];
+  /** Every environment variable of every enabled app, per environment. */
+  resolved: ResolvedEnvVar[];
+  /** What was read but could not be understood, so the silence is explained. */
+  gaps: Array<{ path: string; why: string; line: number }>;
+}
+
+/** A path that could hold deployment facts. Cheap enough to be generous. */
+export function isDeployPath(path: string): boolean {
+  return /\.(ya?ml)$/i.test(path);
+}
+
+const WORKLOAD_KINDS = new Set([
+  "Deployment", "StatefulSet", "DaemonSet", "CronJob", "Job", "Rollout",
+]);
+
+/** `{{ .Values.a.b.c }}`, `{{ .Values.x | default "y" }}`, `{{ coalesce .Values.a .Values.b }}`. */
+const TEMPLATE = /\{\{-?\s*([^}]+?)\s*-?\}\}/g;
+
+type Values = Record<string, unknown>;
+
+/** Read a value file. A file that is not a mapping is not a value file. */
+function readValues(text: string, path: string, gaps: DeployFacts["gaps"]): Values | undefined {
+  try {
+    // Helm takes the LAST of two duplicate keys; the strict parser refuses the whole file,
+    // which would lose every other value in it. So it is read the way the cluster reads it,
+    // and the duplicate is reported — it is a real defect, and four of them were sitting in
+    // this estate unnoticed.
+    const dup = duplicateKeys(text);
+    for (const d of dup) {
+      gaps.push({
+        path, line: d.line,
+        why: `"${d.key}" is set twice at the same level — Helm keeps the one on line ` +
+          `${d.line}, silently discarding the earlier one on line ${d.first}`,
+      });
+    }
+    const v: unknown = parse(text, { uniqueKeys: false });
+    if (v && typeof v === "object" && !Array.isArray(v)) return v as Values;
+    return undefined;
+  } catch (err) {
+    gaps.push({ path, why: `not read: ${(err as Error).message.split("\n")[0]}`, line: 1 });
+    return undefined;
+  }
+}
+
+/**
+ * Keys set twice at the same nesting level.
+ *
+ * Only top-of-block duplicates are found — enough to catch the real shape of the mistake,
+ * which is a whole stanza pasted in twice, and never a false positive on a key that legally
+ * repeats under different parents.
+ */
+function duplicateKeys(text: string): Array<{ key: string; line: number; first: number }> {
+  const out: Array<{ key: string; line: number; first: number }> = [];
+  /** indent -> key -> the line it was first seen on, within the current parent. */
+  const seen = new Map<number, Map<string, number>>();
+  /** Everything nested deeper than `ind` belongs to a scope that has just ended. */
+  const clearDeeper = (ind: number): void => {
+    for (const d of [...seen.keys()]) if (d >= ind) seen.delete(d);
+  };
+  text.split("\n").forEach((raw, i) => {
+    if (/^\s*#/.test(raw) || !raw.trim()) return;
+    // A sequence item starts a fresh scope: `- name:` repeating down a list is the whole
+    // point of a list, not a duplicate. Missing this reported 3,500 defects that were none.
+    const item = /^( *)-\s*(.*)$/.exec(raw);
+    if (item) {
+      const ind = item[1]!.length;
+      clearDeeper(ind);
+      const inline = /^([\w.\-\/]+):(?:\s|$)/.exec(item[2]!);
+      if (inline) seen.set(ind + 2, new Map([[inline[1]!, i + 1]]));
+      return;
+    }
+    const m = /^( *)([\w.\-\/]+):(?:\s|$)/.exec(raw);
+    if (!m) return;
+    const ind = m[1]!.length;
+    for (const d of [...seen.keys()]) if (d > ind) seen.delete(d);
+    const at = seen.get(ind) ?? new Map<string, number>();
+    const first = at.get(m[2]!);
+    if (first !== undefined) out.push({ key: m[2]!, line: i + 1, first });
+    else at.set(m[2]!, i + 1);
+    seen.set(ind, at);
+  });
+  return out;
+}
+
+/** `a.b.c` against a nested mapping. Returns undefined when any hop is missing. */
+export function dig(values: Values, dotted: string): unknown {
+  let cur: unknown = values;
+  for (const part of dotted.split(".")) {
+    if (!cur || typeof cur !== "object") return undefined;
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return cur;
+}
+
+/** Later files win, nested maps merge — Helm's own rule for a list of value files. */
+export function mergeValues(...layers: Array<Values | undefined>): Values {
+  const out: Values = {};
+  const put = (dst: Values, src: Values): void => {
+    for (const [k, v] of Object.entries(src)) {
+      if (v && typeof v === "object" && !Array.isArray(v)
+        && dst[k] && typeof dst[k] === "object" && !Array.isArray(dst[k])) {
+        put(dst[k] as Values, v as Values);
+      } else {
+        dst[k] = v;
+      }
+    }
+  };
+  for (const l of layers) if (l) put(out, l);
+  return out;
+}
+
+/**
+ * One template expression against a set of values.
+ *
+ * Only the forms that actually appear are handled — a reference, a `default`, a `coalesce`.
+ * Anything else returns the expression unresolved rather than a wrong literal: a deployment
+ * fact invented from a template is exactly the kind of answer this tool must not give.
+ */
+export function resolveExpression(expr: string, values: Values): { value?: string; from?: string } {
+  const refs = [...expr.matchAll(/\.Values\.([\w.]+)/g)].map((m) => m[1]!);
+  const from = refs[0];
+  // `coalesce a b c` and `a | default b` both mean "the first one that has a value".
+  for (const ref of refs) {
+    const v = dig(values, ref);
+    if (v !== undefined && v !== null && v !== "") {
+      return { value: String(v), ...(from ? { from } : {}) };
+    }
+  }
+  // `| default "literal"` and `| default 3000` — the fallback is written into the template.
+  const lit = /\|\s*default\s+("([^"]*)"|'([^']*)'|[\w.-]+)\s*$/.exec(expr);
+  if (lit) {
+    const text = lit[2] ?? lit[3] ?? lit[1]!;
+    if (!text.startsWith(".")) return { value: text, ...(from ? { from } : {}) };
+  }
+  return from ? { from } : {};
+}
+
+/**
+ * A template string with every expression substituted.
+ *
+ * Returns no value when any expression in it failed, because half a connection string or
+ * half an image tag is worse than none — it looks like a value and is not one.
+ */
+export function resolveTemplate(raw: string, values: Values): { value?: string; from?: string } {
+  let from: string | undefined;
+  let failed = false;
+  const out = raw.replace(TEMPLATE, (_m, expr: string) => {
+    const r = resolveExpression(expr, values);
+    from ??= r.from;
+    if (r.value === undefined) { failed = true; return ""; }
+    return r.value;
+  });
+  if (failed) return from ? { from } : {};
+  return { value: out, ...(from ? { from } : {}) };
+}
+
+/** How deep a line is indented, in spaces. Tabs are not legal YAML indentation. */
+function indentOf(line: string): number {
+  return line.length - line.replace(/^ +/, "").length;
+}
+
+function unquote(s: string): string {
+  return s.trim().replace(/^["']|["']$/g, "");
+}
+
+/**
+ * The workloads a Helm template declares, read line by line.
+ *
+ * A template is scanned, not parsed: the control flow (`{{- if }}`, `{{- range }}`) is not
+ * YAML, and the indentation inside a `nindent` block is produced at render time. What IS
+ * reliable is the shape of the keys — `kind:`, `- name:` / `value:` pairs under `env:`,
+ * `secretRef:` under `envFrom:` — and that is what this reads.
+ */
+export function readTemplate(
+  repo: string, ref: string, path: string, text: string, values: Values,
+): DeployWorkload[] {
+  const lines = text.split("\n");
+  const out: DeployWorkload[] = [];
+  let cur: DeployWorkload | undefined;
+  /** Which list we are inside: the container's `env`, its `envFrom`, or a secret's `data`. */
+  let section: "" | "env" | "envFrom" | "secretData" = "";
+  let sectionIndent = -1;
+  let pendingEnv: DeployEnvVar | undefined;
+  let pendingSecret: DeploySecretRef | undefined;
+
+  const flush = (): void => {
+    if (pendingEnv && cur) cur.env.push(pendingEnv);
+    pendingEnv = undefined;
+    if (pendingSecret && cur) cur.secrets.push(pendingSecret);
+    pendingSecret = undefined;
+  };
+
+  lines.forEach((raw, i) => {
+    const line = i + 1;
+    const t = raw.trim();
+    if (!t || t.startsWith("#")) return;
+    const ind = indentOf(raw);
+
+    // A new `kind:` starts a new object, whatever document it is in.
+    const kind = /^kind:\s*(\w+)/.exec(t);
+    if (kind) {
+      flush();
+      section = "";
+      const k = kind[1]!;
+      cur = WORKLOAD_KINDS.has(k) || k === "ExternalSecret" || k === "Secret"
+        ? { repo, ref, path, kind: k, name: "", envFrom: [], env: [], secrets: [], ports: [] }
+        : undefined;
+      if (cur) out.push(cur);
+      return;
+    }
+    if (!cur) return;
+
+    if (!cur.name) {
+      const name = /^name:\s*(.+)$/.exec(t);
+      if (name && ind <= 2) {
+        const r = resolveTemplate(unquote(name[1]!), values);
+        cur.name = r.value ?? unquote(name[1]!);
+      }
+    }
+
+    const image = /^image:\s*(.+)$/.exec(t);
+    if (image) {
+      const r = resolveTemplate(unquote(image[1]!), values);
+      if (r.value) cur.image = r.value;
+    }
+
+    const port = /^(?:containerPort|port):\s*(\d+)\s*$/.exec(t);
+    if (port) cur.ports.push(Number(port[1]));
+
+    if (/^env:\s*$/.test(t)) { flush(); section = "env"; sectionIndent = ind; return; }
+    if (/^envFrom:\s*$/.test(t)) { flush(); section = "envFrom"; sectionIndent = ind; return; }
+    if (/^data:\s*$/.test(t) && cur.kind !== "Deployment") {
+      flush(); section = "secretData"; sectionIndent = ind; return;
+    }
+    // Leaving the list ends the section — otherwise a `name:` three keys later is read as
+    // another variable and the workload acquires environment it does not have.
+    if (section && ind <= sectionIndent && !t.startsWith("-") && !t.startsWith("{{")) {
+      flush(); section = "";
+    }
+
+    if (section === "env") {
+      const n = /^-\s*name:\s*(.+)$/.exec(t);
+      if (n) { flush(); pendingEnv = { name: unquote(n[1]!), line }; return; }
+      const v = /^value:\s*(.*)$/.exec(t);
+      if (v && pendingEnv) {
+        const r = resolveTemplate(unquote(v[1]!), values);
+        if (r.value !== undefined) pendingEnv.value = r.value;
+        if (r.from) pendingEnv.from = r.from;
+        return;
+      }
+      if (/^(?:secretKeyRef|configMapKeyRef):/.test(t) && pendingEnv) pendingEnv.from ??= "secret";
+      return;
+    }
+
+    if (section === "envFrom") {
+      const n = /^name:\s*(.+)$/.exec(t);
+      if (n) {
+        const r = resolveTemplate(unquote(n[1]!), values);
+        cur.envFrom.push(r.value ?? unquote(n[1]!));
+      }
+      return;
+    }
+
+    if (section === "secretData") {
+      const k = /^-\s*secretKey:\s*(.+)$/.exec(t);
+      if (k) { flush(); pendingSecret = { key: unquote(k[1]!), line }; return; }
+      const key = /^key:\s*(.+)$/.exec(t);
+      if (key && pendingSecret) {
+        const r = resolveTemplate(unquote(key[1]!), values);
+        pendingSecret.remote = r.value ?? unquote(key[1]!);
+        return;
+      }
+      const prop = /^property:\s*(.+)$/.exec(t);
+      if (prop && pendingSecret) { pendingSecret.property = unquote(prop[1]!); return; }
+    }
+  });
+  flush();
+  return out.filter((w) => w.name || w.env.length || w.secrets.length);
+}
+
+/** An overlay file listing the apps an environment runs. */
+function readOverlay(path: string, text: string, gaps: DeployFacts["gaps"]): DeployApp[] | undefined {
+  const v = readValues(text, path, gaps);
+  const apps = v?.["apps"];
+  if (!Array.isArray(apps)) return undefined;
+  const out: DeployApp[] = [];
+  for (const a of apps) {
+    if (!a || typeof a !== "object") continue;
+    const r = a as Record<string, unknown>;
+    if (typeof r["name"] !== "string") continue;
+    out.push({
+      name: r["name"],
+      chart: typeof r["chart"] === "string" ? r["chart"] : r["name"],
+      enabled: r["enabled"] !== false,
+      ...(typeof r["namespace"] === "string" ? { namespace: r["namespace"] } : {}),
+      ...(typeof r["config"] === "string" ? { config: r["config"] } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * The chain of value files an ArgoCD Application declares for its apps.
+ *
+ * Read from the repo's own `valueFiles:` list rather than assumed, so the merge order is the
+ * one the cluster actually uses. The entries carry `{{ }}` placeholders for the environment
+ * and the app; they are kept as a pattern and filled per app below.
+ */
+export function readValueFileChain(text: string): ValueFileRef[] {
+  const lines = text.split("\n");
+  const start = lines.findIndex((l) => /^\s*valueFiles:\s*$/.test(l));
+  if (start < 0) return [];
+  const out: ValueFileRef[] = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    const m = /^\s*-\s*(.+)$/.exec(lines[i]!);
+    if (!m) break;
+    const raw = m[1]!.trim();
+    // `$values/` names ArgoCD's second source — the repository root. Without the prefix the
+    // path is relative to the CHART. Treating both the same looked for the shared
+    // `configs/base/common.yaml` inside every chart directory, where it never is, so every
+    // value that only base sets came back unresolved.
+    out.push(raw.startsWith("$values/")
+      ? { path: raw.slice("$values/".length), root: "repo" }
+      : { path: raw, root: "chart" });
+  }
+  return out;
+}
+
+/** One entry of an ArgoCD `valueFiles:` list, and what its path is relative to. */
+export interface ValueFileRef {
+  path: string;
+  root: "repo" | "chart";
+}
+
+/** The marker a filled chain uses for a placeholder it could not resolve. */
+const UNFILLED = "\u0001";
+
+/** Fill `{{ $.Values.project.config }}` / `{{ $app.config }}` in a value-file pattern. */
+export function fillChain(
+  pattern: string, env: { name: string; config?: string }, app: DeployApp,
+): string | undefined {
+  const filled = pattern.replace(TEMPLATE, (_m, expr: string) => {
+    const e = String(expr);
+    if (/\$app\.config/.test(e)) return app.config ?? app.name;
+    if (/\$app\.chart/.test(e)) return app.chart;
+    if (/\$app\.name/.test(e)) return app.name;
+    if (/project\.config/.test(e)) return env.config ?? env.name;
+    if (/project\.(name|env)/.test(e)) return env.name;
+    return UNFILLED;
+  });
+  return filled.includes(UNFILLED) ? undefined : filled;
+}
+
+/**
+ * Everything the deploy repo knows, from its whole tree at once.
+ *
+ * Deliberately not per-file: a workload's environment is a template in one file and its
+ * values are in four others, and the join IS the fact. A per-file pass can only report that
+ * a template mentions `.Values.kafka.topics.x`, which is not an answer to anything.
+ */
+export function extractDeploy(repo: string, ref: string, files: Map<string, string>): DeployFacts {
+  const facts: DeployFacts = { workloads: [], environments: [], resolved: [], gaps: [] };
+  const paths = [...files.keys()];
+
+  // 1. Environments. An overlay file lists the apps; the app-of-apps values file, when there
+  //    is one, says which overlays are switched on and what config directory each reads.
+  const overlayMeta = new Map<string, {
+    cluster?: string; namespace?: string; config?: string; env?: string; enabled: boolean;
+  }>();
+  for (const p of paths) {
+    if (!/values\.ya?ml$/.test(p)) continue;
+    const v = readValues(files.get(p)!, p, facts.gaps);
+    const list = v?.["overlays"];
+    if (!Array.isArray(list)) continue;
+    for (const o of list) {
+      if (!o || typeof o !== "object") continue;
+      const r = o as Record<string, unknown>;
+      if (typeof r["name"] !== "string") continue;
+      overlayMeta.set(r["name"], {
+        enabled: r["enabled"] !== false,
+        ...(typeof r["cluster"] === "string" ? { cluster: r["cluster"] } : {}),
+        ...(typeof r["namespace"] === "string" ? { namespace: r["namespace"] } : {}),
+        ...(typeof r["config"] === "string" ? { config: r["config"] } : {}),
+        ...(typeof r["env"] === "string" ? { env: r["env"] } : {}),
+      });
+    }
+  }
+
+  for (const p of paths) {
+    const m = /(?:^|\/)overlays\/([^/]+)\/services\.ya?ml$/.exec(p);
+    if (!m) continue;
+    const apps = readOverlay(p, files.get(p)!, facts.gaps);
+    if (!apps) continue;
+    const name = m[1]!;
+    const meta = overlayMeta.get(name);
+    facts.environments.push({
+      repo, ref, name, apps, path: p, enabled: meta?.enabled ?? true,
+      ...(meta?.cluster ? { cluster: meta.cluster } : {}),
+      ...(meta?.namespace ? { namespace: meta.namespace } : {}),
+      config: meta?.config ?? name,
+      runsAs: meta?.env ?? name,
+    });
+  }
+
+  // 2. The value-file chain, from the Application template that declares it.
+  let chain: ValueFileRef[] = [];
+  for (const p of paths) {
+    const text = files.get(p)!;
+    if (!/kind:\s*Application\b/.test(text)) continue;
+    const c = readValueFileChain(text);
+    if (c.length > chain.length) chain = c;
+  }
+  if (!chain.length) chain = [{ path: "values.yaml", root: "chart" }];
+
+  // 3. Charts. A directory holding `Chart.yaml` is one; its templates are the workloads.
+  const chartDirs = new Set<string>();
+  for (const p of paths) {
+    const m = /^(.*)\/Chart\.ya?ml$/.exec(p);
+    if (m) chartDirs.add(m[1]!);
+  }
+  const chartValues = new Map<string, Values>();
+  for (const dir of chartDirs) {
+    const vf = files.get(`${dir}/values.yaml`) ?? files.get(`${dir}/values.yml`);
+    if (vf) chartValues.set(dir, readValues(vf, `${dir}/values.yaml`, facts.gaps) ?? {});
+  }
+  const templatesOf = new Map<string, string[]>();
+  for (const p of paths) {
+    const m = /^(.*)\/templates\/[^/]+$/.exec(p);
+    if (m && chartDirs.has(m[1]!)) {
+      const list = templatesOf.get(m[1]!) ?? [];
+      list.push(p);
+      templatesOf.set(m[1]!, list);
+    }
+  }
+
+  // 4. Every environment times every app it enables, resolved through that environment's chain.
+  const seen = new Set<string>();
+  for (const env of facts.environments) {
+    for (const app of env.apps) {
+      if (!app.enabled) continue;
+      const dir = [...chartDirs].find((d) => d.endsWith(`/${app.chart}`) || d === app.chart);
+      if (!dir) {
+        facts.gaps.push({
+          path: env.path, line: 1,
+          why: `${env.name}/${app.name}: no chart directory matches "${app.chart}" — ` +
+            `the app is enabled but nothing here says what it runs`,
+        });
+        continue;
+      }
+      const layers: Array<Values | undefined> = [];
+      for (const entry of chain) {
+        const filled = entry.path.includes("{{") ? fillChain(entry.path, env, app) : entry.path;
+        if (!filled) continue;
+        const file = entry.root === "chart" ? `${dir}/${filled}` : filled;
+        const text = files.get(file);
+        if (text === undefined) continue;
+        layers.push(readValues(text, file, facts.gaps));
+      }
+      // ArgoCD passes these two straight in, not through a file.
+      layers.push({ env: env.runsAs, project: { name: env.name } });
+      const values = mergeValues(...layers);
+
+      for (const p of templatesOf.get(dir) ?? []) {
+        for (const w of readTemplate(repo, ref, p, files.get(p)!, values)) {
+          const key = `${env.name}|${app.name}|${w.kind}|${w.name}|${p}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            facts.workloads.push({ ...w, environment: env.name, app: app.name });
+          }
+          for (const e of w.env) {
+            facts.resolved.push({
+              repo, ref,
+              environment: env.name, app: app.name, name: e.name, path: p, line: e.line,
+              ...(e.value !== undefined ? { value: e.value } : {}),
+              ...(e.from ? { from: e.from } : {}),
+              ...(e.value === undefined
+                ? {
+                  unresolved: e.from
+                    ? `.Values.${e.from} is not set in ${env.name}`
+                    : "the template is not a plain value reference",
+                }
+                : {}),
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // 5. Charts nothing enables are still read, so a workload is never invisible just because
+  //    no overlay mentions it. Their values are the chart's own defaults.
+  for (const dir of chartDirs) {
+    const values = chartValues.get(dir) ?? {};
+    for (const p of templatesOf.get(dir) ?? []) {
+      for (const w of readTemplate(repo, ref, p, files.get(p)!, values)) {
+        if (facts.workloads.some((x) => x.path === p && x.name === w.name && x.kind === w.kind)) {
+          continue;
+        }
+        facts.workloads.push(w);
+      }
+    }
+  }
+
+  // The same value file is read once per environment that uses it, so a defect in it is
+  // found several times. It is one defect.
+  const byKey = new Map<string, DeployFacts["gaps"][number]>();
+  for (const g of facts.gaps) byKey.set(`${g.path}|${g.line}|${g.why}`, g);
+  facts.gaps = [...byKey.values()];
+  return facts;
+}

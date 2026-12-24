@@ -8,6 +8,7 @@ import { buildAll, saveIndex, saveGraph, loadIndex, loadGraph, strataVersion } f
 import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
 import { staleness, type Index } from "./index-model.js";
 import { serve } from "./mcp.js";
+import { deployOf, envValue, environments, envDiff } from "./query-deploy.js";
 import { runInit, loadState } from "./init.js";
 import {
   findWorktrees, buildTicket, applyTicket, ticketImpact,
@@ -59,6 +60,12 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     strata touches <table[.col]>      which FUNCTIONS touch a column, not just which services
     strata lineage <table>            how data reaches a table — source, topic, consumer, sink
     strata pipeline                   every Kafka topic and warehouse sink found
+
+  Deployment — what each service actually runs with
+    strata environments               every environment, and how many apps each runs
+    strata deploy <app> [--env E]     one app's variables, side by side across environments
+    strata env <VAR_NAME>             what a variable is set to, wherever it is set
+    strata env-diff <envA> <envB>     which apps are on in one environment and not the other
 
   In-flight work
     strata ticket <id> [--worktree <path>]   build this ticket's version of the graph
@@ -505,8 +512,12 @@ async function main(): Promise<number> {
     if (!flag(argv, "no-symbols")) {
       saveGraph(cfg, graph);
       const cov = Object.entries(graph.coverage)
-        .sort((a, b) => b[1].files - a[1].files).slice(0, 4)
-        .map(([ext, c]) => `${ext} ${c.parsed}/${c.files}`).join(", ");
+        .sort((a, b) => b[1].files - a[1].files).slice(0, 5)
+        // An extension with no symbol extractor is not a failure to parse — saying "0/310"
+        // for SQL reads as 310 unread files when every one of them was read for its tables.
+        .map(([ext, c]) => c.claimsSymbols
+          ? `${ext} ${c.parsed}/${c.files}`
+          : `${ext} ${c.files} read for data only`).join(", ");
       const c = graph.calls;
       console.error(`${graph.nodes.length} symbols · ${graph.edges.length} edges · parsed ${cov}`);
       console.error(`calls: ${c.resolved} resolved (${c.crossRepo} across repos), ` +
@@ -1005,6 +1016,78 @@ async function main(): Promise<number> {
          ...a.result.map((e) => `  ${e.from} ~> ${e.to}   ${e.transport} ${e.topic}\n` +
            `      produced ${e.producedAt}\n      consumed ${e.consumedAt}`)]
       : [`no topic is both produced and consumed by indexed services.`], json);
+    return 0;
+  }
+
+  if (cmd === "deploy" || cmd === "env" || cmd === "environments" || cmd === "env-diff") {
+    if (cmd === "environments") {
+      const a = environments(ix);
+      show(a, a.result.length
+        ? [`${a.result.length} environment(s):`, ``,
+           ...a.result.map((e) => `  ${`${e.name}@${e.ref}`.padEnd(30)} runs as ${e.runsAs.padEnd(12)}` +
+             `${e.cluster ? ` on ${e.cluster.padEnd(16)}` : ""}` +
+             `${e.apps} app(s) on, ${e.disabled} off` +
+             `${e.enabled ? "" : "   [this overlay is itself switched OFF]"}`)]
+        : [`No environment is described by any indexed repo.`], json);
+      return 0;
+    }
+
+    if (cmd === "env-diff") {
+      if (!requireArg(argv, "env-diff", "environment") || !argv[2]) {
+        console.error(`usage: strata env-diff <environmentA> <environmentB>`);
+        return 2;
+      }
+      const a = envDiff(ix, argv[1]!, argv[2]);
+      show(a, [
+        `${a.result.both} app(s) enabled in both, as ${a.result.ref || "the deploy branch"} sees them.`,
+        ``,
+        `only in ${argv[1]}:`,
+        ...(a.result.onlyOnA.length ? a.result.onlyOnA.map((x) => `  + ${x}`) : [`  (none)`]),
+        ``,
+        `only in ${argv[2]}:`,
+        ...(a.result.onlyOnB.length ? a.result.onlyOnB.map((x) => `  + ${x}`) : [`  (none)`]),
+      ], json);
+      return 0;
+    }
+
+    if (cmd === "env") {
+      if (!requireArg(argv, "env", "variable")) return 2;
+      const a = envValue(ix, argv[1]!);
+      show(a, a.result.length
+        ? [`${argv[1]} is set in ${a.result.length} place(s):`, ``,
+           ...cut(a.result.map((r) => `  ${`${r.environment}@${r.ref}`.padEnd(30)} ${r.app.padEnd(28)} ` +
+             `${r.value !== undefined ? `= ${r.value}` : `-- ${r.unresolved}`}`), limit, "setting(s)")]
+        : [`${argv[1]} is not set by any indexed deployment.`], json);
+      return 0;
+    }
+
+    if (!requireArg(argv, "deploy", "app")) return 2;
+    const a = deployOf(ix, argv[1]!, arg(argv, "env") ? { environment: arg(argv, "env")! } : {});
+    const r = a.result;
+    const envs = r.environments;
+    show(a, r.vars.length || r.secrets.length
+      ? [
+        `${r.app} — deployed to ${envs.length ? envs.join(", ") : "nothing indexed"}`,
+        ...(r.images.length
+          ? [``, `image:`, ...r.images.map((i) => `  ${i.environment.padEnd(16)} ${i.image}`)]
+          : []),
+        ``,
+        `${r.vars.length} environment variable(s):`,
+        // One row per variable with a column per environment, because the question is almost
+        // always "is this the same in production" and a per-environment list cannot answer it.
+        ...cut(r.vars.map((v) => {
+          const vals = envs.map((e) => v.byEnv[e] ?? (v.unresolvedIn.includes(e) ? "?" : "-"));
+          const same = new Set(vals.filter((x) => x !== "-")).size <= 1;
+          return `  ${v.name.padEnd(30)} ${same ? `= ${vals.find((x) => x !== "-") ?? "-"}` : ""}` +
+            (same ? "" : envs.map((e, i) => `\n      ${e.padEnd(16)} ${vals[i]}`).join(""));
+        }), limit, "variable(s)"),
+        ...(r.secrets.length
+          ? [``, `${r.secrets.length} secret(s) mounted as environment:`,
+             ...cut(r.secrets.map((x) => `  ${x.key.padEnd(30)} ${x.remote ?? ""}` +
+               `${x.property ? ` . ${x.property}` : ""}`), limit, "secret(s)")]
+          : []),
+      ]
+      : [`Nothing indexed deploys an app named "${argv[1]}".`], json);
     return 0;
   }
 
