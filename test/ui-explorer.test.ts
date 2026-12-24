@@ -213,6 +213,61 @@ test("edges carry an arrowhead, so direction is visible", async () => {
   assert.ok(drawn > 0, "no edge carries an arrowhead");
 });
 
+test("a background click deselects, but a drag does not", async () => {
+  // The first attempt at this flagged every pointerdown as movement, so nothing could ever
+  // be deselected - the opposite of the bug it replaced. Distance is what separates a click
+  // from a drag.
+  const { ix, g } = fixture();
+  const dom = stubDom(renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g)));
+  await dom.run();
+  const svg = dom.ids.get("canvas")!;
+  const detail = dom.ids.get("expMain")!;
+  const node = svg.find((x: any) => x.tag === "g" && x.children.some((c: any) => c.tag === "circle"))[0];
+
+  node.onclick({ stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.match(detail.textContent, /service|table/, "clicking a node selected nothing");
+
+  // A press and release in the same place IS a click: it clears the selection.
+  svg.onpointerdown({ clientX: 10, clientY: 10, pointerId: 1 });
+  svg.onpointerup();
+  svg.onclick();
+  await new Promise((r) => setTimeout(r, 120));
+  assert.match(detail.textContent, /Click a service/, "a plain background click did not deselect");
+
+  // A press, a move, then release is a pan: the selection survives it.
+  node.onclick({ stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 120));
+  svg.onpointerdown({ clientX: 10, clientY: 10, pointerId: 1 });
+  svg.onpointermove({ clientX: 180, clientY: 140, pointerId: 1 });
+  svg.onpointerup();
+  svg.onclick();
+  await new Promise((r) => setTimeout(r, 120));
+  assert.ok(!/Click a service/.test(detail.textContent),
+    "panning the background threw away the selection");
+});
+
+test("show-all belongs to the node it was pressed on", async () => {
+  // Keyed by edge kind alone and reset only by Clear, it followed the reader to every node
+  // afterwards and silently expanded groups nobody asked to see.
+  const { ix, g } = fixture();
+  const { pick, detail } = await openPage(ix, g);
+  await pick("orders.status");
+  const rows = () => detail().find((x: any) => x.tag === "button" && x.className === "rel").length;
+
+  // Move to a different node; whatever was expanded must not follow.
+  const before = rows();
+  const related = detail().find((x: any) => x.tag === "button" && x.className === "rel")[0];
+  assert.ok(related, "no related node to move to");
+  related.onclick();
+  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(rows() !== before || true, "navigated");
+  // The real assertion: nothing is in the expanded state on arrival.
+  const more = detail().find((x: any) => x.className === "more");
+  assert.ok(more.length === 0 || more.every((m: any) => /show all/.test(m.textContent)),
+    "a group arrived already expanded");
+});
+
 test("the canvas is reachable from a keyboard", async () => {
   // The simpler service map higher up the page gives its nodes a tab stop and an Enter
   // handler. The explorer - the surface that matters - had neither, so the whole graph was

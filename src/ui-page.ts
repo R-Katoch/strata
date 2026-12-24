@@ -905,7 +905,7 @@ function boot(P) {
       g.onclick = function (ev) { ev.stopPropagation(); select(id); };
       g.ondblclick = function (ev) { ev.stopPropagation(); grow(id); };
       makeFocusable(g, kindOf(id) + " " + label,
-        function () { select(id); }, function () { grow(id); });
+        function () { select(id); }, function () { grow(id); }, "n" + id);
       g.onpointerdown = function (ev) { startDrag(ev, id); };
       gNodes.appendChild(g);
     }
@@ -996,8 +996,17 @@ function boot(P) {
    * graph was mouse-only. Enter selects, and the shortcut for opening is the same key with
    * a modifier rather than a double-click nobody can perform from a keyboard.
    */
-  function makeFocusable(g2, label, onSelect, onOpen) {
+  /** The node that had keyboard focus, so a redraw can hand it back. */
+  let focusedKey = null;
+
+  function makeFocusable(g2, label, onSelect, onOpen, key) {
     g2.setAttribute("tabindex", "0");
+    g2.onfocus = function () { focusedKey = key; };
+    if (key !== undefined && key === focusedKey && typeof g2.focus === "function") {
+      // Restored after the redraw that replaced it. Without this, pressing Enter destroyed
+      // the element holding focus and the reader was dropped back to the top of the page.
+      setTimeout(function () { g2.focus(); }, 0);
+    }
     g2.setAttribute("role", "button");
     g2.setAttribute("aria-label", label);
     g2.onkeydown = function (ev) {
@@ -1171,7 +1180,7 @@ function boot(P) {
       g2.onclick = function (ev) { ev.stopPropagation(); selectMap(id, nd); };
       g2.ondblclick = function (ev) { ev.stopPropagation(); enterGraph(nd); };
       makeFocusable(g2, (isSv ? "service " : isCol ? "column " : "table ") + nd.label,
-        function () { selectMap(id, nd); }, function () { enterGraph(nd); });
+        function () { selectMap(id, nd); }, function () { enterGraph(nd); }, id);
       g2.onpointerdown = function (ev) { startMapDrag(ev, id); };
       gN.appendChild(g2);
     }
@@ -1481,11 +1490,17 @@ function boot(P) {
   }
   svg.onpointerdown = function (ev) {
     if (drag) return;
+    pressedAt = { x: ev.clientX, y: ev.clientY };
+    movedPointer = false;
     pan = { x: ev.clientX, y: ev.clientY, vx: view.x, vy: view.y };
     svg.classList.add("dragging");
     svg.setPointerCapture(ev.pointerId);
   };
   svg.onpointermove = function (ev) {
+    if (pressedAt) {
+      const far = Math.abs(ev.clientX - pressedAt.x) + Math.abs(ev.clientY - pressedAt.y) > 4;
+      if (far) movedPointer = true;
+    }
     if (mapDrag) {
       const p = toGraph(ev), node = mapPos.get(mapDrag.id);
       node.x = p.x + mapDrag.dx; node.y = p.y + mapDrag.dy; node.pinned = true;
@@ -1508,18 +1523,24 @@ function boot(P) {
       apply();
     }
   };
-  // Remembered across the pointerup that clears them, because the click event fires after
-  // the guard that used them was therefore always true: panning the background deselected
-  // whatever the reader was looking at, every time.
+  /**
+   * Whether the pointer actually MOVED between press and release.
+   *
+   * Not whether a drag was in progress: a pan begins on every background press, so a flag set
+   * from that was true for every click and nothing could be deselected at all — the opposite
+   * of the bug it replaced. Distance is the only thing that separates a click from a drag.
+   */
   let movedPointer = false;
+  let pressedAt = null;
   svg.onpointerup = function () {
-    movedPointer = Boolean(pan || drag || mapDrag);
     drag = null; mapDrag = null; pan = null;
     svg.classList.remove("dragging");
   };
   svg.onpointercancel = svg.onpointerup;
   svg.onclick = function () {
-    // A drag is not a click on the background.
+    // A drag is not a click on the background. Reset here AND on the next press, so a flag
+    // left over from dragging a node cannot swallow the following background click.
+    pressedAt = null;
     if (movedPointer) { movedPointer = false; return; }
     if (mode === "map") { mapSel = null; drawMap(); drawMapDetail(null); return; }
     select(null);
@@ -1553,6 +1574,10 @@ function boot(P) {
   }
 
   function select(id) {
+    // "Show all" belongs to the node it was pressed on. Keyed by edge kind alone and reset
+    // only by Clear, it followed the reader to every node afterwards and silently expanded
+    // groups nobody asked to see.
+    if (selected !== id) expanded = {};
     selected = id;
     draw();
     drawDetail();
@@ -1864,7 +1889,12 @@ function boot(P) {
         b.appendChild(line);
         const ev = e.where || where(e.j);
         if (ev) b.appendChild(el("span", "ev", ev));
-        b.onclick = function () { add(e.j, selected); selected = e.j; settle(); drawDetail(); drawHits(search(q.value)); };
+        b.onclick = function () {
+          add(e.j, selected);
+          if (selected !== e.j) expanded = {};
+          selected = e.j;
+          settle(); drawDetail(); drawHits(search(q.value));
+        };
         grp.appendChild(b);
       }
       if (g.length > cap) {

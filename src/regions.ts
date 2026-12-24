@@ -110,11 +110,14 @@ export function findRegions(
   for (const r of regions) {
     const same = kept.find((k) => {
       if (k.repo !== r.repo || k.label !== r.label) return false;
-      // Compared by NAME, not by node index. The same part indexed on two branches has two
-      // different sets of indices and would never overlap, so every region appeared twice.
-      const mine = new Set(r.members.map(labelOf));
+      // Compared by FILE AND NAME, not by node index and not by bare name. Node indices
+      // differ per branch so the same part never matched itself; a bare name like `get` or
+      // `handle` is shared by hundreds of unrelated symbols, so two different regions could
+      // be mistaken for one and the second silently dropped.
+      const where = (i: number) => `${fileOf(i)}:${labelOf(i)}`;
+      const mine = new Set(r.members.map(where));
       let shared = 0;
-      for (const m of k.members) if (mine.has(labelOf(m))) shared++;
+      for (const m of k.members) if (mine.has(where(m))) shared++;
       return shared >= Math.min(k.members.length, r.members.length) * 0.5;
     });
     if (same) continue;
@@ -180,6 +183,11 @@ function nameRegion(
    * the one that CALLS the most, not the one most called: the most-called member of any
    * group is a utility (`isEmpty`, `warn`), which says nothing about what the group does.
    */
+  // A SPECIFIC shared directory, even a weak one, beats an arbitrary member name: it is a
+  // fact about where the group lives. Only the structural words everyone has — `src`, `lib`,
+  // `components` — are worse than nothing, and those are what the hub name replaces.
+  if (fallbackDir && !generic.test(fallbackDir)) return pretty(fallbackDir);
+
   let hub = members[0] ?? -1;
   for (const m of members) if (degree(m) > degree(hub)) hub = m;
   const name = hub >= 0 ? labelOf(hub) : "";

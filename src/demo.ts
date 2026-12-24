@@ -83,6 +83,44 @@ export async function reserve(sku: string, qty: number) {
 }
 `,
     },
+    {
+      path: "src/pricing.ts",
+      body: `import { pool } from "./db";
+
+/**
+ * A small cluster of functions that call each other, so the sample estate has a REGION —
+ * a part of the system that talks to itself more than to anything else.
+ */
+export async function quote(sku: string, qty: number) {
+  const base = await basePrice(sku);
+  const surcharge = await zoneSurcharge(sku);
+  return applyRounding(withTax(base * qty + surcharge));
+}
+
+export async function basePrice(sku: string) {
+  const { rows } = await pool.query("SELECT list_price FROM prices WHERE sku = $1", [sku]);
+  return Number(rows[0]?.list_price ?? 0);
+}
+
+export async function zoneSurcharge(sku: string) {
+  const { rows } = await pool.query(
+    "SELECT surcharge FROM price_zones WHERE sku = $1 AND active = true", [sku]);
+  return Number(rows[0]?.surcharge ?? 0);
+}
+
+export function withTax(amount: number) {
+  return applyRounding(amount * 1.18);
+}
+
+export function applyRounding(amount: number) {
+  return Math.round(amount * 100) / 100;
+}
+
+export async function quoteMany(skus: string[]) {
+  return Promise.all(skus.map((s) => quote(s, 1)));
+}
+`,
+    },
     { path: "src/db.ts", body: `import { Pool } from "pg";\nexport const pool = new Pool({ connectionString: process.env.DATABASE_URL });\n` },
     { path: "package.json", body: `{ "name": "checkout-api", "version": "1.0.0" }\n` },
   ],

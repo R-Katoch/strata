@@ -95,7 +95,7 @@ export function routeOf(value: string): string | null {
     return m2?.[1] ? cut(m2[1]) : null;
   }
   if (v.startsWith("/")) return cut(v);
-  const m = /^https?:\/\/[^/\s]+(\/[^\s?#]*)/.exec(v);
+  const m = /^https?:\/\/[^/\s]+(\/[^\s?#]*)/i.exec(v);
   return m?.[1] ? cut(m[1]) : null;
 }
 
