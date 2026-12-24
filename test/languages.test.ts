@@ -97,3 +97,21 @@ test("every question-shaped command is reachable from a skill", () => {
   assert.deepEqual(missing, [],
     `these answer questions but no generated skill mentions them, so an agent will not use them: ${missing.join(", ")}`);
 });
+
+test("no command prints a shortened list without saying so", () => {
+  // `strata endpoints` printed "4021 endpoint(s):" and then forty of them, with nothing to
+  // say the rest existed. A reader greps that output, finds nothing, and concludes the
+  // estate has no such route. Every cap goes through `capped` or `cut`, which disclose.
+  const cli = readFileSync(join(import.meta.dirname, "..", "src", "cli.ts"), "utf8");
+  const offenders: string[] = [];
+  cli.split("\n").forEach((line, i) => {
+    if (!/\.slice\(0,\s*limit\)/.test(line)) return;
+    // The two helpers are the sanctioned way; a disclosure on the same statement is fine.
+    if (/function (capped|cut)\b/.test(line)) return;
+    if (/return \[\.\.\.rows\.slice|return a\.result\.slice/.test(line)) return;
+    if (/\u2026 \+|more not shown/.test(cli.split("\n").slice(i, i + 2).join(" "))) return;
+    offenders.push(`${i + 1}: ${line.trim().slice(0, 72)}`);
+  });
+  assert.deepEqual(offenders, [],
+    `these shorten a list with no disclosure:\n  ${offenders.join("\n  ")}`);
+});

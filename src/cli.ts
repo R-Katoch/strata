@@ -905,10 +905,10 @@ async function main(): Promise<number> {
     const a = refDiff(ix, repo, a1, b1);
     show(a, [
       `${repo}: only on ${a1} (${a.result.onlyOnA.length}):`,
-      ...a.result.onlyOnA.slice(0, limit).map((x) => `  ${x}`),
+      ...cut(a.result.onlyOnA.map((x) => `  ${x}`), limit, "column(s)"),
       ``,
       `${repo}: only on ${b1} (${a.result.onlyOnB.length}):`,
-      ...a.result.onlyOnB.slice(0, limit).map((x) => `  ${x}`),
+      ...cut(a.result.onlyOnB.map((x) => `  ${x}`), limit, "column(s)"),
     ], json);
     return 0;
   }
@@ -929,7 +929,7 @@ async function main(): Promise<number> {
       });
       show(a, a.result.length
         ? [`${a.result.length} caller(s) of ${argv[1]}:`,
-           ...a.result.slice(0, limit).map((r) =>
+           ...capped(a, limit).map((r) =>
              `  ${"·".repeat(r.depth)} ${r.symbol.repo}/${r.symbol.path}:${r.symbol.line}  ` +
              `${r.symbol.name} [${r.symbol.kind}] @${r.symbol.ref}`)]
         : [`${argv[1]}: nothing calls it in any indexed branch.`,
@@ -942,7 +942,7 @@ async function main(): Promise<number> {
     const a = symbolsTouching(ix, g, table, column, ref ? { ref } : {});
     show(a, a.result.length
       ? [`${argv[1]} is touched by ${a.result.length} function(s):`,
-         ...a.result.slice(0, limit).map((r) =>
+         ...capped(a, limit).map((r) =>
            `  ${r.kinds.join(",").padEnd(16)} ${r.symbol.repo}/${r.symbol.path}:${r.symbol.line}  ` +
            `${r.symbol.name}  (${r.sites} site(s)) @${r.symbol.ref}`)]
       : [`${argv[1]}: no function found touching it.`], json);
@@ -956,7 +956,7 @@ async function main(): Promise<number> {
     const a = branches(g, argv[1]!, arg(argv, "repo") ? { repo: arg(argv, "repo")! } : {});
     show(a, a.result.length
       ? [`${a.result.length} call(s) guarded by a condition mentioning "${argv[1]}":`,
-         ...a.result.slice(0, limit).map((r) =>
+         ...capped(a, limit).map((r) =>
            `  when ${r.when}\n       -> ${r.calls}${r.resolved ? "" : "  (target unresolved)"}   ${r.repo}@${r.ref}`)]
       : [`nothing is guarded by "${argv[1]}".`], json);
     return 0;
@@ -984,12 +984,12 @@ async function main(): Promise<number> {
       show(a, [
         `${t.length} topic reference(s), ${sk.length} warehouse sink(s):`,
         ``,
-        ...[...new Set(t.map((x) => `  ${x.role === "consumes" ? "<-" : "->"} ${x.topic}` +
-          `${x.source ? `   (mirrors ${x.source.schema}.${x.source.table})` : ""}   ${x.repo}`))]
-          .sort().slice(0, limit),
+        ...cut([...new Set(t.map((x) => `  ${x.role === "consumes" ? "<-" : "->"} ${x.topic}` +
+          `${x.source ? `   (mirrors ${x.source.schema}.${x.source.table})` : ""}   ${x.repo}`))].sort(),
+          limit, "topic reference(s)"),
         ``,
-        ...[...new Set(sk.map((x) => `  => ${x.target}   [${x.engine}]   ${x.repo}/${x.file}:${x.line}`))]
-          .sort().slice(0, limit),
+        ...cut([...new Set(sk.map((x) => `  => ${x.target}   [${x.engine}]   ${x.repo}/${x.file}:${x.line}`))].sort(),
+          limit, "sink(s)"),
       ], json);
       return 0;
     }
@@ -1015,7 +1015,7 @@ async function main(): Promise<number> {
       const a = endpoints(g, { ...(repo ? { repo } : {}), ...(ref ? { ref } : {}), ...(argv[1] && !argv[1].startsWith("--") ? { match: argv[1] } : {}) });
       show(a, [
         `${a.result.length} endpoint(s):`,
-        ...a.result.slice(0, limit).map((e) =>
+        ...capped(a, limit).map((e) =>
           `  ${e.method.padEnd(6)} ${e.path.padEnd(48)} ${e.repo}@${e.ref}  ${e.file}:${e.line}`),
       ], json);
       return 0;
@@ -1025,7 +1025,7 @@ async function main(): Promise<number> {
       const a = serviceGraph(g, repo ? { repo } : {});
       show(a, [
         a.result.length ? `${a.result.length} service-to-service edge(s), most traffic first:` : `no HTTP edges found.`,
-        ...a.result.slice(0, limit).flatMap((e) => [
+        ...capped(a, limit).flatMap((e) => [
           `  ${e.from} → ${e.to}   ${e.calls} call(s)  [${e.strongest}]`,
           `      ${e.routes.slice(0, 4).join("   ")}`,
         ]),
@@ -1042,8 +1042,8 @@ async function main(): Promise<number> {
             `${e.handler ? `  handler ${e.handler.slice(e.handler.lastIndexOf(":") + 1)}` : ""}`)]
         : []),
       ...(a.result.callers.length
-        ? [``, `called by:`, ...a.result.callers.slice(0, limit).map((l) =>
-            `  ${l.from.repo}@${l.from.ref}/${l.from.file}:${l.from.line}  [${l.via}]`)]
+        ? [``, `called by:`, ...cut(a.result.callers.map((l) =>
+            `  ${l.from.repo}@${l.from.ref}/${l.from.file}:${l.from.line}  [${l.via}]`), limit, "caller(s)")]
         : []),
     ], json);
     return 0;
@@ -1102,6 +1102,28 @@ async function main(): Promise<number> {
  * Printing the stack for everything trains people to ignore it. Printing it for nothing makes
  * a bug report worthless.
  */
+/**
+ * Mark a list as cut short, so `show` says so.
+ *
+ * Every list here was sliced to `--limit` and printed under a heading giving the TRUE total:
+ * "4021 endpoint(s):" followed by forty of them and no word about the rest. A reader greps
+ * that output, finds nothing, and concludes the estate has no such route. A truncated answer
+ * that does not say it is truncated is the one failure this tool exists to prevent.
+ */
+/** One list, cut short with a line saying so. Used where a command prints several lists. */
+function cut(rows: string[], limit: number, what: string): string[] {
+  if (rows.length <= limit) return rows;
+  return [...rows.slice(0, limit),
+    `  … ${rows.length - limit} more ${what} not shown (of ${rows.length}) — raise --limit`];
+}
+
+function capped<T>(a: Answer<T[]>, limit: number): T[] {
+  if (a.result.length > limit) {
+    a.truncated = { shown: limit, total: a.result.length, more: "--limit" };
+  }
+  return a.result.slice(0, limit);
+}
+
 function report(err: unknown): void {
   const e = err as Error;
   // A mistyped flag is the user's to fix in one second; it gets the message and nothing else.
