@@ -15,6 +15,7 @@ import {
 import { emitSkills, emitWorkspace } from "./emit.js";
 import { looksLikeCdc, DEBEZIUM_TEMPLATE } from "./pipeline.js";
 import { buildUiData } from "./ui.js";
+import { projectGraph, neighbours, path as graphPath, findNodes, nodeId } from "./graph-view.js";
 import { renderPage } from "./ui-page.js";
 import { readCatalog, saveCatalog, loadCatalog, envFor, envFile, LIMITS } from "./catalog.js";
 import { endpoints, serviceGraph, endpointCallers, didYouMean, lineage, pipelineSummary, streamGraph, branches } from "./query-api.js";
@@ -99,6 +100,28 @@ function requireArg(argv: string[], command: string, what: string): string | nul
   const v = argv[1];
   if (v && !v.startsWith("--")) return v;
   console.error(`usage: strata ${command} <${what}>`);
+  return null;
+}
+
+/**
+ * Turn what a person typed into a node id.
+ *
+ * Nobody types `sym:master:repo/path/file.ts:Class.method`. They type `Class.method`, or a
+ * column name, or a route. An exact id is used as given; anything else is searched, and an
+ * ambiguous match lists the candidates rather than picking one.
+ */
+function resolveNode(view: ReturnType<typeof projectGraph>, text: string): string | null {
+  if (view.nodes.has(text)) return text;
+  for (const prefix of [nodeId.table(text), nodeId.column(text.split(".")[0] ?? "", text.split(".").slice(1).join(".")), nodeId.topic(text), nodeId.service(text)]) {
+    if (view.nodes.has(prefix)) return prefix;
+  }
+  const hits = findNodes(view, text, 12);
+  if (!hits.length) { console.error(`nothing in the graph matches "${text}".`); return null; }
+  if (hits.length === 1) return hits[0]!.id;
+  const exact = hits.filter((h) => h.label.toLowerCase() === text.toLowerCase());
+  if (exact.length === 1) return exact[0]!.id;
+  console.error(`"${text}" matches ${hits.length} nodes — name one:`);
+  for (const h of hits.slice(0, 8)) console.error(`    ${h.id}   (${h.kind} ${h.label})`);
   return null;
 }
 
@@ -370,6 +393,83 @@ async function main(): Promise<number> {
     const ok = Object.values(cat.stores).filter((s) => !s.error).length;
     console.error(`\n${ok}/${Object.keys(cat.stores).length} datastore(s) read · ${f}`);
     console.error(`\nRe-run \`strata build\` to apply it — the schema settles column ambiguity.`);
+    return 0;
+  }
+
+  if (cmd === "find" || cmd === "node" || cmd === "path") {
+    const limit = Number(arg(argv, "limit") ?? 20);
+    const ix = loadIndex(cfg);
+    const view = projectGraph(ix, loadGraph(cfg));
+
+    if (cmd === "find") {
+      if (!requireArg(argv, "find", "text")) return 2;
+      const hits = findNodes(view, argv[1]!, limit);
+      if (json) { console.log(JSON.stringify(hits, null, 2)); return 0; }
+      if (!hits.length) { console.log(`nothing in the graph matches "${argv[1]}".`); return 0; }
+      console.log(`${hits.length} node(s):`);
+      for (const n of hits) {
+        console.log(`  ${n.kind.padEnd(10)} ${n.label}`);
+        console.log(`             ${n.id}${n.file ? `   ${n.repo}/${n.file}:${n.line}` : ""}`);
+      }
+      return 0;
+    }
+
+    if (cmd === "node") {
+      if (!requireArg(argv, "node", "node-id")) return 2;
+      const id = resolveNode(view, argv[1]!);
+      if (!id) return 2;
+      const n = view.nodes.get(id)!;
+      const { outgoing, incoming } = neighbours(view, id);
+      if (json) { console.log(JSON.stringify({ node: n, outgoing, incoming }, null, 2)); return 0; }
+
+      console.log(`${n.kind}  ${n.label}`);
+      if (n.file) console.log(`  ${n.repo}/${n.file}:${n.line}  @${n.ref}`);
+      console.log(`  ${n.id}`);
+      const show = (title: string, edges: typeof outgoing, other: (e: typeof outgoing[0]) => string) => {
+        if (!edges.length) return;
+        console.log(`\n${title} (${edges.length}):`);
+        const by = new Map<string, string[]>();
+        for (const e of edges) {
+          const list = by.get(e.kind) ?? [];
+          const o = view.nodes.get(other(e));
+          if (o) list.push(`${o.label}${o.repo && o.repo !== n.repo ? `  [${o.repo}]` : ""}`);
+          by.set(e.kind, list);
+        }
+        for (const [kind, labels] of [...by.entries()].sort()) {
+          const uniq = [...new Set(labels)];
+          console.log(`  ${kind.padEnd(11)} ${uniq.slice(0, limit).join(", ")}` +
+            (uniq.length > limit ? `  … +${uniq.length - limit}` : ""));
+        }
+      };
+      show("reaches", outgoing, (e) => e.to);
+      show("reached by", incoming, (e) => e.from);
+      return 0;
+    }
+
+    const [, a, b] = argv;
+    if (!a || !b) { console.error("usage: strata path <from> <to>"); return 2; }
+    const fromId = resolveNode(view, a), toId = resolveNode(view, b);
+    if (!fromId || !toId) return 2;
+    const chain = graphPath(view, fromId, toId, Number(arg(argv, "hops") ?? 6), flag(argv, "through-services"));
+    if (json) { console.log(JSON.stringify(chain, null, 2)); return 0; }
+    if (!chain) {
+      console.log(`no path of ${arg(argv, "hops") ?? 6} hops or fewer connects them.`);
+      console.log(`That is not proof they are unrelated — an unresolved call or a runtime-built`);
+      console.log(`URL breaks a chain, and both are counted in \`strata status\`.`);
+      console.log(`\nPaths through the repository they share are excluded, because every pair in`);
+      console.log(`one repo is connected that way. Add --through-services to allow them.`);
+      return 0;
+    }
+    console.log(`${view.nodes.get(fromId)!.label} → ${view.nodes.get(toId)!.label}  (${chain.length} hop(s))`);
+    let cur = fromId;
+    for (const e of chain) {
+      const next = e.from === cur ? e.to : e.from;
+      const backwards = e.from !== cur;
+      const node = view.nodes.get(next)!;
+      console.log(`  ${backwards ? "←" : "→"} ${e.kind.padEnd(10)} ${node.label}` +
+        `${node.repo ? `  [${node.repo}]` : ""}${e.where ? `\n       ${e.where}` : ""}`);
+      cur = next;
+    }
     return 0;
   }
 

@@ -1,5 +1,6 @@
 import ts from "typescript";
 import { symbolId } from "./symbols.js";
+import { resolve, dirname, join, relative } from "node:path";
 import { languageOf, supports } from "./languages.js";
 
 /**
@@ -99,16 +100,16 @@ function joinPath(base: string, sub: string): string {
 }
 
 export function extractApi(
-  repo: string, ref: string, path: string, src: string,
+  repo: string, ref: string, path: string, src: string, root = "",
 ): ApiExtract {
   if (!supports(path, "api")) return { endpoints: [], outbound: [] };
   if (languageOf(path)?.name === "Python") {
     return { endpoints: pythonRoutes(repo, ref, path, src), outbound: pythonCalls(repo, ref, path, src) };
   }
-  return tsApi(repo, ref, path, src);
+  return tsApi(repo, ref, path, src, root);
 }
 
-function tsApi(repo: string, ref: string, file: string, src: string): ApiExtract {
+function tsApi(repo: string, ref: string, file: string, src: string, root = ""): ApiExtract {
   const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true);
   const endpoints: Endpoint[] = [];
   const outbound: Outbound[] = [];
@@ -117,6 +118,15 @@ function tsApi(repo: string, ref: string, file: string, src: string): ApiExtract
   /** Enclosing declarations, so a call can be attributed to the function making it. */
   const scope: string[] = [];
   const here = () => scope[scope.length - 1];
+
+  /**
+   * `const c = require('../../controllers/x')` — the CommonJS import, by local name.
+   *
+   * A Hapi route names its handler as `controller.fn`, which is a variable in THIS file, not a
+   * symbol anywhere. Without resolving it, 2,713 of 3,932 routes have a handler nobody can
+   * follow — the endpoint and the function that serves it are two unconnected facts.
+   */
+  const required = new Map<string, string>();
 
   /**
    * `const X = '...'` seen earlier in this file.
@@ -224,6 +234,22 @@ function tsApi(repo: string, ref: string, file: string, src: string): ApiExtract
       };
       readProps(n, 0);
       if (method && routePath) {
+        // `admin_controller.getOwner` → `repo:controllers/admin/account.js:getOwner`, by
+        // resolving the local name through the require that introduced it. Only rewritten
+        // when the name IS a known import; anything else keeps its raw text.
+        const dot = handler.indexOf(".");
+        if (dot > 0) {
+          const local = handler.slice(0, dot), fn = handler.slice(dot + 1);
+          const spec = required.get(local);
+          if (spec && spec.startsWith(".")) {
+            const abs = resolve(dirname(join(root, file)), spec);
+            let rel = relative(root, abs);
+            if (!/\.[jt]sx?$/.test(rel)) rel = `${rel}.js`;
+            handler = symbolId(repo, rel, fn);
+          }
+        }
+      }
+      if (method && routePath) {
         for (const m of method.split(",")) {
           endpoints.push({
             repo, ref, method: m.trim().toUpperCase(), path: normalisePath(routePath),
@@ -239,6 +265,12 @@ function tsApi(repo: string, ref: string, file: string, src: string): ApiExtract
     // ── const bindings, for URLs assembled in two steps ──────────────────────────────────
     if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
       const init = n.initializer;
+      // `require('./x')` — remember where the name came from.
+      if (ts.isCallExpression(init) && ts.isIdentifier(init.expression) &&
+          init.expression.text === "require" && init.arguments[0] &&
+          ts.isStringLiteral(init.arguments[0]!)) {
+        required.set(n.name.text, (init.arguments[0] as ts.StringLiteral).text);
+      }
       if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init) || ts.isTemplateExpression(init)) {
         consts.set(n.name.text, init.getText(sf));
       }

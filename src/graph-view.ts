@@ -1,0 +1,271 @@
+import type { Index } from "./index-model.js";
+import type { SymbolGraph } from "./graph.js";
+
+/**
+ * One graph: every entity a node, every relationship a directed edge.
+ *
+ * The layers each answer their own question well, but they are separate fact tables — symbols
+ * here, columns there, routes somewhere else — and a question that crosses them has to be
+ * assembled by hand. "Which function, in which service, reads the column this endpoint's
+ * handler writes" is three queries and a join the reader performs in their head.
+ *
+ * This projects all of it into a single traversable graph, so that question is a walk.
+ *
+ * PROJECTED, NOT RE-SCRAPED. Every fact below already exists in the index: the parse happened
+ * once, and building a second extraction pass to produce the same facts in a different shape
+ * would double the work and guarantee the two eventually disagree. The graph is a VIEW, so it
+ * cannot drift from what it is a view of.
+ *
+ * Held in memory rather than stored. A third artefact on disk is a third thing to rebuild, to
+ * ship, and to find stale; projection over an already-cached index costs about a second.
+ */
+
+export type NodeKind =
+  | "service" | "function" | "method" | "class" | "interface" | "type" | "enum" | "const"
+  | "table" | "column" | "endpoint" | "topic";
+
+export type EdgeKind =
+  | "contains"      // service → symbol, table → column
+  | "calls"         // function → function
+  | "imports"       // file → file or package
+  | "implements"    // class → interface
+  | "reads"         // function → column  (FILTERS, PROJECTS, JOINS, STAR)
+  | "writes"        // function → column  (WRITES)
+  | "defines"       // service → table/column (a migration or model)
+  | "serves"        // service → endpoint
+  | "handles"       // endpoint → function
+  | "requests"      // function → endpoint (an outbound call that resolved)
+  | "produces"      // service → topic
+  | "consumes"      // service → topic
+  | "mirrors";      // topic → table (change-data-capture)
+
+export interface GraphNode {
+  id: string;
+  kind: NodeKind;
+  /** What a person would call it. */
+  label: string;
+  repo?: string;
+  ref?: string;
+  file?: string;
+  line?: number;
+}
+
+export interface GraphEdge {
+  from: string;
+  to: string;
+  kind: EdgeKind;
+  ref?: string;
+  /** `repo/path:line`, so any edge can be checked. */
+  where?: string;
+}
+
+export interface GraphView {
+  nodes: Map<string, GraphNode>;
+  out: Map<string, GraphEdge[]>;
+  in: Map<string, GraphEdge[]>;
+}
+
+/** Stable, readable identifiers. A reader can type most of these from memory. */
+export const nodeId = {
+  service: (repo: string) => `service:${repo}`,
+  symbol: (id: string, ref: string) => `sym:${ref}:${id}`,
+  table: (table: string) => `table:${table}`,
+  column: (table: string, column: string) => `column:${table}.${column}`,
+  endpoint: (method: string, path: string) => `endpoint:${method} ${path}`,
+  topic: (topic: string) => `topic:${topic}`,
+};
+
+const READ_KINDS = new Set(["FILTERS", "PROJECTS", "JOINS", "STAR"]);
+
+export function projectGraph(ix: Index, g: SymbolGraph | null): GraphView {
+  const nodes = new Map<string, GraphNode>();
+  const out = new Map<string, GraphEdge[]>();
+  const inc = new Map<string, GraphEdge[]>();
+
+  const addNode = (n: GraphNode): string => {
+    if (!nodes.has(n.id)) nodes.set(n.id, n);
+    return n.id;
+  };
+  const addEdge = (e: GraphEdge): void => {
+    // Both directions are indexed. "What does this reach" and "what reaches this" are asked
+    // about equally often, and walking backwards over a forward-only index is the slow half.
+    (out.get(e.from) ?? out.set(e.from, []).get(e.from)!).push(e);
+    (inc.get(e.to) ?? inc.set(e.to, []).get(e.to)!).push(e);
+  };
+
+  for (const r of ix.refs) {
+    addNode({ id: nodeId.service(r.repo), kind: "service", label: r.repo, repo: r.repo });
+  }
+
+  // ── symbols, and what contains them ────────────────────────────────────────────────
+  if (g) {
+    for (const n of g.nodes) {
+      const kind: NodeKind =
+        n.kind === "method" ? "method" : n.kind === "class" ? "class" :
+        n.kind === "interface" ? "interface" : n.kind === "type" ? "type" :
+        n.kind === "enum" ? "enum" : n.kind === "const" ? "const" : "function";
+      const id = addNode({
+        id: nodeId.symbol(n.id, n.ref), kind, label: n.name,
+        repo: n.repo, ref: n.ref, file: n.path, line: n.line,
+      });
+      addEdge({ from: nodeId.service(n.repo), to: id, kind: "contains", ref: n.ref,
+        where: `${n.repo}/${n.path}:${n.line}` });
+    }
+
+    for (const e of g.edges) {
+      // An unresolved call has no target node; it is counted in the coverage figures rather
+      // than invented here. A graph edge pointing at nothing is worse than a missing one.
+      if (!e.to) continue;
+      const from = nodeId.symbol(e.from, e.ref);
+      const to = e.kind === "imports" ? null : nodeId.symbol(e.to, e.ref);
+      if (!to || !nodes.has(from) || !nodes.has(to)) continue;
+      const kind: EdgeKind = e.kind === "calls" ? "calls"
+        : e.kind === "implements" ? "implements" : "contains";
+      addEdge({ from, to, kind, ref: e.ref });
+    }
+  }
+
+  // ── tables, columns, and the functions that touch them ─────────────────────────────
+  for (const u of ix.usages) {
+    const t = addNode({ id: nodeId.table(u.table), kind: "table", label: u.table });
+    const svc = nodeId.service(u.repo);
+    if (!u.column) {
+      addEdge({ from: svc, to: t, kind: u.kind === "DEFINES" ? "defines" : "reads", ref: u.ref,
+        where: `${u.repo}/${u.evidence.path}:${u.evidence.line}` });
+      continue;
+    }
+
+    const c = addNode({ id: nodeId.column(u.table, u.column), kind: "column",
+      label: `${u.table}.${u.column}` });
+    addEdge({ from: t, to: c, kind: "contains" });
+
+    const where = `${u.repo}/${u.evidence.path}:${u.evidence.line}`;
+    const kind: EdgeKind = u.kind === "DEFINES" ? "defines"
+      : u.kind === "WRITES" ? "writes" : READ_KINDS.has(u.kind) ? "reads" : "reads";
+
+    // Attributed to the FUNCTION when one was identified, and to the service otherwise. The
+    // service-level edge is the honest fallback: the fact is real, only its owner is unknown.
+    const owner = u.symbol && nodes.has(nodeId.symbol(u.symbol, u.ref))
+      ? nodeId.symbol(u.symbol, u.ref) : svc;
+    addEdge({ from: owner, to: c, kind, ref: u.ref, where });
+  }
+
+  // ── endpoints, their handlers, and who calls them ──────────────────────────────────
+  if (g) {
+    for (const e of g.endpoints) {
+      const id = addNode({ id: nodeId.endpoint(e.method, e.path), kind: "endpoint",
+        label: `${e.method} ${e.path}`, repo: e.repo, ref: e.ref, file: e.file, line: e.line });
+      addEdge({ from: nodeId.service(e.repo), to: id, kind: "serves", ref: e.ref,
+        where: `${e.repo}/${e.file}:${e.line}` });
+      if (e.handler) {
+        const h = nodeId.symbol(e.handler, e.ref);
+        if (nodes.has(h)) addEdge({ from: id, to: h, kind: "handles", ref: e.ref });
+      }
+    }
+
+    for (const l of g.links) {
+      const to = nodeId.endpoint(l.to.method, l.to.path);
+      if (!nodes.has(to)) continue;
+      const from = l.from.caller && nodes.has(nodeId.symbol(l.from.caller, l.from.ref))
+        ? nodeId.symbol(l.from.caller, l.from.ref) : nodeId.service(l.from.repo);
+      addEdge({ from, to, kind: "requests", ref: l.from.ref,
+        where: `${l.from.repo}/${l.from.file}:${l.from.line}` });
+    }
+
+    for (const t of g.topics) {
+      const id = addNode({ id: nodeId.topic(t.topic), kind: "topic", label: t.topic });
+      addEdge({ from: nodeId.service(t.repo), to: id,
+        kind: t.role === "produces" ? "produces" : "consumes", ref: t.ref,
+        where: `${t.repo}/${t.file}:${t.line}` });
+      if (t.source?.table) {
+        const tbl = addNode({ id: nodeId.table(t.source.table), kind: "table", label: t.source.table });
+        addEdge({ from: id, to: tbl, kind: "mirrors" });
+      }
+    }
+  }
+
+  return { nodes, out, in: inc };
+}
+
+/** Everything one hop away, in both directions. */
+export function neighbours(
+  v: GraphView, id: string,
+): { outgoing: GraphEdge[]; incoming: GraphEdge[] } {
+  return { outgoing: v.out.get(id) ?? [], incoming: v.in.get(id) ?? [] };
+}
+
+/**
+ * The shortest chain of relationships between two nodes.
+ *
+ * Breadth-first and undirected: "how are these two connected" is almost never a question
+ * about which way the arrows point, and insisting on direction returns nothing for the pairs
+ * people actually ask about — an endpoint and a column, say, where the path runs forward
+ * through the handler and backward through the write.
+ */
+/**
+ * Nodes a path may not travel THROUGH.
+ *
+ * A service touches every symbol, route and table in its repository, and a table touches every
+ * one of its columns. Allowing a walk to cross them makes any two things in one repo two hops
+ * apart — "this endpoint is connected to that column, via the repository they are both in" —
+ * which is true and tells the reader nothing they did not already know.
+ *
+ * They remain valid ENDPOINTS of a path: asking how a service relates to a column is a fair
+ * question. It is passing through them that is meaningless.
+ */
+const HUB_KINDS = new Set<NodeKind>(["service", "table"]);
+
+export function path(
+  v: GraphView, from: string, to: string, maxHops = 6, throughStructure = false,
+): GraphEdge[] | null {
+  if (from === to) return [];
+  const prev = new Map<string, { edge: GraphEdge; from: string }>();
+  let frontier = [from];
+  const seen = new Set([from]);
+
+  for (let hop = 0; hop < maxHops && frontier.length; hop++) {
+    const next: string[] = [];
+    for (const id of frontier) {
+      const step = [
+        ...(v.out.get(id) ?? []).map((e) => ({ e, other: e.to })),
+        ...(v.in.get(id) ?? []).map((e) => ({ e, other: e.from })),
+      ];
+      for (const { e, other } of step) {
+        if (seen.has(other)) continue;
+        // A hub may be the destination, never a staging post.
+        if (!throughStructure && other !== to && HUB_KINDS.has(v.nodes.get(other)?.kind ?? "function")) {
+          continue;
+        }
+        seen.add(other);
+        prev.set(other, { edge: e, from: id });
+        if (other === to) {
+          const chain: GraphEdge[] = [];
+          let cur = to;
+          while (cur !== from) {
+            const p = prev.get(cur)!;
+            chain.unshift(p.edge);
+            cur = p.from;
+          }
+          return chain;
+        }
+        next.push(other);
+      }
+    }
+    frontier = next;
+  }
+  return null;
+}
+
+/** Nodes whose label or id matches, so a person can find one without knowing its id. */
+export function findNodes(v: GraphView, query: string, limit = 20): GraphNode[] {
+  const q = query.toLowerCase();
+  const exact: GraphNode[] = [];
+  const partial: GraphNode[] = [];
+  for (const n of v.nodes.values()) {
+    const label = n.label.toLowerCase();
+    if (label === q || n.id.toLowerCase() === q) exact.push(n);
+    else if (label.includes(q) || n.id.toLowerCase().includes(q)) partial.push(n);
+    if (exact.length >= limit) break;
+  }
+  return [...exact, ...partial].slice(0, limit);
+}
