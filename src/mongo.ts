@@ -65,6 +65,21 @@ export function normaliseModel(raw: string): string {
 export function extractMongo(src: string, file: string): MongoHit[] {
   if (!/Model\s*\.|Entity\s*\.|@InjectModel|mongoose|MongooseModule/i.test(src)) return [];
 
+  /**
+   * A Sequelize file belongs to the ORM extractor, not to this one.
+   *
+   * Both recognise `this.somethingModel.findOne(…)`. This one guesses the collection from the
+   * VARIABLE name — `allocationConfigModel` became `allocation_config` — while src/orm.ts
+   * resolves the real table from the model's own `@Table({ tableName })`, which on this
+   * estate was `allocation_configs`. Running both produced the same table under two names
+   * with the facts split between them, and read Sequelize's option keys as columns: 218
+   * facts on a column called `where`.
+   *
+   * One call site, one extractor. Mongoose keeps this one; Sequelize is handled properly
+   * elsewhere, and a file that somehow uses both is left to the one that does not guess.
+   */
+  if (/from\s+['"`](@nestjs\/sequelize|sequelize-typescript|sequelize)['"`]/.test(src)) return [];
+
   const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true);
   const hits: MongoHit[] = [];
   const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
@@ -87,6 +102,13 @@ export function extractMongo(src: string, file: string): MongoHit[] {
   };
   readInjects(sf);
 
+  /** Names that belong to a query builder's options, never to a document. */
+  const QUERY_OPTIONS = new Set([
+    "where", "attributes", "include", "order", "group", "having", "limit", "offset",
+    "transaction", "raw", "nest", "paranoid", "lock", "subQuery", "distinct", "col",
+    "projection", "session", "upsert", "new", "returning", "hooks", "individualHooks",
+  ]);
+
   /** Field names in an object literal, skipping operators and computed keys. */
   const fieldsOf = (node: ts.Node, depth = 0): string[] => {
     if (depth > 3 || !ts.isObjectLiteralExpression(node)) return [];
@@ -97,6 +119,9 @@ export function extractMongo(src: string, file: string): MongoHit[] {
       if (ts.isComputedPropertyName(p.name)) continue;
       const key = p.name.getText(sf).replace(/['"`]/g, "");
       if (!key) continue;
+      // An option is not a field. These are the names every query builder uses for its own
+      // arguments, and recording them invents columns no table has.
+      if (QUERY_OPTIONS.has(key)) continue;
       if (OPERATORS.test(key)) {
         // `$set: {…}`, `$and: [...]` — the fields are one level down.
         if (ts.isPropertyAssignment(p)) {

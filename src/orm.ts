@@ -86,6 +86,20 @@ const EMPTY: OrmExtract = { models: [], sites: [], unresolved: [] };
 
 export function extractOrm(path: string, src: string): OrmExtract {
   if (languageOf(path)?.symbols !== "calls") return EMPTY;
+
+  /**
+   * A Mongoose file belongs to the Mongo extractor, not to this one.
+   *
+   * The mirror of the rule in src/mongo.ts. Mongoose names its model type `Model<TDocument>`
+   * and its collection comes from the model class, so the declared type here resolves to the
+   * literal word "Model" — producing 366 gaps saying "the model Model could not be found",
+   * for call sites the Mongo extractor was already reading correctly.
+   *
+   * A file using both belongs here, because this one resolves the table rather than guessing.
+   */
+  const sequelize = /from\s+['"`](@nestjs\/sequelize|sequelize-typescript|sequelize)['"`]/.test(src);
+  const mongoose = /from\s+['"`](@nestjs\/mongoose|mongoose)['"`]/.test(src);
+  if (mongoose && !sequelize) return EMPTY;
   // No `\b` before the alternatives: `@Table` begins with a non-word character, so a word
   // boundary in front of it can never match, and the guard silently skipped every model file
   // in the estate — which is why call sites found their model and never found its table.
@@ -236,6 +250,13 @@ export function extractOrm(path: string, src: string): OrmExtract {
           const a = call.arguments[0];
           if (a && ts.isIdentifier(a)) model = a.text;
           else if (a && ts.isStringLiteral(a)) model = a.text;
+          // `@InjectModel(OrderEntity.name)` — the Mongoose spelling. Read as a type this
+          // resolves to the generic wrapper `Model<T>`, which names nothing; the decorator
+          // argument names the class outright.
+          else if (a && ts.isPropertyAccessExpression(a) && a.name.text === "name"
+                   && ts.isIdentifier(a.expression)) {
+            model = a.expression.text;
+          }
         }
       }
       if (!model && n.type) {
@@ -243,7 +264,17 @@ export function extractOrm(path: string, src: string): OrmExtract {
         if (ts.isTypeQueryNode(n.type) && ts.isIdentifier(n.type.exprName)) {
           model = n.type.exprName.text;
         } else if (ts.isTypeReferenceNode(n.type) && ts.isIdentifier(n.type.typeName)) {
-          model = n.type.typeName.text;
+          const named = n.type.typeName.text;
+          // `Model<OrderDocument>` names the library's base class, not a model. Its type
+          // ARGUMENT is the thing, with the Document suffix the convention adds.
+          if (named === "Model" || named === "Repository") {
+            const arg = n.type.typeArguments?.[0];
+            if (arg && ts.isTypeReferenceNode(arg) && ts.isIdentifier(arg.typeName)) {
+              model = arg.typeName.text.replace(/Document$/, "");
+            }
+          } else {
+            model = named;
+          }
         }
       }
       if (model) receiverModel.set(n.name.text, model);
