@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   extractDeploy, readTemplate, readValueFileChain, resolveTemplate, mergeValues, fillChain, dig,
-  environmentOfPath,
+  environmentOfPath, expandRanges,
 } from "../src/deploy.js";
 
 /**
@@ -405,4 +405,95 @@ test("environmentOfPath trusts an explicit overlays/ segment over a conventional
   assert.equal(environmentOfPath("deploy/overlays/blue/kustomization.yaml"), "blue");
   assert.equal(environmentOfPath("k8s/production/api.yaml"), "production");
   assert.equal(environmentOfPath("charts/base/api.yaml"), undefined);
+});
+
+test("a range over a list produces one workload per item, each with its own name", () => {
+  // A chart that runs several workers writes them once, over a list. Scanning the block as
+  // written finds a single workload called `{{ $name }}`, which is the name of nothing.
+  const w = readTemplate("gitops", "main", "t.yaml", `{{- range $worker := .Values.workers -}}
+{{- $name := printf "%s-%s" $.Values.prefix $worker.name -}}
+---
+kind: Deployment
+metadata:
+  name: {{ $name }}
+spec:
+  template:
+    spec:
+      containers:
+        - name: {{ $name }}
+          env:
+            - name: CONCURRENCY
+              value: "{{ $worker.concurrency }}"
+{{- end -}}`, {
+    prefix: "webhook",
+    workers: [{ name: "fast", concurrency: 10 }, { name: "slow", concurrency: 2 }],
+  });
+  assert.deepEqual(w.map((x) => x.name), ["webhook-fast", "webhook-slow"]);
+  assert.deepEqual(w.map((x) => x.env[0]?.value), ["10", "2"]);
+});
+
+test("`range $k, $v` binds the key first and the item second", () => {
+  const w = readTemplate("gitops", "main", "t.yaml", `{{- range $key, $job := .Values.jobs -}}
+---
+kind: CronJob
+metadata:
+  name: {{ $key }}
+spec:
+  template:
+    spec:
+      containers:
+        - name: {{ $key }}
+          env:
+            - name: SCHEDULE
+              value: "{{ $job.cron }}"
+{{- end -}}`, { jobs: { nightly: { cron: "0 2 * * *" }, hourly: { cron: "0 * * * *" } } });
+  assert.deepEqual(w.map((x) => x.name), ["nightly", "hourly"]);
+  assert.deepEqual(w.map((x) => x.env[0]?.value), ["0 2 * * *", "0 * * * *"]);
+});
+
+test("a range whose list does not resolve is left alone, so its references are still reported", () => {
+  // Dropping it would make the workload vanish, which reads as "this chart deploys nothing".
+  const w = readTemplate("gitops", "main", "t.yaml", `{{- range $w := .Values.nowhere -}}
+kind: Deployment
+metadata:
+  name: {{ $w.name }}
+spec:
+  template:
+    spec:
+      containers:
+        - name: x
+          env:
+            - name: WHO
+              value: "{{ $w.name }}"
+{{- end -}}`, {});
+  assert.equal(w.length, 1);
+  assert.equal(w[0]?.env[0]?.name, "WHO");
+  assert.equal(w[0]?.env[0]?.value, undefined);
+});
+
+test("a nested range closes on its own end, not the inner block's", () => {
+  const w = readTemplate("gitops", "main", "t.yaml", `{{- range $svc := .Values.services -}}
+---
+kind: Deployment
+metadata:
+  name: {{ $svc.name }}
+spec:
+  template:
+    spec:
+      containers:
+        - name: {{ $svc.name }}
+          env:
+            {{- if $svc.debug }}
+            - name: DEBUG
+              value: "on"
+            {{- end }}
+            - name: PORT
+              value: "{{ $svc.port }}"
+{{- end -}}`, { services: [{ name: "a", port: 1 }, { name: "b", port: 2 }] });
+  assert.deepEqual(w.map((x) => x.name), ["a", "b"]);
+  assert.deepEqual(w.map((x) => x.env.find((e) => e.name === "PORT")?.value), ["1", "2"]);
+});
+
+test("expandRanges leaves a template with no range byte-for-byte unchanged", () => {
+  assert.equal(expandRanges(DEPLOYMENT, {}), DEPLOYMENT);
 });

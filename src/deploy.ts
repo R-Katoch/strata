@@ -302,6 +302,163 @@ function unquote(s: string): string {
   return s.trim().replace(/^["']|["']$/g, "");
 }
 
+/** Helm actions that open a block an `{{ end }}` closes. */
+const BLOCK_OPENERS = /^(range|if|with|define|block)\b/;
+
+/**
+ * `{{ range $w := .Values.workers }} … {{ end }}` unrolled, once per item.
+ *
+ * A chart that declares several containers writes them as ONE templated block over a list —
+ * the webhook chart's workers, the cronjob charts' schedules. Scanning the block as written
+ * finds a single workload whose name is `{{ $w.name }}`, which is not the name of anything.
+ * Unrolling it against the values produces the workloads that actually exist.
+ *
+ * A range whose list does not resolve is LEFT AS IT IS, so it still reports an unresolved
+ * reference rather than disappearing.
+ */
+export function expandRanges(text: string, values: Values, depth = 0): string {
+  if (depth > 3) return text;
+  const lines = text.split("\n");
+  const out: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const open = /\{\{-?\s*range\s+(\$\w+)(?:\s*,\s*(\$\w+))?\s*:=\s*([^}]+?)\s*-?\}\}/.exec(line);
+    if (!open) { out.push(line); continue; }
+
+    // Find this range's own `end`, counting every block that opens inside it.
+    let level = 1, close = -1;
+    for (let j = i + 1; j < lines.length; j++) {
+      for (const m of lines[j]!.matchAll(TEMPLATE)) {
+        const action = String(m[1]).trim();
+        if (BLOCK_OPENERS.test(action)) level++;
+        else if (/^end\b/.test(action)) level--;
+        if (level === 0) { close = j; break; }
+      }
+      if (close >= 0) break;
+    }
+    if (close < 0) { out.push(line); continue; }
+
+    const body = lines.slice(i + 1, close);
+    const path = /\.Values\.([\w.]+)/.exec(open[3]!)?.[1];
+    const list = path ? dig(values, path) : undefined;
+    const items: unknown[] = Array.isArray(list) ? list
+      : list && typeof list === "object" ? Object.values(list) : [];
+    const keys: string[] = Array.isArray(list) ? list.map((_, n) => String(n))
+      : list && typeof list === "object" ? Object.keys(list) : [];
+
+    if (!items.length) {
+      // Unresolvable, or an empty list. Keep the block so its references are still reported.
+      out.push(line, ...body, lines[close]!);
+      i = close;
+      continue;
+    }
+
+    const [, varA, varB] = open;
+    items.forEach((item, n) => {
+      const key = keys[n] ?? String(n);
+      // `range $k, $v := list` binds the index first; `range $v := list` binds the item.
+      const local: Record<string, unknown> = varB
+        ? { [varB.slice(1)]: item, [varA!.slice(1)]: key }
+        : { [varA!.slice(1)]: item };
+      for (const b of body) {
+        // `{{- $name := printf "%s-%s" $.Values.x $w.name -}}` declares a local and renders
+        // nothing. Without it every workload in a multi-worker chart is called `{{ $name }}`.
+        const assign = /^\s*\{\{-?\s*\$(\w+)\s*:=\s*(.+?)\s*-?\}\}\s*$/.exec(b);
+        if (assign) {
+          const v = evalHelm(assign[2]!, values, local);
+          if (v !== undefined) local[assign[1]!] = v;
+          continue;
+        }
+        out.push(bindVars(b, local));
+      }
+    });
+    i = close;
+  }
+
+  const joined = out.join("\n");
+  return joined === text ? text : expandRanges(joined, values, depth + 1);
+}
+
+/**
+ * A Helm expression, evaluated far enough to name things.
+ *
+ * Only the forms that name a workload or carry a value: a values reference, a range
+ * variable, a string literal, and `printf`. Anything else returns undefined, which leaves
+ * the template as written rather than inventing a value for it.
+ */
+function evalHelm(expr: string, values: Values, local: Record<string, unknown>): string | undefined {
+  const t = expr.trim();
+
+  const pf = /^printf\s+(.*)$/.exec(t);
+  if (pf) {
+    const args = splitArgs(pf[1]!);
+    const fmt = args.shift();
+    if (fmt === undefined) return undefined;
+    const format = /^["'](.*)["']$/.exec(fmt)?.[1];
+    if (format === undefined) return undefined;
+    let n = 0;
+    let failed = false;
+    const made = format.replace(/%[sdv]/g, () => {
+      const a = args[n++];
+      const v = a === undefined ? undefined : evalHelm(a, values, local);
+      if (v === undefined) failed = true;
+      return v ?? "";
+    });
+    return failed ? undefined : made;
+  }
+
+  const lit = /^["'](.*)["']$/.exec(t);
+  if (lit) return lit[1];
+
+  const ref = /^\$?\.Values\.([\w.]+)$/.exec(t);
+  if (ref) {
+    const v = dig(values, ref[1]!);
+    return v === undefined || v === null || typeof v === "object" ? undefined : String(v);
+  }
+
+  const bound = /^\$(\w+)((?:\.\w+)*)$/.exec(t);
+  if (bound && bound[1]! in local) {
+    let cur: unknown = local[bound[1]!];
+    for (const part of (bound[2] ?? "").split(".").filter(Boolean)) {
+      if (!cur || typeof cur !== "object") return undefined;
+      cur = (cur as Record<string, unknown>)[part];
+    }
+    return cur === undefined || cur === null || typeof cur === "object" ? undefined : String(cur);
+  }
+  return undefined;
+}
+
+/** Split a Helm argument list on spaces, keeping quoted strings whole. */
+function splitArgs(s: string): string[] {
+  const out: string[] = [];
+  let cur = "", quote = "";
+  for (const c of s) {
+    if (quote) { cur += c; if (c === quote) quote = ""; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === " ") { if (cur) out.push(cur); cur = ""; continue; }
+    cur += c;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+/** Replace `$w.name` and `$w` in one line with the item the range bound them to. */
+function bindVars(line: string, bound: Record<string, unknown>): string {
+  return line.replace(TEMPLATE, (whole, expr: string) => {
+    const e = String(expr);
+    const m = /^\$(\w+)((?:\.\w+)*)\s*(\|.*)?$/.exec(e.trim());
+    if (!m || !(m[1]! in bound)) return whole;
+    let cur: unknown = bound[m[1]!];
+    for (const part of (m[2] ?? "").split(".").filter(Boolean)) {
+      if (!cur || typeof cur !== "object") return whole;
+      cur = (cur as Record<string, unknown>)[part];
+    }
+    if (cur === undefined || cur === null || typeof cur === "object") return whole;
+    return String(cur);
+  });
+}
+
 /**
  * The workloads a Helm template declares, read line by line.
  *
@@ -313,7 +470,7 @@ function unquote(s: string): string {
 export function readTemplate(
   repo: string, ref: string, path: string, text: string, values: Values,
 ): DeployWorkload[] {
-  const lines = text.split("\n");
+  const lines = expandRanges(text, values).split("\n");
   const out: DeployWorkload[] = [];
   let cur: DeployWorkload | undefined;
   /** Which list we are inside: the container's `env`, its `envFrom`, or a secret's `data`. */

@@ -798,6 +798,23 @@ async function main(): Promise<number> {
         `\n  — rebuild with \`strata build\` so the index has everything this version can read`);
     }
 
+    // The deployment layer is reported whether or not it exists. An estate with a deploy
+    // repo it never indexed looks identical to one with no deploy repo at all, and that is
+    // the difference between "configuration is not traceable here" and "you missed a repo".
+    if (ix.deploy) {
+      const d = ix.deploy;
+      const envs = [...new Set(d.environments.map((e) => e.name))];
+      const unresolved = d.resolved.filter((r) => r.value === undefined).length;
+      console.log(`\n  deployment: ${d.workloads.length} workload(s) across ` +
+        `${envs.length} environment(s) — ${envs.join(", ")}`);
+      console.log(`    ${d.resolved.length} variable setting(s) read` +
+        (unresolved ? `, ${unresolved} that the templates do not resolve` : ``));
+    } else {
+      console.log(`\n  no deployment layer — nothing indexed describes what a service runs ` +
+        `with, so every \`process.env.X\` is a dead end. Add the repo that holds the Helm ` +
+        `charts, Kustomize overlays or Compose files to graph.yml.`);
+    }
+
     const cat = loadCatalog(cfg);
     if (cat) {
       console.log(`\n  catalog read ${cat.readAt.slice(0, 16).replace("T", " ")}:`);
