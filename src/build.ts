@@ -384,23 +384,40 @@ function resolveWithCatalog(ix: Index, cat: Catalog | null): number {
  * declaration starts and ends, and a SQL fact already knows its line. The innermost enclosing
  * symbol wins, so a query inside a method is attributed to the method and not to its class.
  */
-function enclosing(nodes: SymbolNode[]): (repo: string, ref: string, path: string, line: number) => string | undefined {
+export function enclosing(nodes: SymbolNode[]): (repo: string, ref: string, path: string, line: number) => string | undefined {
   const byFile = new Map<string, SymbolNode[]>();
   for (const n of nodes) {
     const k = `${n.repo}|${n.ref}|${n.path}`;
     const list = byFile.get(k);
     if (list) list.push(n); else byFile.set(k, [n]);
   }
+  /**
+   * The CALLABLE that owns a line, falling back to whatever declaration is innermost.
+   *
+   * Strictly innermost-wins answered "which function reads this column" with the name of a
+   * local variable: a query assigned to `const hold = await db.query(...)` was attributed to
+   * `hold`, not to `createHold` around it. On this estate that was 81% of all attributed
+   * facts — so the graph's read and write edges mostly hung off variable names, which is not
+   * what anyone is asking.
+   *
+   * A module-level `const sql = ...` has no enclosing function, and there the declaration
+   * really is the best available owner — so the fallback keeps it rather than dropping the
+   * attribution entirely.
+   */
+  const CALLABLE = new Set(["function", "method"]);
   return (repo, ref, path, line) => {
     const here = byFile.get(`${repo}|${ref}|${path}`);
     if (!here) return undefined;
-    let best: SymbolNode | undefined;
+    let callable: SymbolNode | undefined;
+    let any: SymbolNode | undefined;
     for (const n of here) {
       if (line < n.line || line > n.endLine) continue;
-      // Innermost: the shortest range that still contains the line.
-      if (!best || (n.endLine - n.line) < (best.endLine - best.line)) best = n;
+      const span = n.endLine - n.line;
+      // Innermost of its sort: the shortest range that still contains the line.
+      if (!any || span < (any.endLine - any.line)) any = n;
+      if (CALLABLE.has(n.kind) && (!callable || span < (callable.endLine - callable.line))) callable = n;
     }
-    return best?.id;
+    return (callable ?? any)?.id;
   };
 }
 
