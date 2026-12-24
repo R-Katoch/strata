@@ -936,6 +936,17 @@ function boot(P) {
       .map(function (e) { return e[0]; });
   })();
 
+  const liveServices = (function () {
+    const live2 = new Set();
+    for (let i = 0; i < MAP.sv.length; i++) {
+      if (MAP.sv[i].f > 0 || MAP.sv[i].e > 0) live2.add(i);
+    }
+    for (const c of MAP.ca) { live2.add(c[0]); live2.add(c[1]); }
+    for (const t of MAP.tp) live2.add(t[0]);
+    return live2;
+  })();
+  const quietServices = MAP.sv.length - liveServices.size;
+
   const mapPos = new Map();
   function mapKey(kind, i) { return kind + ":" + i; }
 
@@ -943,6 +954,7 @@ function boot(P) {
     // Services on a ring, ordered by how much data they touch. Deterministic: the same
     // estate always opens on the same picture, so two people can point at the same thing.
     const order = MAP.sv.map(function (s, i) { return i; })
+      .filter(function (i) { return liveServices.has(i); })
       .sort(function (a, b) { return MAP.sv[b].f - MAP.sv[a].f; });
     const R = 420;
     order.forEach(function (i, k) {
@@ -961,7 +973,13 @@ function boot(P) {
     const level = mapLevel();
     const nodes = [];
     const edges = [];
-    for (let i = 0; i < MAP.sv.length; i++) nodes.push({ k: "sv", i: i, label: MAP.sv[i].n });
+    // A repository with no data facts, no routes and no calls has nothing to do with how data
+    // moves. Drawn anyway it is a ring of grey dots around the services that matter, and the
+    // count is reported below so nothing has quietly vanished.
+    for (let i = 0; i < MAP.sv.length; i++) {
+      if (!liveServices.has(i)) continue;
+      nodes.push({ k: "sv", i: i, label: MAP.sv[i].n });
+    }
     for (const c of MAP.ca) {
       edges.push({ a: mapKey("sv", c[0]), b: mapKey("sv", c[1]), kind: c[2] + " route(s)", cls: "http" });
     }
@@ -1106,7 +1124,8 @@ function boot(P) {
     const names = ["services and the calls between them", "services and the tables they share",
                    "services, shared tables and their columns"];
     hint.textContent = v.nodes.length + " node(s)  ·  " + names[v.level]
-      + "  ·  scroll to zoom in for more detail, double-click to open one";
+      + (quietServices ? "  ·  " + quietServices + " repo(s) with nothing indexed are not drawn" : "")
+      + "  ·  scroll to zoom, double-click to open";
   }
 
 
@@ -1892,7 +1911,7 @@ function boot(P) {
   drawBar();
   drawTabs();
   drawList();
-  drawDetail();
+  if (mode === "map") drawMapDetail(null); else drawDetail();
 }
 
 </script>

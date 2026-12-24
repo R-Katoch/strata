@@ -73,6 +73,7 @@ function stubDom(html: string): { ids: Map<string, any>; run: () => Promise<void
       // The canvas measures itself to map a pointer to graph coordinates.
       getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 500 }),
       setPointerCapture: () => {}, releasePointerCapture: () => {},
+      focus: () => {}, blur: () => {},
       append: (...xs: any[]) => {
         for (const x of xs) {
           n.children.push(typeof x === "string"
@@ -171,6 +172,45 @@ async function openPage(ix: Index, g: SymbolGraph) {
   return { dom, q, pick, press, canvas, hitsFor, settle,
            detail: () => dom.ids.get("expMain")!, note: () => dom.ids.get("bar")!.textContent };
 }
+
+test("clicking a service on the map says what it contains", async () => {
+  // Clicking used to change the node's outline and nothing else, while the panel below still
+  // showed whatever the detailed graph had last selected - which reads as "clicking does
+  // nothing". A service is a real thing with routes, tables and callers.
+  const { ix, g } = fixture();
+  const dom = stubDom(renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g)));
+  await dom.run();
+  const detail = dom.ids.get("expMain")!;
+  assert.match(detail.textContent, /Click a service/, "the panel does not say what to do");
+
+  const svg = dom.ids.get("canvas")!;
+  const group = svg.find((x: any) => x.tag === "g" && x.children.some((c: any) => c.tag === "circle"))[0];
+  assert.ok(group, "the map drew no clickable node");
+  group.onclick({ stopPropagation() {} });
+  await new Promise((r) => setTimeout(r, 120));
+
+  const after = detail.textContent;
+  assert.match(after, /service/, `clicking a service showed nothing: ${after.slice(0, 80)}`);
+  assert.match(after, /data fact|route/, "the panel does not say what the service holds");
+  assert.match(after, /Open in the graph/, "there is no way through to the detailed graph");
+});
+
+test("edges carry an arrowhead, so direction is visible", async () => {
+  const { ix, g } = fixture();
+  const dom = stubDom(renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g)));
+  await dom.run();
+  const svg = dom.ids.get("canvas")!;
+  assert.ok(svg.find((x: any) => x.tag === "marker").length > 0, "no arrow markers are defined");
+
+  // The fixture's services do not call each other, so the first edges appear one zoom level
+  // in, where the table they share is drawn.
+  for (let i = 0; i < 10; i++) {
+    svg.onwheel({ deltaY: -1, clientX: 400, clientY: 250, preventDefault() {} });
+  }
+  await new Promise((r) => setTimeout(r, 250));
+  const drawn = svg.find((x: any) => x.tag === "path" && x.attrs["marker-end"]).length;
+  assert.ok(drawn > 0, "no edge carries an arrowhead");
+});
 
 test("zooming the map changes what it shows, not just its size", async () => {
   // The map IS the levels of detail: services, then the tables they share, then the columns
