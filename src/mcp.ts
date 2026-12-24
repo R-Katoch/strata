@@ -242,6 +242,23 @@ function footer<T>(a: Answer<T>): string {
   return out.join("\n");
 }
 
+/** Required arguments a call did not supply. An absent one must never become an empty query. */
+function missingArgs(name: string, args: Record<string, unknown>): string[] {
+  const tool = TOOLS.find((t) => t.name === name);
+  const required = (tool?.inputSchema as { required?: string[] } | undefined)?.required ?? [];
+  return required.filter((k) => {
+    const v = args[k];
+    return v === undefined || v === null || (typeof v === "string" && !v.trim());
+  });
+}
+
+/** Every argument a tool accepts, for the error message. */
+function acceptedArgs(name: string): string[] {
+  const tool = TOOLS.find((t) => t.name === name);
+  const props = (tool?.inputSchema as { properties?: Record<string, unknown> } | undefined)?.properties ?? {};
+  return Object.keys(props);
+}
+
 function text(s: string) { return { content: [{ type: "text", text: s }] }; }
 
 function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
@@ -509,7 +526,17 @@ export function serve(cfg: GraphConfig): void {
         reply({ tools: TOOLS });
       } else if (req.method === "tools/call") {
         const p = (req.params ?? {}) as { name?: string; arguments?: Record<string, unknown> };
-        reply(call(cfg, String(p.name), p.arguments ?? {}));
+        const args = p.arguments ?? {};
+        const missing = missingArgs(String(p.name), args);
+        if (missing.length) {
+          // A missing required argument used to fall through as an empty string, and the tool
+          // then answered a question about nothing — "no service found touching it" for a
+          // table nobody named. An agent reads that as a finding. It is a usage error.
+          reply({ ...text(`strata ${p.name}: missing required argument(s) ${missing.join(", ")}. ` +
+            `This tool takes: ${acceptedArgs(String(p.name)).join(", ")}.`), isError: true });
+        } else {
+          reply(call(cfg, String(p.name), args));
+        }
       } else if (req.id !== undefined) {
         send({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: `unknown method ${req.method}` } });
       }
