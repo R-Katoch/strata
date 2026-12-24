@@ -2,6 +2,7 @@ import { gzipSync } from "node:zlib";
 import type { Index } from "./index-model.js";
 import type { SymbolGraph } from "./graph.js";
 import { projectGraph, type GraphView, type NodeKind } from "./graph-view.js";
+import { findRegions, findFlows, type Region, type Flow } from "./regions.js";
 
 /**
  * The graph, packed small enough to put in a page.
@@ -43,6 +44,8 @@ export interface ExplorerPack {
   b64: string;
   nodes: number;
   edges: number;
+  regions: number;
+  flows: number;
   /** Unreferenced constants omitted, across the estate. */
   dropped: number;
   /** Uncompressed and on-the-wire sizes, for the build log. */
@@ -59,6 +62,10 @@ interface Packed {
   E: number[];
   /** Per-edge evidence, `repo/path:line`, interned; 0 means none. */
   W: number[]; wt: string[];
+  /** Named parts of the system, so the explorer opens on something. */
+  rg: Array<{ l: string; r: string; c: number; m: number[] }>;
+  /** Named routes through the code, from a request to the data it reaches. */
+  fl: Array<{ l: string; e: string; s: number[] }>;
   /**
    * Unreferenced constants left out, per repository.
    *
@@ -67,6 +74,10 @@ interface Packed {
    */
   drop: Record<string, number>;
 }
+
+/** The endpoint node id, which graph-view keys by repo as well as method and path. */
+const nodeIdOf = (repo: string, method: string, path: string): string =>
+  `endpoint:${repo}:${method} ${path}`;
 
 export function packExplorer(ix: Index, g: SymbolGraph | null): ExplorerPack {
   const v: GraphView = projectGraph(ix, g);
@@ -108,7 +119,7 @@ export function packExplorer(ix: Index, g: SymbolGraph | null): ExplorerPack {
 
   const p: Packed = {
     kt, rt, ft, xt, et, wt, drop,
-    L: [], K: [], R: [], F: [], N: [], X: [], E: [], W: [],
+    L: [], K: [], R: [], F: [], N: [], X: [], E: [], W: [], rg: [], fl: [],
   };
 
   for (const nid of keep) {
@@ -131,12 +142,55 @@ export function packExplorer(ix: Index, g: SymbolGraph | null): ExplorerPack {
     }
   }
 
+  // ── regions and flows ─────────────────────────────────────────────────────────────
+  // Computed here, once, rather than in the browser: label propagation over 66,000 nodes is
+  // not something to do on page load, and the result has to be identical for everyone.
+  const N = keep.length;
+  const callsOut: Int32Array[] = new Array(N);
+  const callsBoth: Int32Array[] = new Array(N);
+  const dataOut: Int32Array[] = new Array(N);
+  {
+    const co: number[][] = [], cb: number[][] = [], dd: number[][] = [];
+    for (let i = 0; i < N; i++) { co[i] = []; cb[i] = []; dd[i] = []; }
+    for (const list of v.out.values()) {
+      for (const e of list) {
+        const a = slot.get(e.from), b = slot.get(e.to);
+        if (a === undefined || b === undefined) continue;
+        if (e.kind === "calls") { co[a]!.push(b); cb[a]!.push(b); cb[b]!.push(a); }
+        else if (e.kind === "reads" || e.kind === "writes") dd[a]!.push(b);
+      }
+    }
+    for (let i = 0; i < N; i++) {
+      callsOut[i] = Int32Array.from(co[i]!);
+      callsBoth[i] = Int32Array.from(cb[i]!);
+      dataOut[i] = Int32Array.from(dd[i]!);
+    }
+  }
+  const nodeAt = (i: number) => v.nodes.get(keep[i]!)!;
+  const regions: Region[] = findRegions(
+    N, callsBoth,
+    (i) => nodeAt(i).repo ?? "", (i) => nodeAt(i).file ?? "", (i) => nodeAt(i).label,
+  );
+  const endpointsFor = (g?.endpoints ?? []).map((e) => ({
+    node: slot.get(nodeIdOf(e.repo, e.method, e.path)) ?? -1,
+    handler: e.handler ? slot.get(`sym:${e.ref}:${e.handler}`) : undefined,
+    label: `${e.method} ${e.path}`,
+  })).filter((e) => e.node >= 0);
+  const flows: Flow[] = findFlows(
+    endpointsFor, callsOut, dataOut,
+    (i) => nodeAt(i).label, (i) => nodeAt(i).kind,
+  );
+  p.rg = regions.map((r) => ({ l: r.label, r: r.repo, c: Math.round(r.cohesion * 100) / 100, m: r.members }));
+  p.fl = flows.map((f) => ({ l: f.label, e: f.ends, s: f.steps }));
+
   const raw = JSON.stringify(p);
   const b64 = gzipSync(raw, { level: 9 }).toString("base64");
   return {
     b64,
     nodes: keep.length,
     edges: p.W.length,
+    regions: p.rg.length,
+    flows: p.fl.length,
     dropped: Object.values(drop).reduce((a, b) => a + b, 0),
     rawBytes: raw.length,
     packedBytes: b64.length,

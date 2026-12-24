@@ -636,6 +636,8 @@ async function main(): Promise<number> {
       console.log(`  explorer: ${pack.nodes.toLocaleString()} nodes, ` +
         `${pack.edges.toLocaleString()} edges ` +
         `(${Math.round(pack.rawBytes / 1024)}kB packed to ${Math.round(pack.packedBytes / 1024)}kB)`);
+      console.log(`  ${pack.regions} named region(s) and ${pack.flows} flow(s), so the graph ` +
+        `opens on something rather than an empty canvas`);
       if (pack.dropped) {
         console.log(`  ${pack.dropped.toLocaleString()} unreferenced constants left out of the page ` +
           `so search stays usable; the index still has them.`);

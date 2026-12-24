@@ -118,6 +118,15 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 .chip input{margin:0}
 .chip.off{opacity:.45}
 .legend-dot{width:9px;height:9px;border-radius:50%;display:inline-block;border:2px solid}
+.tabs{display:flex;border-bottom:1px solid var(--line)}
+.tabs button{flex:1;background:none;border:0;border-bottom:2px solid transparent;padding:9px 4px;
+  font:inherit;font-size:12px;color:var(--muted);cursor:pointer;letter-spacing:.02em}
+.tabs button.on{color:var(--ink);border-bottom-color:var(--accent);font-weight:650}
+.tabs button:hover{color:var(--ink)}
+.hit .meta{float:right;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.flow-end{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:1px}
+.flow-end.data{background:var(--d)} .flow-end.stream{background:var(--warn)} .flow-end.code{background:var(--muted)}
+
 
 .exp{display:grid;grid-template-columns:300px 1fr;gap:0;border:1px solid var(--line);
   border-radius:10px;background:var(--panel);overflow:hidden;min-height:540px}
@@ -203,6 +212,7 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
   outwards — each step carries the file and line it was read from.</p>
   <div class="exp" id="exp">
     <div class="exp-side">
+      <div class="tabs" id="tabs"></div>
       <div class="pad">
         <input type="search" id="gq" placeholder="Search the graph…" aria-label="Search the graph"
           autocomplete="off" spellcheck="false">
@@ -1244,15 +1254,99 @@ function boot(P) {
     }
   }
 
+
+  // ── regions and flows: somewhere to start ─────────────────────────────────────────
+  // The graph opens on these rather than on an empty canvas and a search box. Both were
+  // computed when the page was built, over the same edges everything else here uses.
+  const REGIONS = P.rg || [], FLOWS = P.fl || [];
+  const tabsEl = document.getElementById("tabs");
+  let tab = REGIONS.length ? "regions" : "search";
+
+  function drawTabs() {
+    tabsEl.innerHTML = "";
+    const defs = [
+      ["regions", "Regions", REGIONS.length],
+      ["flows", "Flows", FLOWS.length],
+      ["search", "Search", 0],
+    ];
+    for (const d of defs) {
+      if (d[2] === 0 && d[0] !== "search") continue;
+      const b = el("button", tab === d[0] ? "on" : "", d[1] + (d[2] ? " " + d[2] : ""));
+      b.type = "button";
+      b.onclick = function () { tab = d[0]; drawTabs(); drawList(); };
+      tabsEl.appendChild(b);
+    }
+    q.style.display = tab === "search" ? "" : "none";
+  }
+
+  /** Draw a region: its best-connected members and the calls between them. */
+  function showRegion(r) {
+    clear();
+    // Most-connected first - a region's hubs are what it is ABOUT, and the budget is small
+    // enough that taking them in file order would show its least interesting corner.
+    const ranked = r.m.slice().sort(function (a, b) { return degree(b) - degree(a); });
+    for (const i of ranked) if (!add(i)) break;
+    selected = ranked[0];
+    settle();
+    drawDetail();
+    say(r.l + " - " + r.m.length + " function(s) in " + r.r
+      + ", " + Math.round(r.c * 100) + "% of their calls stay inside this part"
+      + (live.size < r.m.length ? "; the " + live.size + " best-connected are drawn" : "") + ".");
+  }
+
+  /** Draw a flow: the chain from a route to the data it reaches. */
+  function showFlow(f) {
+    clear();
+    let prev;
+    for (const i of f.s) { add(i, prev); prev = i; }
+    selected = f.s[0];
+    settle();
+    drawDetail();
+    const names = f.s.map(function (i) { return P.L[i]; });
+    say(names.join("  →  "));
+  }
+
+  function drawList() {
+    if (tab === "search") { drawHits(search(q.value)); return; }
+    hits.innerHTML = "";
+    const rows = tab === "regions" ? REGIONS : FLOWS;
+    if (!rows.length) {
+      hits.appendChild(el("p", "empty", "Nothing here — this page was built without the symbol layer."));
+      return;
+    }
+    hits.appendChild(el("p", "ev", tab === "regions"
+      ? "Parts of the system that call themselves more than anything else. Click one to draw it."
+      : "A request followed through the code until it reaches data. Click one to draw the chain."));
+    for (const r of rows) {
+      const b = el("button", "hit");
+      b.type = "button";
+      const nm = el("span", "nm");
+      if (tab === "flows") {
+        const dot = el("span", "flow-end " + r.e);
+        nm.appendChild(dot);
+      }
+      nm.appendChild(document.createTextNode(tab === "regions" ? r.l : r.l));
+      b.appendChild(nm);
+      b.appendChild(el("span", "sub", tab === "regions"
+        ? r.r + "  ·  " + r.m.length + " functions  ·  " + Math.round(r.c * 100) + "% internal"
+        : r.s.length + " steps"));
+      b.onclick = tab === "regions"
+        ? function () { showRegion(r); }
+        : function () { showFlow(r); };
+      hits.appendChild(b);
+    }
+  }
+
   let timer = null;
   q.oninput = function () {
     clearTimeout(timer);
-    timer = setTimeout(function () { drawHits(search(q.value)); }, 90);
+    timer = setTimeout(function () { tab = "search"; drawTabs(); drawHits(search(q.value)); }, 90);
   };
 
   apply();
   drawBar();
-  drawHits({ rows: [], total: 0 });
+  drawTabs();
+  drawList();
   drawDetail();
   draw();
 }

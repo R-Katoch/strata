@@ -113,7 +113,7 @@ function stubDom(html: string): { ids: Map<string, any>; run: () => Promise<void
     createTextNode: (t: string) => ({ tag: "#text", children: [], textContent: String(t), find: () => [] }),
   };
   for (const id of ["stats", "map", "shared", "lineage", "gaps", "repos", "fresh", "q", "exp",
-                    "hits", "expMain", "gq", "canvas", "bar", "hint", "sharedCap"]) {
+                    "hits", "expMain", "gq", "canvas", "bar", "hint", "sharedCap", "tabs"]) {
     ids.set(id, make("div"));
   }
   const grab = (id: string): string => {
@@ -171,6 +171,35 @@ async function openPage(ix: Index, g: SymbolGraph) {
   return { dom, q, pick, press, canvas, hitsFor, settle,
            detail: () => dom.ids.get("expMain")!, note: () => dom.ids.get("bar")!.textContent };
 }
+
+test("the graph opens on named regions rather than an empty canvas", async () => {
+  // An explorer that opens on a search box asks the reader to already know the name of the
+  // thing they are looking for. Regions and flows are what give it somewhere to start.
+  const { ix, g } = fixture();
+  // Enough call edges for a region to exist at all.
+  for (let i = 0; i < 8; i++) {
+    g.nodes.push({ id: `api:pay/p${i}.ts:step${i}`, repo: "api", ref: "main", path: `pay/p${i}.ts`, name: `step${i}`, kind: "function", line: 1, endLine: 5, exported: true });
+  }
+  for (let i = 0; i < 7; i++) {
+    g.edges.push({ from: `api:pay/p${i}.ts:step${i}`, to: `api:pay/p${i + 1}.ts:step${i + 1}`, kind: "calls", repo: "api", ref: "main" });
+  }
+  const pack = packExplorer(ix, g);
+  assert.ok(pack.regions > 0, "no region was found in a connected call graph");
+
+  const dom = stubDom(renderPage(buildUiData(ix, g, "test"), pack));
+  await dom.run();
+  const tabs = dom.ids.get("tabs")!.textContent;
+  assert.ok(/Regions/.test(tabs), `the sidebar offers no regions: ${tabs}`);
+  // The list is shown without anybody typing.
+  const listed = dom.ids.get("hits")!.find((x: any) => x.tag === "button");
+  assert.ok(listed.length > 0, "the regions list rendered nothing");
+
+  // Clicking one draws it.
+  listed[0].onclick();
+  await new Promise((r) => setTimeout(r, 200));
+  const drawn = dom.ids.get("canvas")!.find((x: any) => x.tag === "circle").length;
+  assert.ok(drawn > 1, `clicking a region drew ${drawn} node(s)`);
+});
 
 test("the shipped page script boots and offers its questions", async () => {
   const { dom, canvas } = await openPage(...Object.values(fixture()) as [Index, SymbolGraph]);
