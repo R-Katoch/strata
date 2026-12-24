@@ -543,17 +543,26 @@ export function saveIndex(cfg: GraphConfig, ix: Index): string {
  * the next question instead of serving a stale answer until the server restarts — which would
  * trade one bug for a worse one.
  */
-const cache = new Map<string, { mtimeMs: number; size: number; value: unknown }>();
+const cache = new Map<string, { stamp: string; value: unknown }>();
 
 function loadCached<T>(file: string, what: string): T {
   if (!existsSync(file)) throw new Error(`no ${what} at ${file} — run \`strata build\` first`);
-  const st = statSync(file);
+  // Nanosecond mtime, size AND inode.
+  //
+  // Millisecond mtime plus size is not enough to notice a rebuild: filesystem timestamp
+  // resolution is coarse on some systems, and an index rebuilt from the same repositories is
+  // very often the same length. The MCP server is long-lived and answers many calls from this
+  // cache, so a miss there means serving yesterday's answer with today's confidence.
+  //
+  // The inode closes it: every write here goes through writeJsonAtomic, which renames a new
+  // file into place, so a rebuilt index is a DIFFERENT inode even if its timestamp and size
+  // are identical.
+  const st = statSync(file, { bigint: true });
+  const stamp = `${st.mtimeNs}:${st.size}:${st.ino}`;
   const hit = cache.get(file);
-  // Size as well as mtime: two writes inside the same millisecond are possible, and a
-  // same-mtime different-size file is certainly not the one that was parsed.
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.value as T;
+  if (hit && hit.stamp === stamp) return hit.value as T;
   const value = JSON.parse(readFileSync(file, "utf8")) as T;
-  cache.set(file, { mtimeMs: st.mtimeMs, size: st.size, value });
+  cache.set(file, { stamp, value });
   return value;
 }
 

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { renderEnv, parseEnv, type DiscoveredVar } from "../src/discover.js";
+import { renderEnv, parseEnv, datastoreEntries, type DiscoveredVar } from "../src/discover.js";
 
 const v = (name: string, kind: DiscoveredVar["kind"] = "other"): DiscoveredVar =>
   ({ name, kind, sites: [`svc/app.ts:1`], count: 1 });
@@ -38,4 +38,20 @@ test("a value containing = survives intact", () => {
   // Connection strings routinely carry `?opt=val&x=y`; splitting on every `=` corrupts them.
   const e = parseEnv("PG=postgres://u:p@h/db?sslmode=require&foo=bar\n");
   assert.equal(e.PG, "postgres://u:p@h/db?sslmode=require&foo=bar");
+});
+
+test("a connection variable is recognised by every suffix it is trimmed by", () => {
+  // Classification and naming used two different suffix lists. CONN and STRING were trimmed
+  // when naming a datastore but never recognised as a connection, so ORDERS_CONN was filed as
+  // miscellaneous instead of being offered as a datastore to configure.
+  const vars: DiscoveredVar[] = [
+    v("ORDERS_CONN", "datastore"), v("PG_URL", "datastore"),
+    v("REDIS_CONNECTION_STRING", "datastore"),
+  ];
+  const names = datastoreEntries(vars).map((d) => d.name);
+  assert.equal(names.length, 3, `not every connection became a datastore: ${names.join(", ")}`);
+  // The suffix is trimmed off the datastore's name, whichever suffix it was.
+  assert.ok(names.includes("orders"), names.join(", "));
+  assert.ok(names.includes("pg"), names.join(", "));
+  assert.ok(names.includes("redis"), names.join(", "));
 });

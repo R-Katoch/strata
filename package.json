@@ -30,7 +30,6 @@
   "files": [
     "dist/",
     "README.md",
-    "LICENSE",
     "graph.example.yml"
   ],
   "license": "UNLICENSED",

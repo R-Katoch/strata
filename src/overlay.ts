@@ -90,10 +90,18 @@ export interface TicketGraph {
   supersedes: string[];
 }
 
-function git(dir: string, args: string[]): Promise<{ code: number; out: string }> {
+/**
+ * Run git, keeping stdout and stderr apart.
+ *
+ * They used to be merged, so a failed command handed its ERROR TEXT back as `out` — and
+ * callers that split `out` on NUL to read `--name-status` records parsed the error message as
+ * a diff. Keeping them separate means a caller that ignores `code` reads an empty result
+ * rather than nonsense.
+ */
+function git(dir: string, args: string[]): Promise<{ code: number; out: string; err: string }> {
   return new Promise((ok) => {
-    execFile("git", ["-C", dir, ...args], { maxBuffer: 64 << 20, timeout: 120_000 }, (err, stdout, stderr) =>
-      ok({ code: err ? 1 : 0, out: (stdout || stderr || "").toString() }));
+    execFile("git", ["-C", dir, ...args], { maxBuffer: 64 << 20, timeout: 120_000 }, (e, stdout, stderr) =>
+      ok({ code: e ? 1 : 0, out: (stdout ?? "").toString(), err: (stderr ?? "").toString() }));
   });
 }
 
@@ -208,15 +216,37 @@ export async function buildTicket(
     endpoints: [], outbound: [], topics: [], sinks: [], sources: [], supersedes: [],
   };
 
+  /**
+   * Record a worktree that could not be used, rather than only mentioning it.
+   *
+   * A skipped repo used to leave NOTHING in the ticket graph — just a line on stderr at build
+   * time. `strata impact` is usually read later, often by an agent in another session, and it
+   * showed a clean two-repo report for a three-repo ticket with nothing saying the third was
+   * ever in scope. The "unrelated branch" case below always persisted its warning; these did
+   * not, which made the omission look deliberate.
+   */
+  const skip = (repo: string, path: string, warning: string): void => {
+    onProgress(`  ${repo}: ${warning}`);
+    tg.worktrees.push({
+      repo, path, branch: "", baseRef: "", baseSha: "",
+      changed: [], deleted: [], skipped: 0, dirty: false, baseAhead: 0, warning,
+    });
+  };
+
   for (const wt of worktrees) {
     const dir = resolve(wt.path);
-    if (!existsSync(join(dir, ".git"))) { onProgress(`  ${wt.path}: not a worktree — skipped`); continue; }
+    if (!existsSync(join(dir, ".git"))) {
+      skip(wt.repo, wt.path, `${wt.path} is not a worktree, so nothing from this repo is in this ticket graph`);
+      continue;
+    }
 
     const repoCfg = cfg.repos.find((r) => r.name === wt.repo);
     const refs = repoCfg?.refs?.length ? repoCfg.refs : cfg.refs;
     const indexed = refs.filter((r) => base.refs.some((b) => b.repo === wt.repo && b.ref === r));
     if (!indexed.length) {
-      onProgress(`  ${wt.repo}: no indexed branch to base on — run \`strata build\` first`);
+      skip(wt.repo, wt.path,
+        `no indexed branch to base on, so nothing from this repo is in this ticket graph — ` +
+        `run \`strata build\` for it first`);
       continue;
     }
 

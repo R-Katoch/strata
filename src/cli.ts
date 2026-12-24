@@ -327,6 +327,10 @@ async function main(): Promise<number> {
     const out = emitSkills(cfg, ix, root, configPath);
     console.log(`\nWrote ${out.skills.length} Claude skills:`);
     for (const s of out.skills) console.log(`  ${s}`);
+    if (out.kept?.length) {
+      console.log(`\nLeft alone — these carry your edits, so they were not overwritten:`);
+      for (const k of out.kept) console.log(`  ${k}`);
+    }
     console.log(`\nWrote ${out.mcpConfig}`);
     console.log(`\nTo use it from Claude Code anywhere:\n\n    ${out.registerCommand}\n`);
     console.log(`Try it:\n\n    strata status\n    strata blast <table>\n`);
@@ -408,6 +412,7 @@ async function main(): Promise<number> {
     const root = dirname(configPath);
     const out = emitSkills(cfg, loadIndex(cfg), root, configPath);
     for (const s of out.skills) console.log(`wrote ${s}`);
+    for (const k of out.kept ?? []) console.log(`kept  ${k}  (your edits — not overwritten)`);
     console.log(`wrote ${out.mcpConfig}`);
     console.log(`\n    ${out.registerCommand}`);
     return 0;

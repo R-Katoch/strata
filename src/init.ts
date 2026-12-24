@@ -74,6 +74,28 @@ export interface InitOptions {
 
 const say = (s = "") => console.log(s);
 
+/**
+ * Make sure the credentials this command is about to ask for cannot be committed.
+ *
+ * `strata init` writes a real `.env` into the project and tells the reader to paste live
+ * connection strings into it, and `.strata/` holds the index built from their code. Neither
+ * was ever protected: in a repo without a blanket rule already, the next `git add .` commits
+ * both. Appended to, never rewritten, and only for entries that are genuinely absent.
+ */
+function protectSecrets(dir: string, say: (s?: string) => void): void {
+  const wanted = [".env", ".env.local", ".strata/"];
+  const path = join(dir, ".gitignore");
+  const current = existsSync(path) ? readFileSync(path, "utf8") : "";
+  const lines = current.split("\n").map((l) => l.trim());
+  // A broader rule already covering the file counts; do not add a duplicate beside it.
+  const missing = wanted.filter((w) => !lines.includes(w) && !lines.includes(w.replace(/\/$/, "")));
+  if (!missing.length) return;
+  const header = current.includes("# strata") ? "" : "\n# strata — credentials and the index built from your code\n";
+  writeFileSync(path, (current && !current.endsWith("\n") ? `${current}\n` : current) +
+    header + missing.join("\n") + "\n");
+  say(`  .gitignore: added ${missing.join(", ")} so credentials are not committed`);
+}
+
 function statePath(configPath: string): string {
   return join(dirname(resolve(configPath)), ".strata", "init.json");
 }
@@ -210,6 +232,7 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
           sites: [`${st.forge} username (needed only for an app password, not a token)`], count: 1 });
       }
       const existing = existsSync(envPath) ? readFileSync(envPath, "utf8") : "";
+      protectSecrets(dirname(envPath), say);
       writeFileSync(envPath, renderEnv(required, existing, required.map((r) => r.name)));
       say();
       say(`Wrote ${envPath}`);
@@ -380,6 +403,7 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
         `${st.datastores.length} datastore(s).`);
     const required = [st.tokenEnv, ...(st.userEnv ? [st.userEnv] : [])].filter(Boolean);
     const existing = existsSync(envPath) ? readFileSync(envPath, "utf8") : "";
+    protectSecrets(dirname(cfgPath), say);
     const forgeVars: DiscoveredVar[] = required.map((name) => ({
       name, kind: "other" as const, sites: [`${st!.forge} API access`], count: 1,
     }));

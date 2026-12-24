@@ -85,7 +85,16 @@ const ENGINES: Array<[RegExp, string]> = [
  * to fill in — noise the reader has to recognise and dismiss, which is exactly what makes a
  * generated file get ignored.
  */
-const CONNECTION = /(_|^)(URL|URI|DSN|CONNECTION|CONNECTION_STRING|ENDPOINT)$/;
+/**
+ * Suffixes that mean "this variable holds a connection".
+ *
+ * One list, used both to CLASSIFY a variable and to trim the suffix off when naming the
+ * datastore. They used to be two lists that disagreed — `CONN` and `STRING` were trimmed but
+ * never recognised — so `ORDERS_CONN` was filed away as miscellaneous instead of being
+ * offered as a datastore to configure.
+ */
+const CONNECTION_SUFFIXES = ["URL", "URI", "DSN", "CONNECTION_STRING", "CONNECTION", "CONN", "ENDPOINT", "STRING"];
+const CONNECTION = new RegExp(`(_|^)(${CONNECTION_SUFFIXES.join("|")})$`);
 
 /**
  * A bare host is NOT a connection string.
@@ -279,7 +288,7 @@ export function datastoreEntries(vars: DiscoveredVar[]): Array<{
     // `PG_DEV_URL` -> `pg-dev`; `CLICKHOUSE_URL` -> `clickhouse`. A readable handle, derived
     // rather than invented, so the entry can be matched to the variable at a glance.
     const base = v.name
-      .replace(/_(URL|URI|DSN|CONNECTION|CONN|STRING)$/i, "")
+      .replace(new RegExp(`_(${CONNECTION_SUFFIXES.join("|")})$`, "i"), "")
       .toLowerCase().replace(/_/g, "-");
     let name = base;
     for (let i = 2; seen.has(name); i++) name = `${base}-${i}`;

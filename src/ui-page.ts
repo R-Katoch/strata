@@ -198,6 +198,7 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
   business; a table three use is everyone's. Strongest relationship first —
   <b>WRITES</b> breaks loudly, <b>PROJECTS</b> breaks quietly in a report somebody reads on Monday.</p>
   <input type="search" id="q" placeholder="Filter tables or services…" aria-label="Filter tables">
+  <p class="note" id="sharedCap" style="margin:0 0 10px"></p>
   <div class="scroll scrollx"><table id="shared"><thead><tr><th>Table</th><th>Touched by</th></tr></thead><tbody></tbody></table></div>
 
   <h2>Where warehouse data comes from</h2>
@@ -347,6 +348,11 @@ document.getElementById("fresh").textContent = stale
 })();
 
 // ── shared tables ───────────────────────────────────────────────────────────────────
+const sharedCap = document.getElementById("sharedCap");
+if (sharedCap && D.sharedTotal > D.shared.length) {
+  sharedCap.textContent = "Showing " + D.shared.length + " of " + D.sharedTotal
+    + " tables touched by more than one service — ask for the rest with: strata blast <table>";
+}
 const tbody = document.querySelector("#shared tbody");
 function drawShared(filter) {
   tbody.textContent = "";
