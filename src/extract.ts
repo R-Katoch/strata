@@ -580,10 +580,50 @@ function cleanSql(text: string): string {
     .replace(/\bat\s+time\s+zone\b/gi, blank)
     // Bind parameters are not columns either. `:riderId`, `$1`, `@name` are placeholders the
     // driver fills — reporting them as columns invents fields no table has.
-    .replace(/[:@][A-Za-z_][A-Za-z0-9_]*|\$\d+/g, blank);
+    .replace(/[:@][A-Za-z_][A-Za-z0-9_]*|\$\d+/g, blank)
+    // A comment is prose. Its words are not columns, and a semicolon inside one must not end
+    // a statement.
+    .replace(/--[^\n]*/g, blank)
+    .replace(/\/\*[\s\S]*?\*\//g, blank);
 }
 
-export function extractSql(src: string): Extraction {
+/**
+ * Split a file that is SQL end to end into statements.
+ *
+ * `extractSql` finds SQL by looking INSIDE JavaScript string literals, so a plain `.sql` file
+ * — whose SQL is not inside any delimiter — yielded nothing at all, and nothing marked it as
+ * unread either. A repo of reporting and seed scripts looked indexed while every column fact
+ * in it was missing.
+ *
+ * Split on the CLEANED text so a semicolon inside a quoted value or a comment does not end a
+ * statement, but slice the ORIGINAL, because the evidence a reader checks has to be the real
+ * line.
+ */
+function sqlStatements(src: string): Array<{ text: string; line: number }> {
+  const cleaned = cleanSql(src);
+  const out: Array<{ text: string; line: number }> = [];
+  let start = 0, line = 1;
+  const push = (end: number, startLine: number): void => {
+    const text = src.slice(start, end);
+    if (!text.trim()) return;
+    // Report from the statement's first real character, not from the semicolon before it.
+    const lead = text.length - text.trimStart().length;
+    const skipped = text.slice(0, lead).split("\n").length - 1;
+    out.push({ text, line: startLine + skipped });
+  };
+  let startLine = 1;
+  for (let i = 0; i < cleaned.length; i++) {
+    if (cleaned[i] === "\n") line++;
+    if (cleaned[i] !== ";") continue;
+    push(i, startLine);
+    start = i + 1;
+    startLine = line;
+  }
+  push(src.length, startLine);
+  return out;
+}
+
+export function extractSql(src: string, path = ""): Extraction {
   const hits: Hit[] = [];
   const unsure: Extraction["unsure"] = [];
 
@@ -592,7 +632,9 @@ export function extractSql(src: string): Extraction {
   // (nested value)'` — registered `label` as a common table expression for the whole file,
   // and every real `FROM label` in it was then dropped with no gap recorded. Reading the
   // cleaned text means a string literal cannot name a CTE, because it is no longer there.
-  const frags = sqlFragments(src).map((frag) => ({ ...frag, sql: cleanSql(frag.text) }));
+  const whole = path.toLowerCase().endsWith(".sql");
+  const frags = (whole ? sqlStatements(src) : sqlFragments(src))
+    .map((frag) => ({ ...frag, sql: cleanSql(frag.text) }));
 
   // Every CTE named anywhere in this file, so a `FROM <cte>` in another fragment is not
   // mistaken for a table.

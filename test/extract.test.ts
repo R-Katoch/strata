@@ -200,3 +200,26 @@ test("a real common table expression is still not counted as a table", () => {
   assert.ok(tables.has("orders"));
   assert.ok(!tables.has("recent"), "the CTE was reported as a table");
 });
+
+test("a .sql file is read as SQL, not hunted for string literals", () => {
+  // extractSql finds SQL inside JS string literals, so a plain .sql file yielded nothing at
+  // all — and nothing marked it unread either. A repo of reporting scripts looked indexed
+  // while every column fact in it was missing.
+  const src = [
+    "-- daily report; do not drop",
+    "SELECT o.id, c.email",
+    "  FROM orders o JOIN customers c ON c.id = o.customer_id",
+    " WHERE o.status = 'open;pending';",
+    "",
+    "UPDATE stock SET on_hand = 0 WHERE sku = 'X';",
+  ].join("\n");
+  const { hits } = extractSql(src, "report.sql");
+  const tables = new Set(hits.map((h) => h.table));
+  assert.deepEqual([...tables].sort(), ["customers", "orders", "stock"]);
+  // A semicolon inside a comment or a quoted value must not end a statement.
+  assert.ok(hits.some((h) => h.table === "orders" && h.column === "status"),
+    "the statement was split at the semicolon inside the quoted value");
+  assert.ok(hits.some((h) => h.table === "stock" && h.kind === "WRITES"));
+  // The same text in a .js file is not SQL at the top level and must stay empty.
+  assert.equal(extractSql(src, "report.js").hits.length, 0);
+});

@@ -193,7 +193,7 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
         continue;
       }
 
-      const sql = extractSql(src);
+      const sql = extractSql(src, path);
       const defs = extname(path) === ".sql" || /migration|model|entit/i.test(path)
         ? extractDefinitions(src, path)
         : [];
