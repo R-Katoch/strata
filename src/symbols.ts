@@ -380,7 +380,18 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
         const fnLike = init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init));
         const id = add(d.name.text, fnLike ? "function" : "const", d, exported);
         if (init) {
-          scope.push(id);
+          /**
+           * A plain variable does not OWN the calls in its initializer.
+           *
+           * `const base = await basePrice(sku)` inside `quote` made `base` the caller, so the
+           * call graph recorded `base calls basePrice` and `quote` called nothing. On this
+           * estate 50,225 of 192,000 call edges hung off variable names that way, which
+           * fragments every caller query and every region built from them. A function-valued
+           * variable is a real owner; so is a module-level one with nothing around it. An
+           * ordinary local in the middle of a function is neither.
+           */
+          const owns = fnLike || !scope.length;
+          if (owns) scope.push(id);
           // Walk the initializer ITSELF when it is an object literal, not its children: the
           // object-literal branch below is what turns function-valued properties into
           // symbols, and descending past the object meant it never saw one. A helper written
@@ -389,9 +400,14 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
           // attributed to `mx` rather than to the function that actually reads the column.
           // …and the same for a class expression: descending past it meant the branch that
           // tracks the enclosing class name never saw it.
-          if (!fnLike && (ts.isObjectLiteralExpression(init) || ts.isClassExpression(init))) walk(init);
-          else init.forEachChild(walk);
-          scope.pop();
+          // The initializer ITSELF, not its children.
+          //
+          // `const base = basePrice(sku)` has the call AS the initializer, so descending to
+          // its children visited the callee name and the argument and never the call — the
+          // edge was lost outright. It only appeared when something wrapped it, which is why
+          // `const x = await f()` worked and `const x = f()` did not.
+          walk(init);
+          if (owns) scope.pop();
         }
       }
       return;

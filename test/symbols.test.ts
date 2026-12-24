@@ -339,7 +339,10 @@ test("a name with two conflicting declared types is left unresolved, not guessed
 function a() { const client: AlertClient = get(); client.raise(1); }
 function b() { const client: MailClient = get(); client.raise(2); }`;
   const { edges } = extractSymbols("svc", "main", "", "s.ts", src);
-  for (const e of edges.filter((x) => x.kind === "calls")) {
+  // Only the calls ON the contested receiver; the initializer's own call is a real edge too.
+  const onClient = edges.filter((x) => x.kind === "calls" && /raise/.test(x.raw ?? ""));
+  assert.ok(onClient.length >= 2, "the calls under test were not extracted");
+  for (const e of onClient) {
     assert.equal(e.raw, "raise", `a contested name was qualified anyway: ${e.raw}`);
   }
 });
@@ -401,4 +404,35 @@ const Watcher = class Named {
   const { edges } = extractSymbols("svc", "main", "", "s.ts", src);
   const call = edges.find((e) => e.kind === "calls");
   assert.equal(call?.raw, "AlertClient.raise", `receiver type was lost: ${call?.raw}`);
+});
+
+test("a call belongs to the function around it, not the variable holding the result", () => {
+  // `const base = await basePrice(sku)` inside `quote` made `base` the caller, so the graph
+  // recorded "base calls basePrice" and `quote` called nothing. 50,225 of 192,000 call edges
+  // hung off variable names that way, which fragments every caller query.
+  const src = `
+function quote(sku) {
+  const base = basePrice(sku);
+  const extra = surcharge(sku);
+  return base + extra;
+}`;
+  const { nodes, edges } = extractSymbols("svc", "main", "", "p.ts", src);
+  const quote = nodes.find((n) => n.name === "quote")!;
+  const calls = edges.filter((e) => e.kind === "calls");
+  assert.equal(calls.length, 2, `expected two calls, got ${calls.map((c) => c.raw).join(", ")}`);
+  for (const c of calls) {
+    assert.equal(c.from, quote.id, `a call was attributed to ${c.from}, not to quote`);
+  }
+  // The variables are still symbols — they are just not the caller.
+  assert.ok(nodes.some((n) => n.name === "base" && n.kind === "const"));
+});
+
+test("a module-level variable still owns the calls in its initializer", () => {
+  // There is no function around it, so the declaration really is the best owner available.
+  const src = `const client = makeClient(buildConfig());`;
+  const { nodes, edges } = extractSymbols("svc", "main", "", "m.ts", src);
+  const client = nodes.find((n) => n.name === "client")!;
+  const calls = edges.filter((e) => e.kind === "calls");
+  assert.ok(calls.length > 0, "the module-level calls were dropped");
+  for (const c of calls) assert.equal(c.from, client.id);
 });
