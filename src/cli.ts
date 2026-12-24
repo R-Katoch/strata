@@ -17,6 +17,7 @@ import { looksLikeCdc, DEBEZIUM_TEMPLATE } from "./pipeline.js";
 import { buildUiData } from "./ui.js";
 import { projectGraph, neighbours, path as graphPath, findNodes, nodeId } from "./graph-view.js";
 import { renderPage } from "./ui-page.js";
+import { packExplorer } from "./explorer.js";
 import { readCatalog, saveCatalog, loadCatalog, envFor, envFile, LIMITS } from "./catalog.js";
 import { endpoints, serviceGraph, endpointCallers, didYouMean, lineage, pipelineSummary, streamGraph, branches } from "./query-api.js";
 
@@ -483,10 +484,20 @@ async function main(): Promise<number> {
       } catch { return "unknown"; }
     })();
     const out = resolve(arg(argv, "out") ?? join(resolve(cfg.root, cfg.out), "graph.html"));
-    const html = renderPage(buildUiData(ix, g, version));
+    const pack = g ? packExplorer(ix, g) : null;
+    const html = renderPage(buildUiData(ix, g, version), pack);
     mkdirSync(dirname(out), { recursive: true });
     writeFileSync(out, html);
     console.log(`${out}  (${Math.round(html.length / 1024)}kB)`);
+    if (pack) {
+      console.log(`  explorer: ${pack.nodes.toLocaleString()} nodes, ` +
+        `${pack.edges.toLocaleString()} edges ` +
+        `(${Math.round(pack.rawBytes / 1024)}kB packed to ${Math.round(pack.packedBytes / 1024)}kB)`);
+      if (pack.dropped) {
+        console.log(`  ${pack.dropped.toLocaleString()} unreferenced constants left out of the page ` +
+          `so search stays usable; the index still has them.`);
+      }
+    }
     console.log(`\nOne file, no server and no network — open it, send it, or put it behind a link.`);
     if (!g) console.log(`No symbol layer in this index, so the service map is empty. Run \`strata build\`.`);
     return 0;

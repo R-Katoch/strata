@@ -1,4 +1,5 @@
 import type { UiData } from "./ui.js";
+import type { ExplorerPack } from "./explorer.js";
 
 /**
  * The page, as one file.
@@ -12,7 +13,7 @@ import type { UiData } from "./ui.js";
  * pictures and cannot point at anything. Services are placed on a ring ordered by how
  * connected they are, which is stable, and the same estate always draws the same way.
  */
-export function renderPage(d: UiData): string {
+export function renderPage(d: UiData, pack: ExplorerPack | null): string {
   const json = JSON.stringify(d).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en" data-theme-source="system">
@@ -86,6 +87,75 @@ input[type=search]:focus{outline:2px solid var(--accent);outline-offset:1px}
 footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
   color:var(--muted);font-size:12.5px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .muted{color:var(--muted)}
+/* ── explorer ───────────────────────────────────────────────────────────────── */
+.exp{display:grid;grid-template-columns:300px 1fr;gap:0;border:1px solid var(--line);
+  border-radius:10px;background:var(--panel);overflow:hidden;min-height:540px}
+.exp-side{border-right:1px solid var(--line);display:flex;flex-direction:column;min-width:0}
+.exp-side .pad{padding:12px 12px 0}
+.exp-side input[type=search]{margin-bottom:8px}
+.hits{overflow:auto;flex:1;padding:0 6px 10px}
+.hit{display:block;width:100%;text-align:left;background:none;border:0;border-radius:7px;
+  padding:7px 8px;cursor:pointer;color:var(--ink);font:inherit;font-size:13px;line-height:1.35}
+.hit:hover,.hit:focus-visible{background:var(--accent-soft);outline:none}
+.hit[aria-current=true]{background:var(--accent-soft);box-shadow:inset 2px 0 0 var(--accent)}
+.hit .nm{display:block;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hit .sub{display:block;color:var(--muted);font-size:11.5px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.exp-main{display:flex;flex-direction:column;min-width:0}
+.exp-head{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;gap:12px;
+  align-items:flex-start;flex-wrap:wrap;justify-content:space-between}
+.exp-head h3{margin:0;font-size:17px;letter-spacing:-.01em;word-break:break-word}
+.exp-head .where{color:var(--muted);font-size:12.5px;margin-top:3px}
+.exp-acts{display:flex;gap:7px;flex-wrap:wrap}
+.btn{background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:4px 10px;
+  font:inherit;font-size:12px;color:var(--ink);cursor:pointer;white-space:nowrap}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.btn.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.crumbs{padding:8px 18px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted);
+  display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.crumbs button{background:none;border:0;color:var(--accent);cursor:pointer;font:inherit;
+  font-size:12px;padding:0;text-decoration:underline;text-underline-offset:2px}
+.exp-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,340px);gap:0;flex:1;min-height:0}
+.exp-canvas{padding:10px;border-right:1px solid var(--line);min-width:0;display:flex;
+  align-items:center;justify-content:center}
+.exp-rel{overflow:auto;max-height:520px;padding:12px 14px;min-width:0}
+.relgrp{margin-bottom:14px}
+.relgrp h4{margin:0 0 5px;font-size:11px;text-transform:uppercase;letter-spacing:.07em;
+  color:var(--muted);display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.relgrp h4 b{font-variant-numeric:tabular-nums;color:var(--ink);font-size:12px}
+.rel{display:block;width:100%;text-align:left;background:none;border:0;border-left:2px solid var(--line);
+  border-radius:0 6px 6px 0;padding:4px 8px;margin-bottom:1px;cursor:pointer;color:var(--ink);
+  font:inherit;font-size:12.5px;line-height:1.35}
+.rel:hover,.rel:focus-visible{background:var(--accent-soft);border-left-color:var(--accent);outline:none}
+.rel .ev{display:block;color:var(--muted);font:11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.more{background:none;border:0;color:var(--accent);cursor:pointer;font:inherit;font-size:12px;
+  padding:3px 8px;text-decoration:underline;text-underline-offset:2px}
+.kind{display:inline-block;padding:0 6px;border-radius:999px;font-size:10.5px;font-weight:700;
+  letter-spacing:.03em;text-transform:uppercase;border:1px solid currentColor;margin-right:6px;
+  vertical-align:1px;white-space:nowrap}
+.n-service{color:var(--accent)} .n-table,.n-column{color:var(--d)}
+.n-endpoint{color:var(--stream)} .n-topic{color:var(--warn)}
+.n-function,.n-method{color:var(--f)} .n-class,.n-interface,.n-type,.n-enum,.n-const{color:var(--muted)}
+.g-node{cursor:pointer}
+.g-node circle{stroke-width:1.6;fill:var(--panel)}
+.g-node text{font-size:10.5px;fill:var(--ink);pointer-events:none}
+.g-node.focus circle{stroke-width:2.6;fill:var(--accent-soft)}
+.g-node:hover circle{stroke-width:2.6}
+.g-edge{fill:none;stroke:var(--line);stroke-width:1.4}
+.g-edge.in{stroke-dasharray:4 3}
+.g-lab{font-size:9px;fill:var(--muted);pointer-events:none}
+.empty{color:var(--muted);font-size:13px;padding:28px 18px;text-align:center;max-width:46ch;margin:0 auto}
+.pathbar{padding:10px 18px;border-bottom:1px solid var(--line);font-size:12.5px;
+  background:var(--accent-soft);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.pathbar code{font-size:11.5px}
+.chain{padding:12px 18px;border-bottom:1px solid var(--line);font-size:12.5px}
+.chain ol{margin:6px 0 0;padding-left:20px}
+.chain li{margin-bottom:3px}
+@media (max-width:900px){ .exp{grid-template-columns:1fr} .exp-side{border-right:0;
+  border-bottom:1px solid var(--line);max-height:280px} .exp-body{grid-template-columns:1fr}
+  .exp-canvas{border-right:0;border-bottom:1px solid var(--line)} }
 @media (max-width:620px){ .wrap{padding:24px 14px 60px} h1{font-size:21px} }
 </style>
 </head>
@@ -95,6 +165,21 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
     <h1>${esc(d.organisation)}<small>estate graph · built ${esc(d.builtAt.slice(0, 16).replace("T", " "))} UTC · strata ${esc(d.strataVersion)}</small></h1>
     <div class="stats" id="stats"></div>
   </header>
+
+<h2>Explore the graph</h2>
+  <p class="note">Every function, class, table column, route and topic in the estate is a node;
+  every call, read, write and request between them is an edge. Search for anything, then walk
+  outwards — each step carries the file and line it was read from.</p>
+  <div class="exp" id="exp">
+    <div class="exp-side">
+      <div class="pad">
+        <input type="search" id="gq" placeholder="Search the graph…" aria-label="Search the graph"
+          autocomplete="off" spellcheck="false">
+      </div>
+      <div class="hits" id="hits"></div>
+    </div>
+    <div class="exp-main" id="expMain"></div>
+  </div>
 
   <h2>How the services connect</h2>
   <p class="note">An HTTP call or a queue message between two services. Each edge was recovered
@@ -139,6 +224,7 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 </div>
 
 <script id="data" type="application/json">${json}</script>
+<script id="graph" type="application/octet-stream">${pack ? pack.b64 : ""}</script>
 <script>
 const D = JSON.parse(document.getElementById("data").textContent);
 const el = (t, c, x) => { const n = document.createElement(t); if (c) n.className = c; if (x != null) n.textContent = x; return n; };
@@ -321,6 +407,460 @@ for (const r of D.repos) {
   const g2 = el("td", null, r.facts.toLocaleString()); g2.style.textAlign = "right"; tr.appendChild(g2);
   rt.appendChild(tr);
 }
+
+// ── the explorer ────────────────────────────────────────────────────────────────────
+//
+// The rest of this page is a summary; this is the graph itself. It holds every node in the
+// estate so that search is complete, and draws only a neighbourhood, because a picture of
+// 32,000 nodes is a picture of nothing. Navigation is the feature: land on a node, see what
+// touches it, step to one of those, repeat.
+const GB = document.getElementById("graph");
+const EXP = document.getElementById("exp");
+
+function inflate(b64) {
+  const bin = Uint8Array.from(atob(b64), function (c) { return c.charCodeAt(0); });
+  if (typeof DecompressionStream !== "function") return Promise.reject(new Error("nogzip"));
+  const s = new Blob([bin]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Response(s).text().then(JSON.parse);
+}
+
+function expFail(msg) {
+  EXP.innerHTML = "";
+  const p = el("p", "empty", msg);
+  EXP.style.display = "block";
+  EXP.appendChild(p);
+}
+
+if (!GB || !GB.textContent.trim()) {
+  expFail("This page was built without the symbol layer, so there is no graph to explore. " +
+          "Run strata build, then strata ui.");
+} else {
+  // Decoding and starting fail for unrelated reasons, so they are reported separately.
+  // Folding them together tells somebody whose browser is fine that their data is corrupt.
+  inflate(GB.textContent.trim()).then(boot, function (e) {
+    expFail(e && e.message === "nogzip"
+      ? "This browser cannot decompress the graph (no DecompressionStream). Chrome 80, Safari 16.4 or Firefox 113 and later can."
+      : "The graph packed into this page could not be read.");
+  }).catch(function (e) {
+    expFail("The graph was read, but the explorer could not start: " + ((e && e.message) || e));
+  });
+}
+
+function boot(P) {
+  const n = P.L.length;
+  const kindOf = function (i) { return P.kt[P.K[i]]; };
+  const repoOf = function (i) { return P.rt[P.R[i]]; };
+  const fileOf = function (i) { return P.ft[P.F[i]]; };
+  const refOf  = function (i) { return P.xt[P.X[i]]; };
+
+  // Adjacency, both directions. "What does this reach" and "what reaches this" are asked
+  // about equally often, and walking a forward-only index backwards is the slow half.
+  const out = new Array(n), inc = new Array(n);
+  for (let i = 0; i < P.E.length; i += 3) {
+    const a = P.E[i], b = P.E[i + 1], k = P.E[i + 2], w = P.W[i / 3];
+    (out[a] || (out[a] = [])).push([b, k, w]);
+    (inc[b] || (inc[b] = [])).push([a, k, w]);
+  }
+
+  // "contains" was never stored — it is implied by a node's own repo, and by a column label
+  // being table.column. Rebuilding it here costs one pass and saved ~60% of the payload.
+  const byRepo = new Map(), colsOf = new Map(), svcOf = new Map();
+  for (let i = 0; i < n; i++) {
+    const k = kindOf(i);
+    if (k === "service") { svcOf.set(P.L[i], i); continue; }
+    const r = repoOf(i);
+    if (r) { let a = byRepo.get(r); if (!a) byRepo.set(r, a = []); a.push(i); }
+    if (k === "column") {
+      // Split on the LAST dot: a column name cannot contain one, a schema-qualified table
+      // name can. Splitting on the first would file pidge_dwh.trips.id under "pidge_dwh".
+      const t = P.L[i].slice(0, P.L[i].lastIndexOf("."));
+      let a = colsOf.get(t); if (!a) colsOf.set(t, a = []); a.push(i);
+    }
+  }
+  const tblOf = new Map();
+  for (let i = 0; i < n; i++) if (kindOf(i) === "table") tblOf.set(P.L[i], i);
+
+  const degree = function (i) {
+    return (out[i] ? out[i].length : 0) + (inc[i] ? inc[i].length : 0);
+  };
+
+  // ── search ────────────────────────────────────────────────────────────────────────
+  // Ranked, and deduplicated across branches: the same function on master and dev_v16 is one
+  // row, not two, because a reader searching for a name wants the thing, not its copies.
+  //
+  // Labels are lower-cased once, here, rather than 58,000 times per keystroke; and ranking
+  // goes through a position map rather than indexOf, which on a one-letter query turns a sort
+  // into a quadratic scan over every match in the estate.
+  const LOW = new Array(n);
+  for (let i = 0; i < n; i++) LOW[i] = P.L[i].toLowerCase();
+
+  const SHOW = 80;
+  function search(q) {
+    q = q.trim().toLowerCase();
+    if (!q) return { rows: [], total: 0 };
+    const exact = [], prefix = [], infix = [];
+    for (let i = 0; i < n; i++) {
+      const at = LOW[i].indexOf(q);
+      if (at === -1) continue;
+      (LOW[i].length === q.length ? exact : at === 0 ? prefix : infix).push(i);
+    }
+    const all = exact.concat(prefix, infix);
+    const rank = new Map();
+    for (let j = 0; j < all.length; j++) if (!rank.has(all[j])) rank.set(all[j], j);
+
+    const seen = new Map(), rows = [];
+    for (let j = 0; j < all.length; j++) {
+      const i = all[j];
+      const key = kindOf(i) + "|" + repoOf(i) + "|" + fileOf(i) + "|" + P.L[i];
+      const hit = seen.get(key);
+      if (hit) { if (hit.refs.indexOf(refOf(i)) === -1) hit.refs.push(refOf(i)); continue; }
+      const row = { i: i, refs: [refOf(i)] };
+      seen.set(key, row);
+      if (rows.length < SHOW) rows.push(row);
+    }
+    // Within a band, the better-connected node is the one people mean.
+    const band = function (i) {
+      const r = rank.get(i);
+      return r < exact.length ? 0 : r < exact.length + prefix.length ? 1 : 2;
+    };
+    rows.sort(function (a, b) {
+      return band(a.i) - band(b.i) || degree(b.i) - degree(a.i) || rank.get(a.i) - rank.get(b.i);
+    });
+    return { rows: rows, total: seen.size };
+  }
+
+  // ── neighbours, including the derived ones ────────────────────────────────────────
+  function links(i) {
+    const o = [], n2 = [];
+    const push = function (arr, j, kind, where, dir) {
+      arr.push({ j: j, kind: kind, where: where, dir: dir });
+    };
+    if (out[i]) for (const e of out[i]) push(o, e[0], P.et[e[1]], P.wt[e[2]], "out");
+    if (inc[i]) for (const e of inc[i]) push(n2, e[0], P.et[e[1]], P.wt[e[2]], "in");
+    const k = kindOf(i);
+    if (k === "service") {
+      const own = byRepo.get(P.L[i]) || [];
+      for (const j of own) push(o, j, "contains", "", "out");
+    } else if (k === "table") {
+      for (const j of (colsOf.get(P.L[i]) || [])) push(o, j, "contains", "", "out");
+    } else {
+      const svc = svcOf.get(repoOf(i));
+      if (svc !== undefined) push(n2, svc, "contains", "", "in");
+      if (k === "column") {
+        const t = tblOf.get(P.L[i].slice(0, P.L[i].lastIndexOf(".")));
+        if (t !== undefined) push(n2, t, "contains", "", "in");
+      }
+    }
+    return o.concat(n2);
+  }
+
+  // ── shortest chain between two nodes ──────────────────────────────────────────────
+  // Undirected, because "how are these connected" is almost never a question about which way
+  // the arrows point. It refuses to travel THROUGH a hub: a service touches everything in its
+  // repository and a table touches all its columns, so allowing a walk to cross one makes any
+  // two things two hops apart — true, and useless. A hub may still be an endpoint.
+  const HUB = { service: 1, table: 1 };
+  function findPath(a, b, maxHops) {
+    if (a === b) return [];
+    const prev = new Map(); let frontier = [a]; const seen = new Set([a]);
+    for (let hop = 0; hop < (maxHops || 6) && frontier.length; hop++) {
+      const next = [];
+      for (const cur of frontier) {
+        for (const e of links(cur)) {
+          if (e.kind === "contains") continue;
+          if (seen.has(e.j)) continue;
+          if (e.j !== b && HUB[kindOf(e.j)]) continue;
+          seen.add(e.j); prev.set(e.j, { from: cur, e: e });
+          if (e.j === b) {
+            const chain = []; let c = b;
+            while (c !== a) { const p = prev.get(c); chain.unshift({ from: p.from, to: c, e: p.e }); c = p.from; }
+            return chain;
+          }
+          next.push(e.j);
+        }
+      }
+      frontier = next;
+    }
+    return null;
+  }
+
+  // ── rendering ─────────────────────────────────────────────────────────────────────
+  const hits = document.getElementById("hits");
+  const main = document.getElementById("expMain");
+  const q = document.getElementById("gq");
+  q.placeholder = "Search " + n.toLocaleString() + " nodes…";
+
+  let focus = null, stack = [], pathStart = null, expanded = {};
+
+  function kindPill(i) {
+    const k = kindOf(i);
+    const s = el("span", "kind n-" + k, k);
+    return s;
+  }
+  function where(i) {
+    const f = fileOf(i), r = repoOf(i);
+    if (!r) return "";
+    return r + (f ? "/" + f + (P.N[i] ? ":" + P.N[i] : "") : "");
+  }
+
+  function drawHits(res) {
+    const rows = res.rows;
+    hits.innerHTML = "";
+    if (!rows.length) {
+      hits.appendChild(el("p", "empty", q.value.trim()
+        ? "Nothing matches that name on the branches indexed."
+        : "Search for a function, a table column, a route or a service."));
+      return;
+    }
+    for (const row of rows) {
+      const b = el("button", "hit");
+      b.type = "button";
+      if (focus === row.i) b.setAttribute("aria-current", "true");
+      const nm = el("span", "nm");
+      nm.appendChild(kindPill(row.i));
+      nm.appendChild(document.createTextNode(P.L[row.i]));
+      b.appendChild(nm);
+      const sub = where(row.i) || (kindOf(row.i) === "table" ? "table" : "");
+      const extra = row.refs.length > 1 ? "  ·  " + row.refs.length + " branches" : "";
+      b.appendChild(el("span", "sub", sub + extra));
+      b.onclick = function () { go(row.i, true); };
+      hits.appendChild(b);
+    }
+    // Never let a truncated list read as a complete one.
+    if (res.total > rows.length) {
+      hits.appendChild(el("p", "ev", "showing " + rows.length + " of "
+        + res.total.toLocaleString() + " matches — narrow the search to see the rest"));
+    }
+  }
+
+  function go(i, reset) {
+    if (focus !== null && !reset) stack.push(focus);
+    if (reset) stack = [];
+    focus = i; expanded = {};
+    drawFocus();
+    drawHits(search(q.value));
+  }
+
+  function nodeButton(cls, i, kind, ev, dir) {
+    const b = el("button", cls); b.type = "button";
+    const line = el("span", "");
+    line.appendChild(kindPill(i));
+    line.appendChild(document.createTextNode(P.L[i]));
+    b.appendChild(line);
+    const w = ev || where(i);
+    if (w) b.appendChild(el("span", "ev", w));
+    b.onclick = function () { go(i); };
+    return b;
+  }
+
+  const VERB = {
+    calls: ["calls", "is called by"], reads: ["reads", "is read by"],
+    writes: ["writes", "is written by"], defines: ["defines", "is defined by"],
+    handles: ["handled by", "handles"], requests: ["requests", "is requested by"],
+    serves: ["serves", "served by"], produces: ["produces", "produced by"],
+    consumes: ["consumes", "consumed by"], mirrors: ["mirrors", "is mirrored by"],
+    implements: ["implements", "is implemented by"], contains: ["contains", "is in"],
+    imports: ["imports", "is imported by"]
+  };
+
+  function drawFocus() {
+    main.innerHTML = "";
+    if (focus === null) {
+      main.appendChild(el("p", "empty",
+        "Pick anything on the left. A good place to start is a table column, which shows every "
+        + "function in the estate that reads or writes it."));
+      return;
+    }
+
+    if (stack.length) {
+      const c = el("div", "crumbs");
+      const back = el("button", "", "← back");
+      back.type = "button";
+      back.onclick = function () { focus = stack.pop(); expanded = {}; drawFocus(); drawHits(search(q.value)); };
+      c.appendChild(back);
+      c.appendChild(el("span", "", stack.slice(-4).map(function (x) { return P.L[x]; }).join("  ›  ")));
+      main.appendChild(c);
+    }
+
+    const head = el("div", "exp-head");
+    const left = el("div", "");
+    const h = el("h3", "");
+    h.appendChild(kindPill(focus));
+    h.appendChild(document.createTextNode(P.L[focus]));
+    left.appendChild(h);
+    const w = where(focus);
+    if (w) left.appendChild(el("div", "where", w + (refOf(focus) ? "  ·  " + refOf(focus) : "")));
+    head.appendChild(left);
+
+    const acts = el("div", "exp-acts");
+    const pb = el("button", "btn" + (pathStart === focus ? " on" : ""),
+      pathStart === focus ? "path start ✓" : "set as path start");
+    pb.type = "button";
+    pb.onclick = function () { pathStart = pathStart === focus ? null : focus; drawFocus(); };
+    acts.appendChild(pb);
+    head.appendChild(acts);
+    main.appendChild(head);
+
+    if (pathStart !== null && pathStart !== focus) {
+      const chain = findPath(pathStart, focus);
+      const box = el("div", "chain");
+      if (!chain) {
+        box.appendChild(el("span", "muted",
+          "No chain of six hops or fewer connects " + P.L[pathStart] + " to this, going through "
+          + "real relationships only."));
+      } else {
+        box.appendChild(el("b", "", P.L[pathStart] + " → " + P.L[focus] + "  ·  " + chain.length + " hop"
+          + (chain.length === 1 ? "" : "s")));
+        const ol = el("ol", "");
+        for (const step of chain) {
+          const li = el("li", "");
+          const v = VERB[step.e.kind] || [step.e.kind, step.e.kind];
+          li.appendChild(document.createTextNode(
+            P.L[step.from] + "  " + (step.e.dir === "out" ? v[0] : v[1]) + "  " + P.L[step.to]));
+          if (step.e.where) li.appendChild(el("code", "", "  " + step.e.where));
+          ol.appendChild(li);
+        }
+        box.appendChild(ol);
+      }
+      main.appendChild(box);
+    }
+
+    const body = el("div", "exp-body");
+    const canvas = el("div", "exp-canvas");
+    const rel = el("div", "exp-rel");
+    body.appendChild(canvas); body.appendChild(rel);
+    main.appendChild(body);
+
+    const all = links(focus);
+    const groups = new Map();
+    for (const e of all) {
+      const key = e.dir + "|" + e.kind;
+      let g = groups.get(key); if (!g) groups.set(key, g = []);
+      g.push(e);
+    }
+    if (!groups.size) {
+      rel.appendChild(el("p", "empty", "Nothing in the index links to this, on the branches indexed."));
+    }
+    const order = [...groups.keys()].sort(function (a, b) {
+      const w = function (k) { return k.indexOf("contains") >= 0 ? 1 : 0; };
+      return w(a) - w(b) || groups.get(b).length - groups.get(a).length;
+    });
+    for (const key of order) {
+      const g = groups.get(key);
+      const parts = key.split("|"), dir = parts[0], kind = parts[1];
+      const v = VERB[kind] || [kind, kind];
+      const grp = el("div", "relgrp");
+      const hd = el("h4", "");
+      hd.appendChild(document.createTextNode(dir === "out" ? v[0] : v[1]));
+      hd.appendChild(el("b", "", String(g.length)));
+      grp.appendChild(hd);
+      g.sort(function (a, b) { return degree(b.j) - degree(a.j) || P.L[a.j].localeCompare(P.L[b.j]); });
+      const cap = expanded[key] ? g.length : Math.min(g.length, 12);
+      for (let x = 0; x < cap; x++) grp.appendChild(nodeButton("rel", g[x].j, kind, g[x].where, dir));
+      if (g.length > cap) {
+        const m = el("button", "more", "show all " + g.length);
+        m.type = "button";
+        m.onclick = function () { expanded[key] = true; drawFocus(); };
+        grp.appendChild(m);
+      }
+      // What this page holds and what the index holds differ by the constants that nothing
+      // references. Saying so is the difference between a smaller list and a wrong one.
+      if (kind === "contains" && kindOf(focus) === "service") {
+        const d = (P.drop || {})[P.L[focus]] || 0;
+        if (d) {
+          grp.appendChild(el("p", "ev", d.toLocaleString()
+            + " unreferenced constants are not in this page; strata node service:"
+            + P.L[focus] + " lists them."));
+        }
+      }
+      rel.appendChild(grp);
+    }
+
+    canvas.appendChild(drawRing(focus, all));
+  }
+
+  // Deterministic ring, for the same reason the service map above is one: a physics
+  // simulation rearranges itself on every load, so two people looking at "the same" picture
+  // see different ones and cannot point at anything.
+  const COLOR = {
+    service: "var(--accent)", table: "var(--d)", column: "var(--d)", endpoint: "var(--stream)",
+    topic: "var(--warn)", function: "var(--f)", method: "var(--f)"
+  };
+  function drawRing(c, all) {
+    const NS = "http://www.w3.org/2000/svg";
+    const W = 440, H = 440, cx = W / 2, cy = H / 2, R = 155;
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.setAttribute("role", "img");
+    const ranked = all.slice().sort(function (a, b) {
+      const w = function (e) { return e.kind === "contains" ? 1 : 0; };
+      return w(a) - w(b) || degree(b.j) - degree(a.j);
+    });
+    const seen = new Set(), ring = [];
+    for (const e of ranked) {
+      if (e.j === c || seen.has(e.j)) continue;
+      seen.add(e.j); ring.push(e);
+      if (ring.length === 14) break;
+    }
+    const mk = function (t, a) {
+      const n2 = document.createElementNS(NS, t);
+      for (const k in a) n2.setAttribute(k, a[k]);
+      return n2;
+    };
+    ring.forEach(function (e, idx) {
+      const ang = (idx / ring.length) * Math.PI * 2 - Math.PI / 2;
+      const x = cx + Math.cos(ang) * R, y = cy + Math.sin(ang) * R;
+      svg.appendChild(mk("path", {
+        d: "M" + cx + " " + cy + "L" + x + " " + y,
+        class: "g-edge " + e.dir
+      }));
+      const mx = cx + Math.cos(ang) * (R * 0.56), my = cy + Math.sin(ang) * (R * 0.56);
+      const lab = mk("text", { x: mx, y: my, class: "g-lab", "text-anchor": "middle" });
+      lab.textContent = e.kind;
+      svg.appendChild(lab);
+
+      const gnode = mk("g", { class: "g-node" });
+      gnode.appendChild(mk("circle", {
+        cx: x, cy: y, r: 7,
+        stroke: COLOR[kindOf(e.j)] || "var(--muted)"
+      }));
+      const t = mk("text", {
+        x: x, y: y - 12, "text-anchor": Math.cos(ang) > 0.3 ? "start" : Math.cos(ang) < -0.3 ? "end" : "middle"
+      });
+      const name = P.L[e.j];
+      t.textContent = name.length > 22 ? name.slice(0, 21) + "…" : name;
+      gnode.appendChild(t);
+      gnode.onclick = function () { go(e.j); };
+      const ttl = document.createElementNS(NS, "title");
+      ttl.textContent = e.kind + "  ·  " + name + (e.where ? "  ·  " + e.where : "");
+      gnode.appendChild(ttl);
+      svg.appendChild(gnode);
+    });
+
+    const f = mk("g", { class: "g-node focus" });
+    f.appendChild(mk("circle", { cx: cx, cy: cy, r: 11, stroke: COLOR[kindOf(c)] || "var(--muted)" }));
+    const ft = mk("text", { x: cx, y: cy + 26, "text-anchor": "middle" });
+    ft.textContent = P.L[c].length > 26 ? P.L[c].slice(0, 25) + "…" : P.L[c];
+    f.appendChild(ft);
+    svg.appendChild(f);
+
+    if (all.length > ring.length) {
+      const note = mk("text", { x: cx, y: H - 6, "text-anchor": "middle", class: "g-lab" });
+      note.textContent = "showing " + ring.length + " of " + all.length + " — the full list is on the right";
+      svg.appendChild(note);
+    }
+    return svg;
+  }
+
+  let timer = null;
+  q.oninput = function () {
+    clearTimeout(timer);
+    timer = setTimeout(function () { drawHits(search(q.value)); }, 90);
+  };
+  drawHits({ rows: [], total: 0 });
+  drawFocus();
+}
+
 </script>
 </body>
 </html>`;
