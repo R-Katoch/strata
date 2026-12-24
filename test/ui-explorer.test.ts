@@ -213,6 +213,39 @@ test("edges carry an arrowhead, so direction is visible", async () => {
   assert.ok(drawn > 0, "no edge carries an arrowhead");
 });
 
+test("the canvas is reachable from a keyboard", async () => {
+  // The simpler service map higher up the page gives its nodes a tab stop and an Enter
+  // handler. The explorer - the surface that matters - had neither, so the whole graph was
+  // mouse-only.
+  const { ix, g } = fixture();
+  const dom = stubDom(renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g)));
+  await dom.run();
+  const svg = dom.ids.get("canvas")!;
+  const nodes = svg.find((x: any) => x.tag === "g" && x.children.some((c: any) => c.tag === "circle"));
+  assert.ok(nodes.length > 0, "the map drew no nodes");
+  for (const n of nodes) {
+    assert.equal(n.attrs.tabindex, "0", "a node is not focusable");
+    assert.ok(n.attrs["aria-label"], "a node has no accessible name");
+    assert.equal(typeof n.onkeydown, "function", "a node has no keyboard handler");
+  }
+  // Enter selects, exactly as a click does.
+  const detail = dom.ids.get("expMain")!;
+  nodes[0].onkeydown({ key: "Enter", preventDefault() {}, shiftKey: false });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.match(detail.textContent, /service|table/, "Enter did not select the node");
+});
+
+test("a half-started path does not survive clearing the canvas", async () => {
+  const { ix, g } = fixture();
+  const { pick, press, note } = await openPage(ix, g);
+  await pick("orders.status");
+  await press("Path from here");
+  assert.match(note(), /Path start/);
+  await press("Clear");
+  const bar = note();
+  assert.ok(!/Path start/.test(bar), `a stale path start survived Clear: ${bar}`);
+});
+
 test("zooming the map changes what it shows, not just its size", async () => {
   // The map IS the levels of detail: services, then the tables they share, then the columns
   // of those tables. If zooming only scaled the same picture it would be a diagram, not a map.

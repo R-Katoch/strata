@@ -142,6 +142,8 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 .ge.m-col{stroke:var(--line);stroke-width:1;opacity:.5}
 .ge.hot{stroke:var(--accent);stroke-width:3;opacity:1}
 .gn text{font-size:11px;font-weight:600}
+.gn:focus-visible circle{stroke:var(--accent);stroke-width:4}
+.gn:focus{outline:none}
 .gn.sel text{fill:var(--accent)}
 .legend{display:flex;gap:14px;font-size:11.5px;color:var(--muted);flex-wrap:wrap;align-items:center}
 .legend i{display:inline-block;width:18px;height:0;border-top:2px solid;vertical-align:middle;margin-right:5px}
@@ -504,7 +506,12 @@ const GB = document.getElementById("graph");
 const EXP = document.getElementById("exp");
 
 function inflate(b64) {
-  const bin = Uint8Array.from(atob(b64), function (c) { return c.charCodeAt(0); });
+  // An indexed loop, not Uint8Array.from with a callback: the callback form invokes a
+  // JavaScript function once per character, and this string is over a million characters.
+  // It is the first thing that runs and nothing can paint until it finishes.
+  const raw = atob(b64);
+  const bin = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bin[i] = raw.charCodeAt(i);
   if (typeof DecompressionStream !== "function") return Promise.reject(new Error("nogzip"));
   const s = new Blob([bin]).stream().pipeThrough(new DecompressionStream("gzip"));
   return new Response(s).text().then(JSON.parse);
@@ -897,6 +904,8 @@ function boot(P) {
       g.appendChild(title);
       g.onclick = function (ev) { ev.stopPropagation(); select(id); };
       g.ondblclick = function (ev) { ev.stopPropagation(); grow(id); };
+      makeFocusable(g, kindOf(id) + " " + label,
+        function () { select(id); }, function () { grow(id); });
       g.onpointerdown = function (ev) { startDrag(ev, id); };
       gNodes.appendChild(g);
     }
@@ -977,6 +986,31 @@ function boot(P) {
   }
 
   /** The nodes and edges the map shows at the current zoom. */
+  /** What is currently on the canvas, so an animation frame can move it instead of rebuilding. */
+
+  /**
+   * Keyboard access for a graph node.
+   *
+   * The simpler service map further up this page gives its nodes a tab stop and an Enter
+   * handler; the explorer — the surface that actually matters — had neither, so the whole
+   * graph was mouse-only. Enter selects, and the shortcut for opening is the same key with
+   * a modifier rather than a double-click nobody can perform from a keyboard.
+   */
+  function makeFocusable(g2, label, onSelect, onOpen) {
+    g2.setAttribute("tabindex", "0");
+    g2.setAttribute("role", "button");
+    g2.setAttribute("aria-label", label);
+    g2.onkeydown = function (ev) {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      ev.preventDefault();
+      if ((ev.shiftKey || ev.metaKey || ev.ctrlKey) && onOpen) onOpen();
+      else onSelect();
+    };
+  }
+
+  const mapNodeEls = new Map();
+  let mapEdgeEls = [];
+
   let columnsFor = 0;
   function mapView() {
     const level = mapLevel();
@@ -1073,6 +1107,8 @@ function boot(P) {
     const v = mapView();
     svg.innerHTML = "";
     svg.appendChild(defs());
+    mapNodeEls.clear();
+    mapEdgeEls = [];
     const gE = mk("g", {}), gL = mk("g", {}), gN = mk("g", {});
     for (const e of v.edges) {
       const A = mapPos.get(e.a), B = mapPos.get(e.b);
@@ -1083,16 +1119,19 @@ function boot(P) {
       const dx = B.x - A.x, dy = B.y - A.y;
       const len = Math.sqrt(dx * dx + dy * dy) || 1;
       const back = (e.cls === "col" ? 6 : 20) / len;
-      gE.appendChild(mk("path", {
+      const line = mk("path", {
         d: "M" + A.x + " " + A.y + "L" + (B.x - dx * back) + " " + (B.y - dy * back),
         class: "ge m-" + e.cls + (hot ? " hot" : "") + (mapSel && !hot ? " faded" : ""),
         "marker-end": "url(#ar-" + (hot ? "hot" : e.cls) + ")",
-      }));
+      });
+      gE.appendChild(line);
+      let lab = null;
       if (hot || v.level === 0) {
-        const t = mk("text", { x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 - 3, "text-anchor": "middle", class: "ge-lab" });
-        t.textContent = e.kind;
-        gL.appendChild(t);
+        lab = mk("text", { x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 - 3, "text-anchor": "middle", class: "ge-lab" });
+        lab.textContent = e.kind;
+        gL.appendChild(lab);
       }
+      mapEdgeEls.push({ a: e.a, b: e.b, path: line, label: lab, back: e.cls === "col" ? 6 : 20 });
     }
     for (const nd of v.nodes) {
       const id = mapKey(nd.k, nd.i);
@@ -1103,23 +1142,26 @@ function boot(P) {
       const r = isSv ? 14 + Math.min(16, Math.round(Math.log2(1 + meta.f) * 2.2))
                      : isCol ? 4
                      : 7 + Math.min(10, Math.round(Math.log2(1 + meta.c) * 1.6));
-      const g2 = mk("g", { class: "gn" + (mapSel === id ? " sel" : "") + (mapSel && mapSel !== id ? "" : "") });
-      g2.appendChild(mk("circle", {
+      const g2 = mk("g", { class: "gn" + (mapSel === id ? " sel" : "") });
+      const circle = mk("circle", {
         cx: p.x, cy: p.y, r: r,
         stroke: isSv ? "var(--accent)" : isCol ? "var(--muted)" : "var(--d)",
         fill: mapSel === id ? "var(--accent-soft)" : "var(--panel)",
-      }));
+      });
+      g2.appendChild(circle);
       const t = mk("text", { x: p.x, y: p.y - r - 6, "text-anchor": "middle" });
       // A column's label is table.column; on a map that already shows the table, the column
       // alone is what the reader needs.
       t.textContent = isCol ? nd.label.slice(nd.label.lastIndexOf(".") + 1) : nd.label;
       if (isCol) t.setAttribute("class", "ge-lab");
       g2.appendChild(t);
+      let sub = null;
       if (isSv && v.level >= 1) {
-        const sub = mk("text", { x: p.x, y: p.y + r + 13, "text-anchor": "middle", class: "ge-lab" });
+        sub = mk("text", { x: p.x, y: p.y + r + 13, "text-anchor": "middle", class: "ge-lab" });
         sub.textContent = meta.f.toLocaleString() + " facts · " + meta.e + " routes";
         g2.appendChild(sub);
       }
+      mapNodeEls.set(id, { circle: circle, text: t, sub: sub, r: r });
       const title = document.createElementNS(NS, "title");
       title.textContent = isSv
         ? meta.n + " — " + meta.f.toLocaleString() + " data facts, " + meta.e + " routes"
@@ -1128,6 +1170,8 @@ function boot(P) {
       g2.appendChild(title);
       g2.onclick = function (ev) { ev.stopPropagation(); selectMap(id, nd); };
       g2.ondblclick = function (ev) { ev.stopPropagation(); enterGraph(nd); };
+      makeFocusable(g2, (isSv ? "service " : isCol ? "column " : "table ") + nd.label,
+        function () { selectMap(id, nd); }, function () { enterGraph(nd); });
       g2.onpointerdown = function (ev) { startMapDrag(ev, id); };
       gN.appendChild(g2);
     }
@@ -1345,6 +1389,35 @@ function boot(P) {
     say("Opened " + P.L[node] + ". Back to the map with the Map button.");
   }
 
+  /**
+   * Move what is already drawn, instead of rebuilding it.
+   *
+   * A full redraw per frame recreates every circle, label, path and event handler — thousands
+   * of DOM nodes, thirty times over, for an animation that only changes coordinates.
+   */
+  function nudge() {
+    for (const [id, p] of mapPos) {
+      const g2 = mapNodeEls.get(id);
+      if (!g2) continue;
+      const c = g2.circle, t = g2.text, sub = g2.sub;
+      c.setAttribute("cx", p.x); c.setAttribute("cy", p.y);
+      t.setAttribute("x", p.x); t.setAttribute("y", p.y - g2.r - 6);
+      if (sub) { sub.setAttribute("x", p.x); sub.setAttribute("y", p.y + g2.r + 13); }
+    }
+    for (const e of mapEdgeEls) {
+      const A = mapPos.get(e.a), B = mapPos.get(e.b);
+      if (!A || !B) continue;
+      const dx = B.x - A.x, dy = B.y - A.y;
+      const len = Math.sqrt(dx * dx + dy * dy) || 1;
+      const back = e.back / len;
+      e.path.setAttribute("d", "M" + A.x + " " + A.y + "L" + (B.x - dx * back) + " " + (B.y - dy * back));
+      if (e.label) {
+        e.label.setAttribute("x", (A.x + B.x) / 2);
+        e.label.setAttribute("y", (A.y + B.y) / 2 - 3);
+      }
+    }
+  }
+
   function settleMap(steps) {
     if (mode !== "map") { mode = "map"; drawBar(); }
     if (anim) { cancelAnimationFrame(anim); anim = null; }
@@ -1360,8 +1433,8 @@ function boot(P) {
     const step = function () {
       for (let k = 0; k < 3; k++) tickMap();
       i++;
-      if (i === 1 || i % 8 === 0) fitMap();
-      drawMap();
+      if (i % 8 === 0) fitMap();
+      nudge();
       if (i < total) anim = requestAnimationFrame(step); else { anim = null; drawMap(); }
     };
     anim = requestAnimationFrame(step);

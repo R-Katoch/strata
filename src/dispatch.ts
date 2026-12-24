@@ -241,7 +241,12 @@ async function readMongoValues(
     for (const [table, set] of fields) {
       for (const column of set) asked.push({ schema: "", table, column });
     }
+    const until2 = Date.now() + LIMITS.totalMs;
     for (const c of asked) {
+      if (Date.now() > until2) {
+        out.skipped.push(`${store}: stopped at the ${LIMITS.totalMs / 1000}s ceiling`);
+        break;
+      }
       try {
         const values = await db.collection(c.table)
           .distinct(c.column, {}, { maxTimeMS: LIMITS.statementMs });
@@ -345,6 +350,14 @@ export async function readDispatch(
   };
 
   for (const [store, cols] of byStore) {
+    /**
+     * A ceiling on the whole datastore, as the schema reader has.
+     *
+     * Sixty columns each allowed to reach a fifteen-second statement timeout is fifteen
+     * minutes against one server before this gives up — bounded, but not the discipline the
+     * sibling module states and keeps.
+     */
+    const until = Date.now() + LIMITS.totalMs;
     if (mongoStores.has(store)) {
       await readMongoValues(store, cols, cfg, opts, out, record, say);
       continue;
@@ -366,6 +379,11 @@ export async function readDispatch(
       await client.connect();
       await client.query("BEGIN READ ONLY");
       for (const c of cols) {
+        if (Date.now() > until) {
+          out.skipped.push(`${store}: stopped at the ${LIMITS.totalMs / 1000}s ceiling with ` +
+            `${cols.length - out.looked.filter((l) => l.store === store).length} column(s) unread`);
+          break;
+        }
         const sql = `SELECT DISTINCT ${ident(c.column)} AS v FROM ${ident(c.schema)}.${ident(c.table)} ` +
           `WHERE ${ident(c.column)} IS NOT NULL LIMIT ${MAX_VALUES}`;
         // Read-only and a single statement, but allowed to read a business table — which is
