@@ -361,10 +361,17 @@ export async function readDispatch(
         assertReadOnlyStatement(sql);
         if (!/\bLIMIT\s+\d+\s*$/i.test(sql)) throw new Error("refusing an unbounded value read");
         try {
+          // A savepoint per column. Postgres aborts the whole transaction on any error, so
+          // ONE unreadable column - a foreign table whose server is down, a permission - made
+          // every column after it fail with "current transaction is aborted". Half the
+          // answers went missing and the reason named the wrong column.
+          await client.query("SAVEPOINT one_column");
           const r = await client.query<{ v: unknown }>(sql);
+          await client.query("RELEASE SAVEPOINT one_column");
           record(store, `${c.schema}.${c.table}`, c.column,
             r.rows.map((row) => (typeof row.v === "string" ? row.v : String(row.v ?? ""))));
         } catch (err) {
+          try { await client.query("ROLLBACK TO SAVEPOINT one_column"); } catch { /* gone */ }
           out.looked.push({
             store, table: `${c.schema}.${c.table}`, column: c.column, values: 0, matched: 0,
             error: (err as Error).message.slice(0, 120),
