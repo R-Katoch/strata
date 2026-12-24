@@ -43,6 +43,36 @@ calls this? · What data? · Path**. The canvas is capped at 180 nodes and says 
 out; every relationship in the panel carries the file and line it was read from.
 
 
+## Languages and datastores
+
+| Language | Data facts | Declarations | Call graph | Routes | Streams |
+|---|:--:|:--:|:--:|:--:|:--:|
+| TypeScript / JavaScript | yes | yes | **yes** | yes | yes |
+| Python | yes | yes | — | yes | yes |
+| Java · Kotlin · Scala | yes | yes | — | — | — |
+| Go · C# · Rust | yes | yes | — | — | — |
+| Ruby · PHP | yes | yes | — | — | — |
+| SQL files | yes | — | — | — | — |
+
+A dash is a capability that is **absent, not partial**. A half-right call graph reports a blast
+radius that is confidently incomplete, and a reader cannot tell which half they are holding —
+so languages read without a compiler contribute declarations and the data inside them, which
+is a claim this approach can keep. The data layer is language-agnostic because SQL travels as
+text.
+
+| Datastore | Schema | Config values |
+|---|:--:|:--:|
+| PostgreSQL | yes | yes |
+| MySQL / MariaDB | yes | yes |
+| MongoDB | yes | yes, including nested fields |
+| ClickHouse | yes | yes |
+
+Schema reads touch `information_schema` only. `strata dispatch` is the single command that
+reads values, and only from columns whose name says they hold a route. Both are read-only at
+the server as well as in this code, bounded by a statement timeout, a row cap and a
+per-datastore ceiling, and both refuse a production datastore without `--allow-prod`.
+
+
 ## Start
 
 ```bash
