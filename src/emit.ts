@@ -115,7 +115,8 @@ jobs:
         run: npm install -g strata
 
       # Credentials live in the repository's secrets, never in the config. Only a schema is
-      # read — table and column names, never a row.
+      # read — table and column names, never a row. The dispatch command is the one that
+      # reads values, and only from route-named columns.
       - name: Rebuild
         env:
           BITBUCKET_TOKEN: \${{ secrets.BITBUCKET_TOKEN }}
@@ -179,6 +180,8 @@ checks:
 ## What it will not do
 
 It reads git, and optionally a database **catalog** — table and column names, never a row.
+The dispatch command is the single exception: it reads DISTINCT values from columns whose name
+says they hold a route, to link a config row to the endpoint it names.
 The session is read-only on the server as well, and a datastore marked \`env: prod\` is skipped
 unless someone passes \`--allow-prod\`.
 `);

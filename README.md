@@ -278,6 +278,9 @@ half-right call graph is worse than none.
   only one named table has the column; where several do, the gap stays a gap. Configure
   `datastores:` with a `urlEnv` (and `userEnv`/`passwordEnv` when credentials are separate).
   Only `information_schema` / `system.columns` is read — table and column names, never a row.
+  `strata dispatch` is the one exception: it reads DISTINCT values from columns whose NAME
+  says they hold a route (`url`, `path`, `callback_url`…), capped at 200 per column, to turn
+  a config row into an edge to the endpoint it names. Read-only, and dev-only by default.
 
   **What protects the database.** Every statement is checked before it is sent: it must be a
   single `SELECT` against a catalog table, with no chaining, no `SELECT … INTO`, and no write

@@ -509,6 +509,9 @@ function writeGraphYml(cfgPath: string, st: InitState, repos: InitState["repos"]
     `#`,
     `# \`urlEnv\` names the variable in .env — never the value. Only the catalog is read`,
     `# (table and column names), never a row, and \`strata catalog\` uses it to settle columns`,
+    `# a query did not qualify. \`strata dispatch\` is the one command that reads VALUES, and`,
+    `# only from columns whose name says they hold a route — to link a config row to the`,
+    `# endpoint it names. Both are read-only and refuse a production datastore by default.`,
     `# a parser cannot attribute. Add \`userEnv\`/\`passwordEnv\` when credentials are kept`,
     `# apart from the URL, and correct any engine marked unknown.`,
     ...(st.datastores?.length
