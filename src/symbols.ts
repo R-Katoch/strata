@@ -84,6 +84,7 @@ export interface Extracted {
 }
 
 import { languageOf, extensionOf } from "./languages.js";
+import { extractDeclarations, SHAPES } from "./declarations.js";
 
 /** Kept as the module's own name for an extension, now answered in one place. */
 export const extOf = extensionOf;
@@ -148,7 +149,18 @@ export function extractSymbols(
   // Which extractor to use is the language table's answer, not a list repeated here.
   switch (languageOf(relPath)?.symbols) {
     case "calls": return extractTs(repo, ref, root, relPath, text);
-    case "declarations": return extractPython(repo, ref, relPath, text);
+    case "declarations": {
+      // Python is indentation-structured and has its own reader; everything else is a brace
+      // or `end` language and shares one.
+      const shape = languageOf(relPath)?.shape;
+      if (!shape) return extractPython(repo, ref, relPath, text);
+      const spec = SHAPES[shape];
+      if (!spec) return { nodes: [], edges: [], parsed: false, calls: false };
+      return {
+        nodes: extractDeclarations(repo, ref, relPath, text, spec),
+        edges: [], parsed: true, calls: false,
+      };
+    }
     default: return { nodes: [], edges: [], parsed: false, calls: false };
   }
 }

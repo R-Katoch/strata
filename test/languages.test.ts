@@ -37,9 +37,17 @@ test("capabilities are answered from the table, not guessed per module", () => {
   assert.ok(!supports("a.sql", "symbols"));
   assert.ok(!supports("a.sql", "api"));
 
+  // A language read WITHOUT a compiler contributes declarations and data facts, and must
+  // not claim a call graph — the same honesty rule Python is held to.
+  for (const ext of ["a.java", "a.go", "a.cs", "a.rb", "a.php", "a.kt", "a.rs", "a.scala"]) {
+    assert.ok(supports(ext, "symbols"), `${ext} contributes no symbols`);
+    assert.ok(supports(ext, "sql"), `${ext} contributes no data facts`);
+    assert.ok(!hasCallGraph(ext), `${ext} must not claim a call graph`);
+  }
+
   // An unknown extension supports nothing, and says so rather than throwing.
-  assert.equal(languageOf("a.rs"), undefined);
-  assert.ok(!supports("a.rs", "sql"));
+  assert.equal(languageOf("a.zig"), undefined);
+  assert.ok(!supports("a.zig", "sql"));
 });
 
 test("extensions are lower-case, dotted, and unique across languages", () => {

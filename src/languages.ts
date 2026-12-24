@@ -32,6 +32,8 @@ export interface Language {
   api: boolean;
   /** Is there a stream/warehouse extractor? */
   pipeline: boolean;
+  /** Which declaration shape to use, for languages read without a compiler. */
+  shape?: string;
 }
 
 export const LANGUAGES: Language[] = [
@@ -53,6 +55,78 @@ export const LANGUAGES: Language[] = [
     symbols: "declarations",
     api: true,
     pipeline: true,
+  },
+  {
+    name: "Java",
+    extensions: [".java"],
+    sql: true,
+    symbols: "declarations",
+    api: false,
+    pipeline: false,
+    shape: "java",
+  },
+  {
+    name: "Kotlin",
+    extensions: [".kt", ".kts"],
+    sql: true,
+    symbols: "declarations",
+    api: false,
+    pipeline: false,
+    shape: "kotlin",
+  },
+  {
+    name: "Go",
+    extensions: [".go"],
+    sql: true,
+    symbols: "declarations",
+    api: false,
+    pipeline: false,
+    shape: "go",
+  },
+  {
+    name: "C#",
+    extensions: [".cs"],
+    sql: true,
+    symbols: "declarations",
+    api: false,
+    pipeline: false,
+    shape: "csharp",
+  },
+  {
+    name: "Ruby",
+    extensions: [".rb"],
+    sql: true,
+    symbols: "declarations",
+    api: false,
+    pipeline: false,
+    shape: "ruby",
+  },
+  {
+    name: "PHP",
+    extensions: [".php"],
+    sql: true,
+    symbols: "declarations",
+    api: false,
+    pipeline: false,
+    shape: "php",
+  },
+  {
+    name: "Rust",
+    extensions: [".rs"],
+    sql: true,
+    symbols: "declarations",
+    api: false,
+    pipeline: false,
+    shape: "rust",
+  },
+  {
+    name: "Scala",
+    extensions: [".scala"],
+    sql: true,
+    symbols: "declarations",
+    api: false,
+    pipeline: false,
+    shape: "scala",
   },
   {
     name: "SQL",
