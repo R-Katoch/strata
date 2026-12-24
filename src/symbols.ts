@@ -327,7 +327,18 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
         // `const f = () => {}` is a function by any useful definition.
         const fnLike = init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init));
         const id = add(d.name.text, fnLike ? "function" : "const", d, exported);
-        if (init) { scope.push(id); init.forEachChild(walk); scope.pop(); }
+        if (init) {
+          scope.push(id);
+          // Walk the initializer ITSELF when it is an object literal, not its children: the
+          // object-literal branch below is what turns function-valued properties into
+          // symbols, and descending past the object meant it never saw one. A helper written
+          // as `let mx = { add_log() {…}, … }` — the commonest shape in this estate's helper
+          // modules — contributed a single file-spanning `const`, so every fact inside it was
+          // attributed to `mx` rather than to the function that actually reads the column.
+          if (!fnLike && ts.isObjectLiteralExpression(init)) walk(init);
+          else init.forEachChild(walk);
+          scope.pop();
+        }
       }
       return;
     }

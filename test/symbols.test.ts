@@ -358,3 +358,31 @@ test("same-named functions in one file get distinct ids", () => {
   // The NAME is untouched, so searching by name still finds both.
   assert.ok(handlers.every((n) => n.name === "handler"));
 });
+
+test("functions inside an object assigned to a variable are symbols", () => {
+  // `let mx = { ... }` is the commonest helper shape in this estate. The variable branch
+  // walked the initializer's CHILDREN, so the object-literal branch never saw the object and
+  // the whole file contributed one file-spanning `const` — every data fact inside it was then
+  // attributed to `mx` rather than to the function that actually touches the column.
+  const src = `
+let mx = {
+  async add_log(id) { await db.query("INSERT INTO logs (id) VALUES ($1)", [id]); },
+  describe: (x) => x,
+};
+module.exports = mx;`;
+  const { nodes } = extractSymbols("svc", "main", "", "helper.js", src);
+  const byName = new Map(nodes.map((n) => [n.name, n]));
+  assert.equal(byName.get("add_log")?.kind, "function", "a shorthand method was not extracted");
+  assert.equal(byName.get("describe")?.kind, "function", "an arrow property was not extracted");
+  // The holder is still recorded, and still spans the whole object.
+  assert.equal(byName.get("mx")?.kind, "const");
+  // The inner function's range is inside the holder's, so innermost-wins picks the function.
+  const mx = byName.get("mx")!, fn = byName.get("add_log")!;
+  assert.ok(fn.line >= mx.line && fn.endLine <= mx.endLine);
+});
+
+test("a configuration object does not become a pile of functions", () => {
+  const src = `const config = { host: "localhost", port: 5432, retries: 3 };`;
+  const { nodes } = extractSymbols("svc", "main", "", "cfg.js", src);
+  assert.deepEqual(nodes.filter((n) => n.kind === "function").map((n) => n.name), []);
+});
