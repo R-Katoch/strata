@@ -125,6 +125,30 @@ export const LIMITS = {
  * its strictest rule would have weakened the schema path to serve the value path — so the
  * strict rule stays where it belongs and the shared half is shared.
  */
+/**
+ * A connection URL, parsed, with its one silent failure made loud.
+ *
+ * `new URL()` ends the authority at the first `/`, `?` or `#`. A password containing one of
+ * those — legal, and they do occur — moves the host into the path, so the adapter connects
+ * somewhere else entirely and never errors. A wrong host that answers is worse than no host,
+ * so this refuses to guess. A `@` or `:` in a password is fine: the parser takes the LAST
+ * `@` in the authority, which is the right one.
+ */
+export function parseDsn(raw: string): URL {
+  const at = raw.indexOf("://");
+  const rest = at < 0 ? raw : raw.slice(at + 3);
+  const cut = rest.search(/[/?#]/);
+  const authority = cut < 0 ? rest : rest.slice(0, cut);
+  const tail = cut < 0 ? "" : rest.slice(cut);
+  if (!authority.includes("@") && tail.includes("@")) {
+    throw new Error(
+      "connection URL cannot be read: a '/', '?' or '#' in the credentials ended the host " +
+      "early. Percent-encode it (%2F, %3F, %23), or configure user and password separately.");
+  }
+  if (!authority) throw new Error("connection URL has no host");
+  return new URL(raw);
+}
+
 export function assertReadOnlyStatement(sql: string): void {
   const q = sql.trim().replace(/\s+/g, " ");
   if (!/^SELECT\s/i.test(q)) throw new Error(`refusing a non-SELECT statement: ${q.slice(0, 60)}`);
@@ -222,7 +246,7 @@ async function readPostgres(url: string, sql: string): Promise<TableShape[]> {
  */
 async function readClickHouse(url: string, sql: string, cred?: { user: string; pass: string }): Promise<TableShape[]> {
   assertReadOnly(sql);
-  const u = new URL(url.replace(/^clickhouse:/, "http:"));
+  const u = parseDsn(url.replace(/^clickhouse:/, "http:"));
   // Credentials supplied separately win over anything embedded in the URL — a bare endpoint
   // plus explicit user/password is the common deployment shape.
   const user = cred?.user || decodeURIComponent(u.username || "default");
@@ -457,7 +481,7 @@ async function readMySql(
       end(): Promise<void>;
     }>;
   };
-  const u = new URL(url);
+  const u = parseDsn(url);
   const conn = await mysql.createConnection({
     host: u.hostname,
     port: u.port ? Number(u.port) : 3306,
@@ -505,7 +529,7 @@ async function readOne(
   // Postgres and MySQL take credentials in the connection string; splice them in when they
   // were configured separately rather than requiring the URL be rewritten.
   if (cred?.user) {
-    const u = new URL(url);
+    const u = parseDsn(url);
     u.username = encodeURIComponent(cred.user);
     if (cred.pass) u.password = encodeURIComponent(cred.pass);
     return readPostgres(u.toString(), sql);

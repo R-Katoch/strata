@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { assertReadOnly, LIMITS, columnOwners , looksProduction } from "../src/catalog.js";
+import { assertReadOnly, LIMITS, columnOwners, looksProduction, parseDsn } from "../src/catalog.js";
 
 /**
  * The catalog reader connects to live databases, so these are the tests that matter most.
@@ -107,4 +107,18 @@ test("the production gate matches how environments are really named", () => {
   for (const env of ["dev", "development", "staging", "stg", "test", "preprod", "sandbox"]) {
     assert.equal(looksProduction(env), false, `${env} was wrongly treated as production`);
   }
+});
+
+test("a connection URL whose password ends the host early is refused, not guessed", () => {
+  // `new URL()` cuts the authority at the first `/`. With an un-encoded `/` in the password
+  // the host moves into the path and the adapter connects somewhere else without erroring —
+  // the worst shape of failure, because the wrong answer arrives looking right.
+  assert.throws(() => parseDsn("postgres://svc:pa/ss@db.internal:5432/orders"),
+    /ended the host early/);
+  // A `@` or `:` in a password is not the same problem: the parser takes the last `@`.
+  const ok = parseDsn("postgres://svc:p@ss@db.internal:5432/orders");
+  assert.equal(ok.hostname, "db.internal");
+  assert.equal(decodeURIComponent(ok.password), "p@ss");
+  // A `@` in a query string is not a password problem and must not be refused.
+  assert.equal(parseDsn("postgres://svc:p@db.internal/orders?app=sync@v2").hostname, "db.internal");
 });

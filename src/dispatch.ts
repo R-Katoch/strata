@@ -1,4 +1,4 @@
-import { assertReadOnlyStatement, LIMITS, looksProduction } from "./catalog.js";
+import { assertReadOnlyStatement, LIMITS, looksProduction, parseDsn } from "./catalog.js";
 import type { Catalog } from "./catalog.js";
 import type { GraphConfig } from "./config.js";
 import { resolve } from "node:path";
@@ -290,6 +290,12 @@ async function readMongoValues(
 }
 
 
+/** One TabSeparated field, with ClickHouse's escapes turned back into the characters. */
+function untsv(field: string): string {
+  return field.replace(/\\(.)/g, (_m, c: string) =>
+    c === "t" ? "\t" : c === "n" ? "\n" : c === "r" ? "\r" : c === "0" ? "\0" : c);
+}
+
 /**
  * Distinct values from ClickHouse, over its HTTP interface.
  *
@@ -309,7 +315,7 @@ async function readClickHouseValues(
   const raw = ds?.urlEnv ? opts.env[ds.urlEnv] : undefined;
   if (!raw) { out.skipped.push(`${store}: no connection variable set`); return; }
 
-  const u = new URL(raw.replace(/^clickhouse:/, "http:"));
+  const u = parseDsn(raw.replace(/^clickhouse:/, "http:"));
   const user = decodeURIComponent(u.username || "default");
   const pass = decodeURIComponent(u.password || "");
   u.username = ""; u.password = "";
@@ -337,7 +343,10 @@ async function readClickHouseValues(
         signal: AbortSignal.timeout(LIMITS.statementMs),
       });
       if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 80)}`);
-      const values = (await res.text()).split("\n").map((l) => l.trim()).filter(Boolean);
+      // TabSeparated escapes the separators rather than quoting the field, so a value
+      // holding a tab or a newline comes back as the two characters `\t` / `\n`. Reading it
+      // raw reported a value that is not the one in the column.
+      const values = (await res.text()).split("\n").filter((l) => l !== "").map(untsv);
       record(store, c.schema ? `${c.schema}.${c.table}` : c.table, c.column, values.slice(0, MAX_VALUES));
     } catch (err) {
       out.looked.push({

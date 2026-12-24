@@ -140,3 +140,224 @@ test("a declaration language produces no call edges, and says so", () => {
   assert.deepEqual(edges, []);
   assert.equal(calls, false);
 });
+
+/**
+ * The cases a brace counter gets wrong, each one found by review against real-world source.
+ *
+ * Every one of these produces the same failure if it regresses: a declaration's line range
+ * runs past its own body, so the SQL inside the NEXT method is attributed to this one. That
+ * is a wrong answer presented with the same confidence as a right one, which is the single
+ * thing this tool must not do.
+ */
+const ranges: Array<{ lang: string; file: string; src: string; want: string[] }> = [
+  {
+    lang: "Java: a one-line method body does not swallow its siblings",
+    file: "SettlementRepository.java",
+    // The closing brace is on the same line as the opening one. Counting closes before the
+    // declaration spent it on the class, which then ended at line 2 while `size` ran to the
+    // end of the file and absorbed markPaid's UPDATE.
+    src: `public class SettlementRepository {
+    public int size() { return 1; }
+    public void markPaid(long payoutId) {
+        jdbc.update("UPDATE payouts SET status = 2 WHERE id = ?", payoutId);
+    }
+}`,
+    want: [
+      "class:SettlementRepository 1-6",
+      "method:SettlementRepository.size 2-2",
+      "method:SettlementRepository.markPaid 3-5",
+    ],
+  },
+  {
+    lang: "Java: a brace inside a Javadoc is not counted",
+    file: "Payouts.java",
+    src: `public class Payouts {
+    /**
+     * Retries when the gateway answers like {@link
+     *   RetryPolicy#apply(ctx) { attempt++ }
+     */
+    public void run() {
+        jdbc.update("UPDATE payouts SET status = 1");
+    }
+}`,
+    want: ["class:Payouts 1-9", "method:Payouts.run 6-8"],
+  },
+  {
+    lang: "Java: a closed block comment does not discard the code after it",
+    file: "Legacy.java",
+    src: `public class Legacy {
+    /* kept for the 2019 importer */ public void load() {
+        jdbc.query("SELECT id FROM orders");
+    }
+}`,
+    want: ["class:Legacy 1-5", "method:Legacy.load 2-4"],
+  },
+  {
+    lang: "Java: a text block holding a brace is a string, not code",
+    file: "Report.java",
+    src: `public class Report {
+    static final String TPL = """
+        { "shape": { "rows": [] }
+        """;
+    public void emit() {
+        jdbc.query("SELECT id FROM orders");
+    }
+}`,
+    want: ["class:Report 1-8", "method:Report.emit 5-7"],
+  },
+  {
+    lang: "Kotlin: an expression body declares no block",
+    file: "Repo.kt",
+    src: `class Repo {
+    fun size() = items.count()
+    fun load() {
+        db.query("SELECT id FROM riders")
+    }
+}`,
+    want: ["class:Repo 1-6", "method:Repo.size 2-2", "method:Repo.load 3-5"],
+  },
+  {
+    lang: "C#: a verbatim string is not escaped by a backslash",
+    file: "Store.cs",
+    src: `public class Store
+{
+    const string Root = @"C:\\data\\{raw}";
+    public void Load()
+    {
+        Db.Query("SELECT id FROM orders");
+    }
+}`,
+    want: ["class:Store 1-8", "method:Store.Load 4-7"],
+  },
+  {
+    lang: "Go: a raw string spanning lines is not code",
+    file: "store.go",
+    src: `type Store struct {
+	db *sql.DB
+}
+
+func (s *Store) Load() error {
+	const q = ` + "`" + `
+      { not code }
+` + "`" + `
+	_, err := s.db.Query("SELECT id FROM riders")
+	return err
+}`,
+    want: ["class:Store 1-3", "method:Store.Load 5-11"],
+  },
+  {
+    lang: "Rust: a generic impl names its own type",
+    file: "repo.rs",
+    src: `pub struct Repo<T> { pool: T }
+
+impl<T: Pool> Repo<T> {
+    pub fn load(&self) {
+        sqlx::query("SELECT id FROM riders");
+    }
+}`,
+    want: ["class:Repo 1-1", "method:Repo.load 4-6"],
+  },
+  {
+    lang: "Rust: a trait impl names the type, not the trait",
+    file: "disp.rs",
+    src: `pub struct Repo { n: i32 }
+
+impl Display for Repo {
+    fn fmt(&self) {
+        println!("x");
+    }
+}`,
+    want: ["class:Repo 1-1", "method:Repo.fmt 4-6"],
+  },
+  {
+    lang: "PHP: a heredoc holding braces is a string",
+    file: "Repo.php",
+    src: `<?php
+class Repo {
+    public function tpl() {
+        return <<<EOT
+          { "a": { "b": 1 }
+        EOT;
+    }
+    public function load() {
+        $this->db->query("SELECT id FROM orders");
+    }
+}`,
+    want: ["class:Repo 2-11", "method:Repo.tpl 3-7", "method:Repo.load 8-10"],
+  },
+  {
+    lang: "Ruby: a one-line def closes on its own line",
+    file: "repo.rb",
+    src: `class Repo
+  def short; end
+  def load
+    db.query("SELECT id FROM riders")
+  end
+end`,
+    want: ["class:Repo 1-6", "method:Repo.short 2-2", "method:Repo.load 3-5"],
+  },
+  {
+    lang: "Ruby: a do-block's end does not close the method",
+    file: "each.rb",
+    src: `class Foo
+  def bar
+    [1, 2].each do |x|
+      puts x
+    end
+    db.query("SELECT id FROM orders")
+  end
+end`,
+    want: ["class:Foo 1-8", "method:Foo.bar 2-7"],
+  },
+  {
+    lang: "Ruby: an if/end inside a method does not close it",
+    file: "guard.rb",
+    src: `class Guard
+  def check(n)
+    if n > 1
+      log(n)
+    end
+    db.query("SELECT id FROM riders")
+  end
+end`,
+    want: ["class:Guard 1-8", "method:Guard.check 2-7"],
+  },
+  {
+    lang: "Ruby: =begin comments are not code",
+    file: "doc.rb",
+    src: `class Doc
+=begin
+  def not_a_method
+=end
+  def real
+    db.query("SELECT id FROM orders")
+  end
+end`,
+    want: ["class:Doc 1-8", "method:Doc.real 5-7"],
+  },
+];
+
+for (const r of ranges) {
+  test(`range — ${r.lang}`, () => {
+    const { nodes } = extractSymbols("svc", "main", "", r.file, r.src);
+    assert.deepEqual(nodes.map((n) => `${n.kind}:${n.name} ${n.line}-${n.endLine}`), r.want);
+  });
+}
+
+test("a SQL statement lands in the method that runs it, not the one before", () => {
+  // The whole point of the line ranges. If `size` ran long, the UPDATE would be reported as
+  // happening in `size`, and a reader asking "what writes to payouts" gets the wrong answer.
+  const src = `public class Repo {
+    public int size() { return 1; }
+    public void markPaid(long id) {
+        jdbc.update("UPDATE payouts SET status = 2 WHERE id = ?", id);
+    }
+}`;
+  const { nodes } = extractSymbols("svc", "main", "", "Repo.java", src);
+  const hit = extractSql(src, "Repo.java").hits.find((h) => h.table === "payouts");
+  assert.ok(hit, "the UPDATE was not found at all");
+  const owner = nodes
+    .filter((n) => n.kind !== "class" && n.line <= hit.line && n.endLine >= hit.line)
+    .sort((a, b) => (a.endLine - a.line) - (b.endLine - b.line))[0];
+  assert.equal(owner?.name, "Repo.markPaid");
+});
