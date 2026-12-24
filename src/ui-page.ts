@@ -88,6 +88,37 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
   color:var(--muted);font-size:12.5px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .muted{color:var(--muted)}
 /* ── explorer ───────────────────────────────────────────────────────────────── */
+.canvas-wrap{position:relative;flex:1;min-height:420px;background:
+  radial-gradient(circle at 50% 40%, color-mix(in srgb, var(--accent) 5%, transparent), transparent 70%);
+  border-bottom:1px solid var(--line);overflow:hidden}
+#canvas{width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+#canvas.dragging{cursor:grabbing}
+.canvas-hint{position:absolute;left:12px;bottom:10px;font-size:11.5px;color:var(--muted);
+  pointer-events:none;max-width:60ch;line-height:1.4}
+.exp-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:9px 12px;
+  border-bottom:1px solid var(--line);background:var(--panel)}
+.exp-bar .sep{width:1px;height:18px;background:var(--line);margin:0 3px}
+.exp-bar .lbl{font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin-right:2px}
+.exp-detail{max-height:260px;overflow:auto;padding:12px 16px}
+.gn{cursor:pointer}
+.gn circle{stroke-width:2;transition:stroke-width .12s}
+.gn text{font-size:10.5px;fill:var(--ink);pointer-events:none;paint-order:stroke;
+  stroke:var(--panel);stroke-width:3px;stroke-linejoin:round}
+.gn.sel circle{stroke-width:4}
+.gn.sel text{font-weight:700}
+.gn:hover circle{stroke-width:4}
+.gn.faded{opacity:.18}
+.ge{stroke:var(--line);stroke-width:1.5;fill:none;opacity:.75}
+.ge.hot{stroke:var(--accent);stroke-width:2.5;opacity:1}
+.ge.faded{opacity:.08}
+.ge-lab{font-size:9px;fill:var(--muted);pointer-events:none;paint-order:stroke;
+  stroke:var(--panel);stroke-width:3px}
+.chip{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line);
+  border-radius:999px;padding:2px 9px;font-size:11.5px;background:var(--panel);cursor:pointer;color:var(--ink)}
+.chip input{margin:0}
+.chip.off{opacity:.45}
+.legend-dot{width:9px;height:9px;border-radius:50%;display:inline-block;border:2px solid}
+
 .exp{display:grid;grid-template-columns:300px 1fr;gap:0;border:1px solid var(--line);
   border-radius:10px;background:var(--panel);overflow:hidden;min-height:540px}
 .exp-side{border-right:1px solid var(--line);display:flex;flex-direction:column;min-width:0}
@@ -178,7 +209,14 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
       </div>
       <div class="hits" id="hits"></div>
     </div>
-    <div class="exp-main" id="expMain"></div>
+    <div class="exp-main">
+      <div class="exp-bar" id="bar"></div>
+      <div class="canvas-wrap">
+        <svg id="canvas" role="img" aria-label="Graph of the selected nodes and what connects them"></svg>
+        <div class="canvas-hint" id="hint"></div>
+      </div>
+      <div class="exp-detail" id="expMain"></div>
+    </div>
   </div>
 
   <h2>How the services connect</h2>
@@ -416,10 +454,13 @@ for (const r of D.repos) {
 
 // ── the explorer ────────────────────────────────────────────────────────────────────
 //
-// The rest of this page is a summary; this is the graph itself. It holds every node in the
-// estate so that search is complete, and draws only a neighbourhood, because a picture of
-// 32,000 nodes is a picture of nothing. Navigation is the feature: land on a node, see what
-// touches it, step to one of those, repeat.
+// A graph you BUILD UP rather than page through. Search puts a node on the canvas; expanding
+// pulls its neighbours in beside what is already there; the picture grows to however many
+// hops the question needs. The previous version replaced the view on every click and drew
+// fourteen neighbours around one centre, which answers "what touches this" and nothing else —
+// you could never see a chain, which is the whole reason to draw a graph at all.
+//
+// Everything here runs on the packed graph already in the page: no server, no network.
 const GB = document.getElementById("graph");
 const EXP = document.getElementById("exp");
 
@@ -432,17 +473,15 @@ function inflate(b64) {
 
 function expFail(msg) {
   EXP.innerHTML = "";
-  const p = el("p", "empty", msg);
   EXP.style.display = "block";
-  EXP.appendChild(p);
+  EXP.appendChild(el("p", "empty", msg));
 }
 
 if (!GB || !GB.textContent.trim()) {
-  expFail("This page was built without the symbol layer, so there is no graph to explore. " +
-          "Run strata build, then strata ui.");
+  expFail("This page was built without the symbol layer, so there is no graph to explore. "
+    + "Run strata build, then strata ui.");
 } else {
   // Decoding and starting fail for unrelated reasons, so they are reported separately.
-  // Folding them together tells somebody whose browser is fine that their data is corrupt.
   inflate(GB.textContent.trim()).then(boot, function (e) {
     expFail(e && e.message === "nogzip"
       ? "This browser cannot decompress the graph (no DecompressionStream). Chrome 80, Safari 16.4 or Firefox 113 and later can."
@@ -459,7 +498,7 @@ function boot(P) {
   const fileOf = function (i) { return P.ft[P.F[i]]; };
   const refOf  = function (i) { return P.xt[P.X[i]]; };
 
-  // Adjacency, both directions. "What does this reach" and "what reaches this" are asked
+  // Adjacency, both directions - "what does this reach" and "what reaches this" are asked
   // about equally often, and walking a forward-only index backwards is the slow half.
   const out = new Array(n), inc = new Array(n);
   for (let i = 0; i < P.E.length; i += 3) {
@@ -468,39 +507,29 @@ function boot(P) {
     (inc[b] || (inc[b] = [])).push([a, k, w]);
   }
 
-  // "contains" was never stored — it is implied by a node's own repo, and by a column label
-  // being table.column. Rebuilding it here costs one pass and saved ~60% of the payload.
+  // Containment was never stored - it is implied by a node's own repo, by a column label
+  // being table.column, and by a method's label being Class.method. Rebuilding it costs one
+  // pass and saved most of the payload.
   const byRepo = new Map(), colsOf = new Map(), svcOf = new Map();
-  // Class containment is dropped from the pack like the others, and has to be rebuilt here
-  // too. Without it a class and its own methods were structurally unconnected — the same
-  // "one hop reports no connection" bug that was fixed for services, one level down.
   const clsOf = new Map(), methodsOf = new Map();
-  // The REF is part of the key. Without it the same class on master and dev_v1 collapsed to
-  // one entry, so the map pointed at one branch's node while the reader was focused on the
-  // other's — and the class listed none of its own methods.
   const clsKey = function (repo, ref, file, name) {
-    return repo + "\u0000" + ref + "\u0000" + file + "\u0000" + name;
+    return repo + " " + ref + " " + file + " " + name;
   };
   for (let i = 0; i < n; i++) {
     const k = kindOf(i);
     if (k === "service") { svcOf.set(P.L[i], i); continue; }
     const r = repoOf(i);
     if (k === "class") clsOf.set(clsKey(r, refOf(i), fileOf(i), P.L[i]), i);
-    // Endpoints carry a repo but are SERVED, not contained, and that edge survives in the
-    // pack. Bucketing them here too invented a second relationship and listed every route
-    // twice under one service.
+    // Endpoints carry a repo but are SERVED, not contained, and that edge is in the pack.
     if (r && k !== "endpoint") { let a = byRepo.get(r); if (!a) byRepo.set(r, a = []); a.push(i); }
     if (k === "column") {
-      // Split on the LAST dot: a column name cannot contain one, a schema-qualified table
-      // name can. Splitting on the first would file pidge_dwh.trips.id under "pidge_dwh".
+      // Split on the LAST dot: a column name cannot contain one, a schema-qualified table can.
       const t = P.L[i].slice(0, P.L[i].lastIndexOf("."));
       let a = colsOf.get(t); if (!a) colsOf.set(t, a = []); a.push(i);
     }
   }
   const tblOf = new Map();
   for (let i = 0; i < n; i++) if (kindOf(i) === "table") tblOf.set(P.L[i], i);
-  // A method's label is written Class.method, and a class name carries no dot — so the
-  // owner is the part before the FIRST dot, in the same repo and file.
   const classOfMethod = new Array(n);
   for (let i = 0; i < n; i++) {
     if (kindOf(i) !== "method") continue;
@@ -516,63 +545,14 @@ function boot(P) {
     return (out[i] ? out[i].length : 0) + (inc[i] ? inc[i].length : 0);
   };
 
-  // ── search ────────────────────────────────────────────────────────────────────────
-  // Ranked, and deduplicated across branches: the same function on master and dev_v16 is one
-  // row, not two, because a reader searching for a name wants the thing, not its copies.
-  //
-  // Labels are lower-cased once, here, rather than 58,000 times per keystroke; and ranking
-  // goes through a position map rather than indexOf, which on a one-letter query turns a sort
-  // into a quadratic scan over every match in the estate.
-  const LOW = new Array(n);
-  for (let i = 0; i < n; i++) LOW[i] = P.L[i].toLowerCase();
-
-  const SHOW = 80;
-  function search(q) {
-    q = q.trim().toLowerCase();
-    if (!q) return { rows: [], total: 0 };
-    const exact = [], prefix = [], infix = [];
-    for (let i = 0; i < n; i++) {
-      const at = LOW[i].indexOf(q);
-      if (at === -1) continue;
-      (LOW[i].length === q.length ? exact : at === 0 ? prefix : infix).push(i);
-    }
-    const all = exact.concat(prefix, infix);
-    const rank = new Map();
-    for (let j = 0; j < all.length; j++) if (!rank.has(all[j])) rank.set(all[j], j);
-
-    const seen = new Map(), rows = [];
-    for (let j = 0; j < all.length; j++) {
-      const i = all[j];
-      const key = kindOf(i) + "|" + repoOf(i) + "|" + fileOf(i) + "|" + P.L[i];
-      const hit = seen.get(key);
-      if (hit) { if (hit.refs.indexOf(refOf(i)) === -1) hit.refs.push(refOf(i)); continue; }
-      const row = { i: i, refs: [refOf(i)] };
-      seen.set(key, row);
-      if (rows.length < SHOW) rows.push(row);
-    }
-    // Within a band, the better-connected node is the one people mean.
-    const band = function (i) {
-      const r = rank.get(i);
-      return r < exact.length ? 0 : r < exact.length + prefix.length ? 1 : 2;
-    };
-    rows.sort(function (a, b) {
-      return band(a.i) - band(b.i) || degree(b.i) - degree(a.i) || rank.get(a.i) - rank.get(b.i);
-    });
-    return { rows: rows, total: seen.size };
-  }
-
-  // ── neighbours, including the derived ones ────────────────────────────────────────
   function links(i) {
     const o = [], n2 = [];
-    const push = function (arr, j, kind, where, dir) {
-      arr.push({ j: j, kind: kind, where: where, dir: dir });
-    };
+    const push = function (arr, j, kind, where, dir) { arr.push({ j: j, kind: kind, where: where, dir: dir }); };
     if (out[i]) for (const e of out[i]) push(o, e[0], P.et[e[1]], P.wt[e[2]], "out");
     if (inc[i]) for (const e of inc[i]) push(n2, e[0], P.et[e[1]], P.wt[e[2]], "in");
     const k = kindOf(i);
     if (k === "service") {
-      const own = byRepo.get(P.L[i]) || [];
-      for (const j of own) push(o, j, "contains", "", "out");
+      for (const j of (byRepo.get(P.L[i]) || [])) push(o, j, "contains", "", "out");
     } else if (k === "class") {
       for (const j of (methodsOf.get(i) || [])) push(o, j, "contains", "", "out");
       const svc = svcOf.get(repoOf(i));
@@ -580,7 +560,6 @@ function boot(P) {
     } else if (k === "table") {
       for (const j of (colsOf.get(P.L[i]) || [])) push(o, j, "contains", "", "out");
     } else if (k !== "endpoint") {
-      // A method belongs to its class; everything else belongs to its service.
       const owner = classOfMethod[i];
       if (owner !== undefined) push(n2, owner, "contains", "", "in");
       const svc = svcOf.get(repoOf(i));
@@ -593,16 +572,9 @@ function boot(P) {
     return o.concat(n2);
   }
 
-  // ── shortest chain between two nodes ──────────────────────────────────────────────
-  // Undirected, because "how are these connected" is almost never a question about which way
-  // the arrows point. It refuses to travel THROUGH a hub: a service touches everything in its
-  // repository and a table touches all its columns, so allowing a walk to cross one makes any
-  // two things two hops apart — true, and useless. A hub may still be an endpoint.
-  //
-  // This MUST stay identical to path() in graph-view.ts. It previously also skipped every
-  // containment edge, which looks like the same rule and is not: it made "how does this service
-  // relate to this function" — a one-hop containment — report NO CONNECTION in the page while
-  // the command line answered it. Two answers to one question is worse than either.
+  // A service touches everything in its repository and a table touches all its columns, so a
+  // walk that crosses one makes any two things two hops apart - true, and useless. A hub may
+  // still be an endpoint of a path. This MUST match path() in graph-view.ts.
   const HUB = { service: 1, table: 1 };
   function findPath(a, b, maxHops) {
     if (a === b) return [];
@@ -627,75 +599,350 @@ function boot(P) {
     return null;
   }
 
-  // ── rendering ─────────────────────────────────────────────────────────────────────
-  const hits = document.getElementById("hits");
-  const main = document.getElementById("expMain");
-  const q = document.getElementById("gq");
-  q.placeholder = "Search " + n.toLocaleString() + " nodes…";
-
-  let focus = null, stack = [], pathStart = null, expanded = {};
-
-  function kindPill(i) {
-    const k = kindOf(i);
-    const s = el("span", "kind n-" + k, k);
-    return s;
+  // Lower-cased once here rather than 60,000 times per keystroke, and ranked through a
+  // position map rather than indexOf, which on a one-letter query turns a sort quadratic.
+  const LOW = new Array(n);
+  for (let i = 0; i < n; i++) LOW[i] = P.L[i].toLowerCase();
+  const SHOW = 60;
+  function search(q) {
+    q = q.trim().toLowerCase();
+    if (!q) return { rows: [], total: 0 };
+    const exact = [], prefix = [], infix = [];
+    for (let i = 0; i < n; i++) {
+      const at = LOW[i].indexOf(q);
+      if (at === -1) continue;
+      (LOW[i].length === q.length ? exact : at === 0 ? prefix : infix).push(i);
+    }
+    const all = exact.concat(prefix, infix);
+    const rank = new Map();
+    for (let j = 0; j < all.length; j++) if (!rank.has(all[j])) rank.set(all[j], j);
+    const seen = new Map(), rows = [];
+    for (let j = 0; j < all.length; j++) {
+      const i = all[j];
+      const key = kindOf(i) + "|" + repoOf(i) + "|" + fileOf(i) + "|" + P.L[i];
+      const hit = seen.get(key);
+      if (hit) { if (hit.refs.indexOf(refOf(i)) === -1) hit.refs.push(refOf(i)); continue; }
+      const row = { i: i, refs: [refOf(i)] };
+      seen.set(key, row);
+      if (rows.length < SHOW) rows.push(row);
+    }
+    const band = function (i) {
+      const r = rank.get(i);
+      return r < exact.length ? 0 : r < exact.length + prefix.length ? 1 : 2;
+    };
+    rows.sort(function (a, b) {
+      return band(a.i) - band(b.i) || degree(b.i) - degree(a.i) || rank.get(a.i) - rank.get(b.i);
+    });
+    return { rows: rows, total: seen.size };
   }
+
+  // ── the canvas ────────────────────────────────────────────────────────────────────
+  // A force layout, run as a short animation and then left alone. The summary map higher up
+  // this page is deliberately a fixed ring because two people must see the same picture; this
+  // is the opposite case - it is a working surface one person builds for one question, and
+  // letting the nodes settle is what makes a six-hop chain readable.
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.getElementById("canvas");
+  const hint = document.getElementById("hint");
+  const bar = document.getElementById("bar");
+  const detail = document.getElementById("expMain");
+  const hits = document.getElementById("hits");
+  const q = document.getElementById("gq");
+  q.placeholder = "Search " + n.toLocaleString() + " nodes...";
+
+  const COLOR = {
+    service: "var(--accent)", table: "var(--d)", column: "var(--d)", endpoint: "var(--stream)",
+    topic: "var(--warn)", function: "var(--f)", method: "var(--f)", class: "var(--w)",
+    interface: "var(--muted)", type: "var(--muted)", enum: "var(--muted)", const: "var(--muted)"
+  };
+  const RADIUS = { service: 13, table: 11, endpoint: 9, topic: 9, class: 9 };
+
+  /**
+   * How many nodes may be on the canvas at once.
+   *
+   * Two hops out from a hot column reaches 4,935 nodes on this estate. That is not a picture
+   * of anything, and the layout is O(n^2) per tick, so drawing it would lock the browser.
+   * A question adds the most-connected nodes up to this budget and SAYS what it left out,
+   * because a silently truncated answer is the failure this whole tool exists to avoid.
+   */
+  const BUDGET = 180;
+
+  // What is ON the canvas: a node id -> its position and whether a person pinned it.
+  const live = new Map();
+  let selected = null;
+  const hiddenKinds = new Set(["contains"]);
+  let view = { x: 0, y: 0, w: 1000, h: 560 };
+  let anim = null;
+
+  const reduceMotion = typeof matchMedia === "function"
+    && matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  function visibleEdges() {
+    const es = [];
+    const seen = new Set();
+    for (const a of live.keys()) {
+      for (const e of links(a)) {
+        if (!live.has(e.j)) continue;
+        if (hiddenKinds.has(e.kind)) continue;
+        if (e.dir === "in") continue;
+        const key = a + ">" + e.j + ">" + e.kind;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        es.push({ a: a, b: e.j, kind: e.kind, where: e.where });
+      }
+    }
+    return es;
+  }
+
+  function add(i, near) {
+    if (live.has(i)) return false;
+    if (live.size >= BUDGET) return false;
+    // Seeded from the node it came from, so an expansion grows outward instead of exploding
+    // from the middle. Deterministic: the same click twice gives the same picture.
+    const base = near !== undefined && live.has(near) ? live.get(near) : { x: 0, y: 0 };
+    const a = (i % 23) / 23 * Math.PI * 2;
+    const r = 60 + (i % 7) * 12;
+    live.set(i, { x: base.x + Math.cos(a) * r, y: base.y + Math.sin(a) * r, vx: 0, vy: 0, pinned: false });
+    return true;
+  }
+
+  function expand(i, cap) {
+    const es = links(i).filter(function (e) { return !hiddenKinds.has(e.kind); });
+    // Highest-degree first, so expanding a hot column brings in the services that matter
+    // rather than forty siblings of equal weight.
+    es.sort(function (x, y) { return degree(y.j) - degree(x.j); });
+    const limit = cap || 12;
+    let added = 0, skipped = 0;
+    for (const e of es) {
+      if (added >= limit) { skipped++; continue; }
+      if (add(e.j, i)) added++;
+    }
+    return { added: added, skipped: skipped, total: es.length };
+  }
+
+  function clear() { live.clear(); selected = null; }
+
+  // ── layout ────────────────────────────────────────────────────────────────────────
+  function tick(strength) {
+    const ids = [...live.keys()];
+    const N = ids.length;
+    if (!N) return;
+    const es = visibleEdges();
+    const deg = new Map();
+    for (const e of es) {
+      deg.set(e.a, (deg.get(e.a) || 0) + 1);
+      deg.set(e.b, (deg.get(e.b) || 0) + 1);
+    }
+    // Repulsion. O(n^2), which is fine for the few hundred nodes a person can read.
+    for (let x = 0; x < N; x++) {
+      const A = live.get(ids[x]);
+      for (let y = x + 1; y < N; y++) {
+        const B = live.get(ids[y]);
+        let dx = B.x - A.x, dy = B.y - A.y;
+        let d2 = dx * dx + dy * dy;
+        if (d2 < 1) { dx = (x - y) || 1; dy = 1; d2 = 2; }
+        const f = 9000 / d2;
+        const d = Math.sqrt(d2);
+        const ux = dx / d, uy = dy / d;
+        A.vx -= ux * f; A.vy -= uy * f;
+        B.vx += ux * f; B.vy += uy * f;
+      }
+    }
+    // Springs, longer for well-connected nodes so hubs get room.
+    for (const e of es) {
+      const A = live.get(e.a), B = live.get(e.b);
+      const want = 90 + Math.min(80, ((deg.get(e.a) || 1) + (deg.get(e.b) || 1)) * 4);
+      const dx = B.x - A.x, dy = B.y - A.y;
+      const d = Math.sqrt(dx * dx + dy * dy) || 1;
+      const f = (d - want) * 0.02;
+      const ux = dx / d, uy = dy / d;
+      A.vx += ux * f; A.vy += uy * f;
+      B.vx -= ux * f; B.vy -= uy * f;
+    }
+    for (const id of ids) {
+      const p = live.get(id);
+      if (p.pinned) { p.vx = 0; p.vy = 0; continue; }
+      p.vx -= p.x * 0.004; p.vy -= p.y * 0.004;   // gentle pull to the middle
+      p.vx *= 0.82; p.vy *= 0.82;
+      p.x += p.vx * strength; p.y += p.vy * strength;
+    }
+  }
+
+  function settle(steps) {
+    if (anim) { cancelAnimationFrame(anim); anim = null; }
+    let i = 0;
+    const total = steps || (reduceMotion ? 1 : 60);
+    if (reduceMotion) { for (let k = 0; k < 120; k++) tick(1); fit(); draw(); return; }
+    const step = function () {
+      for (let k = 0; k < 3; k++) tick(1);
+      i++;
+      if (i === 1 || i % 6 === 0) fit();
+      draw();
+      if (i < total) anim = requestAnimationFrame(step); else { anim = null; fit(); draw(); }
+    };
+    anim = requestAnimationFrame(step);
+  }
+
+  function fit() {
+    if (!live.size) return;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const p of live.values()) {
+      x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y);
+      x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y);
+    }
+    const pad = 70;
+    const w = Math.max(360, x1 - x0 + pad * 2), h = Math.max(240, y1 - y0 + pad * 2);
+    view = { x: x0 - pad, y: y0 - pad, w: w, h: h };
+    apply();
+  }
+  function apply() {
+    svg.setAttribute("viewBox", view.x + " " + view.y + " " + view.w + " " + view.h);
+  }
+
+  // ── drawing ───────────────────────────────────────────────────────────────────────
+  const mk = function (t, a) {
+    const node = document.createElementNS(NS, t);
+    for (const k in a) node.setAttribute(k, a[k]);
+    return node;
+  };
+
+  function draw() {
+    svg.innerHTML = "";
+    const es = visibleEdges();
+    const near = new Set();
+    if (selected !== null) {
+      near.add(selected);
+      for (const e of es) {
+        if (e.a === selected) near.add(e.b);
+        if (e.b === selected) near.add(e.a);
+      }
+    }
+    const gEdges = mk("g", {}), gLabels = mk("g", {}), gNodes = mk("g", {});
+    for (const e of es) {
+      const A = live.get(e.a), B = live.get(e.b);
+      const hot = selected !== null && (e.a === selected || e.b === selected);
+      const faded = selected !== null && !hot;
+      gEdges.appendChild(mk("path", {
+        d: "M" + A.x + " " + A.y + "L" + B.x + " " + B.y,
+        class: "ge" + (hot ? " hot" : "") + (faded ? " faded" : "")
+      }));
+      if (hot || live.size <= 26) {
+        const t = mk("text", {
+          x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 - 3,
+          "text-anchor": "middle", class: "ge-lab"
+        });
+        t.textContent = e.kind;
+        gLabels.appendChild(t);
+      }
+    }
+    for (const [id, p] of live) {
+      const k = kindOf(id);
+      const g = mk("g", {
+        class: "gn" + (id === selected ? " sel" : "")
+          + (selected !== null && !near.has(id) ? " faded" : "")
+      });
+      const r = (RADIUS[k] || 7) + Math.min(5, Math.round(Math.log2(1 + degree(id))));
+      g.appendChild(mk("circle", { cx: p.x, cy: p.y, r: r, stroke: COLOR[k] || "var(--muted)",
+        fill: id === selected ? "var(--accent-soft)" : "var(--panel)" }));
+      const label = P.L[id];
+      const t = mk("text", { x: p.x, y: p.y - r - 5, "text-anchor": "middle" });
+      t.textContent = label.length > 26 ? label.slice(0, 25) + "…" : label;
+      g.appendChild(t);
+      const title = document.createElementNS(NS, "title");
+      title.textContent = k + "  " + label + (where(id) ? "  -  " + where(id) : "");
+      g.appendChild(title);
+      g.onclick = function (ev) { ev.stopPropagation(); select(id); };
+      g.ondblclick = function (ev) { ev.stopPropagation(); grow(id); };
+      g.onpointerdown = function (ev) { startDrag(ev, id); };
+      gNodes.appendChild(g);
+    }
+    svg.appendChild(gEdges); svg.appendChild(gLabels); svg.appendChild(gNodes);
+    hint.textContent = live.size
+      ? live.size + " node(s), " + es.length + " edge(s)  -  click to select, double-click to expand, drag to move, scroll to zoom"
+      : "";
+  }
+
+  // ── interaction ───────────────────────────────────────────────────────────────────
+  let drag = null, pan = null;
+  function toGraph(ev) {
+    const r = svg.getBoundingClientRect();
+    return {
+      x: view.x + (ev.clientX - r.left) / r.width * view.w,
+      y: view.y + (ev.clientY - r.top) / r.height * view.h
+    };
+  }
+  function startDrag(ev, id) {
+    ev.stopPropagation(); ev.preventDefault();
+    const p = toGraph(ev), node = live.get(id);
+    drag = { id: id, dx: node.x - p.x, dy: node.y - p.y };
+    svg.setPointerCapture(ev.pointerId);
+  }
+  svg.onpointerdown = function (ev) {
+    if (drag) return;
+    pan = { x: ev.clientX, y: ev.clientY, vx: view.x, vy: view.y };
+    svg.classList.add("dragging");
+    svg.setPointerCapture(ev.pointerId);
+  };
+  svg.onpointermove = function (ev) {
+    if (drag) {
+      const p = toGraph(ev), node = live.get(drag.id);
+      // Dragging pins the node: a person moving something means it to stay there.
+      node.x = p.x + drag.dx; node.y = p.y + drag.dy; node.pinned = true;
+      node.vx = 0; node.vy = 0;
+      draw();
+      return;
+    }
+    if (pan) {
+      const r = svg.getBoundingClientRect();
+      view.x = pan.vx - (ev.clientX - pan.x) / r.width * view.w;
+      view.y = pan.vy - (ev.clientY - pan.y) / r.height * view.h;
+      apply();
+    }
+  };
+  svg.onpointerup = function () { drag = null; pan = null; svg.classList.remove("dragging"); };
+  svg.onpointercancel = svg.onpointerup;
+  svg.onclick = function () { if (!pan || !drag) select(null); };
+  svg.onwheel = function (ev) {
+    ev.preventDefault();
+    const p = toGraph(ev);
+    const f = ev.deltaY > 0 ? 1.12 : 0.89;
+    view.x = p.x - (p.x - view.x) * f;
+    view.y = p.y - (p.y - view.y) * f;
+    view.w *= f; view.h *= f;
+    apply();
+  };
+
   function where(i) {
     const f = fileOf(i), r = repoOf(i);
     if (!r) return "";
     return r + (f ? "/" + f + (P.N[i] ? ":" + P.N[i] : "") : "");
   }
+  function kindPill(i) { return el("span", "kind n-" + kindOf(i), kindOf(i)); }
 
-  function drawHits(res) {
-    const rows = res.rows;
-    hits.innerHTML = "";
-    if (!rows.length) {
-      hits.appendChild(el("p", "empty", q.value.trim()
-        ? "Nothing matches that name on the branches indexed."
-        : "Search for a function, a table column, a route or a service."));
-      return;
-    }
-    for (const row of rows) {
-      const b = el("button", "hit");
-      b.type = "button";
-      if (focus === row.i) b.setAttribute("aria-current", "true");
-      const nm = el("span", "nm");
-      nm.appendChild(kindPill(row.i));
-      nm.appendChild(document.createTextNode(P.L[row.i]));
-      b.appendChild(nm);
-      const sub = where(row.i) || (kindOf(row.i) === "table" ? "table" : "");
-      const extra = row.refs.length > 1 ? "  ·  " + row.refs.length + " branches" : "";
-      b.appendChild(el("span", "sub", sub + extra));
-      b.onclick = function () { go(row.i, true); };
-      hits.appendChild(b);
-    }
-    // Never let a truncated list read as a complete one.
-    if (res.total > rows.length) {
-      hits.appendChild(el("p", "ev", "showing " + rows.length + " of "
-        + res.total.toLocaleString() + " matches — narrow the search to see the rest"));
-    }
+  function grow(id) {
+    const r = expand(id);
+    settle();
+    say(r.added
+      ? "Added " + r.added + " neighbour(s) of " + P.L[id]
+        + (r.skipped ? "; " + r.skipped + " more not shown - select it and use Expand again" : "")
+      : "Everything " + P.L[id] + " connects to is already on the canvas.");
   }
 
-  function go(i, reset) {
-    if (focus !== null && !reset) stack.push(focus);
-    if (reset) stack = [];
-    focus = i; expanded = {};
-    drawFocus();
+  function select(id) {
+    selected = id;
+    draw();
+    drawDetail();
     drawHits(search(q.value));
   }
 
-  function nodeButton(cls, i, kind, ev, dir) {
-    const b = el("button", cls); b.type = "button";
-    const line = el("span", "");
-    line.appendChild(kindPill(i));
-    line.appendChild(document.createTextNode(P.L[i]));
-    b.appendChild(line);
-    const w = ev || where(i);
-    if (w) b.appendChild(el("span", "ev", w));
-    b.onclick = function () { go(i); };
-    return b;
+  function focusOnly(i) {
+    clear(); add(i); selected = i;
+    expand(i, 10);
+    settle();
+    drawDetail(); drawHits(search(q.value));
   }
 
+  // ── the questions, which are the MCP tools asked of the page ──────────────────────
   const VERB = {
     calls: ["calls", "is called by"], reads: ["reads", "is read by"],
     writes: ["writes", "is written by"], defines: ["defines", "is defined by"],
@@ -706,75 +953,240 @@ function boot(P) {
     imports: ["imports", "is imported by"]
   };
 
-  function drawFocus() {
-    main.innerHTML = "";
-    if (focus === null) {
-      main.appendChild(el("p", "empty",
-        "Pick anything on the left. A good place to start is a table column, which shows every "
-        + "function in the estate that reads or writes it."));
+  let note = "";
+  function say(s) { note = s; drawBar(); }
+
+  /** Everything that would feel a change to this node, two hops out, services highlighted. */
+  function blastRadius(i) {
+    // The REACH is computed in full - every service that would feel the change is counted -
+    // and only the DRAWING is budgeted. Counting what is drawn would understate the answer.
+    const seen = new Set([i]);
+    let frontier = [i];
+    const services = new Set();
+    const reached = [];
+    for (let hop = 0; hop < 2; hop++) {
+      const next = [];
+      for (const cur of frontier) {
+        for (const e of links(cur)) {
+          if (e.kind === "contains") continue;
+          if (repoOf(e.j)) services.add(repoOf(e.j));
+          if (seen.has(e.j)) continue;
+          seen.add(e.j); next.push(e.j); reached.push({ j: e.j, from: cur });
+        }
+      }
+      frontier = next;
+    }
+    reached.sort(function (a, b) { return degree(b.j) - degree(a.j); });
+    let drawn = 0;
+    for (const r of reached) { if (add(r.j, r.from)) drawn++; }
+    settle();
+    say("Changing " + P.L[i] + " would be felt in " + services.size + " service(s): "
+      + [...services].sort().join(", ") + ". " + reached.length
+      + " node(s) are within two hops"
+      + (drawn < reached.length
+          ? "; the " + drawn + " most-connected are drawn - use the command line for the full list"
+          : ", all drawn") + ".");
+  }
+
+  /** Who calls this, transitively, up to three hops - the callers question. */
+  function callersOf(i) {
+    const seen = new Set([i]);
+    let frontier = [i], found = 0;
+    for (let hop = 0; hop < 3; hop++) {
+      const next = [];
+      for (const cur of frontier) {
+        for (const e of links(cur)) {
+          if (e.dir !== "in" || e.kind !== "calls" || seen.has(e.j)) continue;
+          seen.add(e.j); next.push(e.j); add(e.j, cur); found++;
+        }
+      }
+      frontier = next;
+    }
+    settle();
+    say(found
+      ? found + " caller(s) of " + P.L[i] + ", up to three hops out."
+      : "Nothing in the index calls " + P.L[i] + ". That is NOT proof it is dead - an "
+        + "unresolved call breaks the chain, and the page below says how many there are.");
+  }
+
+  /** Every column this function touches, and the tables they belong to. */
+  function dataOf(i) {
+    // A class or a service holds no column itself - its METHODS do. Asking a class what data
+    // it touches and being told "none" is true of the node and false of the thing.
+    const holders = [i];
+    const k = kindOf(i);
+    if (k === "class" || k === "service") {
+      for (const e of links(i)) if (e.kind === "contains" && e.dir === "out") holders.push(e.j);
+    }
+    const cols = new Set();
+    for (const h of holders) {
+      for (const e of links(h)) {
+        if (e.kind !== "reads" && e.kind !== "writes" && e.kind !== "defines") continue;
+        if (kindOf(e.j) !== "column" && kindOf(e.j) !== "table") continue;
+        cols.add(e.j);
+        if (h !== i) add(h, i);
+        add(e.j, h);
+        const t = tblOf.get(P.L[e.j].slice(0, P.L[e.j].lastIndexOf(".")));
+        if (t !== undefined) add(t, e.j);
+      }
+    }
+    settle();
+    say(cols.size
+      ? P.L[i] + " touches " + cols.size + " column(s)"
+        + (holders.length > 1 ? " through " + (holders.length - 1) + " of its own functions" : "")
+        + (live.size >= BUDGET ? "; the canvas is full, so not all are drawn" : "") + "."
+      : P.L[i] + " touches no column the index could see.");
+  }
+
+  let pathStart = null;
+  function pathTo(i) {
+    if (pathStart === null || pathStart === i) { pathStart = i; say("Path start: " + P.L[i] + ". Now pick the other end and press Path again."); drawBar(); return; }
+    const chain = findPath(pathStart, i);
+    if (!chain) {
+      say("No chain of six hops or fewer connects " + P.L[pathStart] + " to " + P.L[i]
+        + ", going through real relationships only.");
+      pathStart = null; drawBar(); return;
+    }
+    add(pathStart);
+    for (const step of chain) { add(step.from); add(step.to, step.from); }
+    settle();
+    say(P.L[pathStart] + " to " + P.L[i] + ": " + chain.length + " hop(s) - "
+      + chain.map(function (s) {
+          const v = VERB[s.e.kind] || [s.e.kind, s.e.kind];
+          return P.L[s.from] + " " + (s.e.dir === "out" ? v[0] : v[1]) + " " + P.L[s.to];
+        }).join("; "));
+    pathStart = null;
+  }
+
+  // ── the toolbar, the hit list and the detail panel ────────────────────────────────
+  const EDGE_KINDS = ["calls", "reads", "writes", "handles", "requests", "produces",
+    "consumes", "serves", "defines", "implements", "mirrors", "contains"];
+
+  function btn(label, title, fn, on) {
+    const b = el("button", "btn" + (on ? " on" : ""), label);
+    b.type = "button"; b.title = title || label; b.onclick = fn;
+    return b;
+  }
+
+  function drawBar() {
+    bar.innerHTML = "";
+    const has = selected !== null;
+    bar.appendChild(el("span", "lbl", "Ask"));
+    bar.appendChild(btn("What breaks?", "Everything two hops out that would feel a change here",
+      function () { if (has) blastRadius(selected); }, false));
+    bar.appendChild(btn("Who calls this?", "Callers, transitively, up to three hops",
+      function () { if (has) callersOf(selected); }, false));
+    bar.appendChild(btn("What data?", "Every column this touches, with its table",
+      function () { if (has) dataOf(selected); }, false));
+    bar.appendChild(btn(pathStart === null ? "Path from here" : "Path to here",
+      "Pick two nodes and see the shortest chain of real relationships between them",
+      function () { if (has) pathTo(selected); }, pathStart !== null));
+    bar.appendChild(el("span", "sep"));
+    bar.appendChild(el("span", "lbl", "Canvas"));
+    bar.appendChild(btn("Expand", "Pull in this node's neighbours",
+      function () { if (has) grow(selected); }));
+    bar.appendChild(btn("Expand all", "One more hop from everything on the canvas",
+      function () {
+        const ids = [...live.keys()];
+        const before = live.size;
+        let added = 0;
+        for (const id of ids) added += expand(id, 6).added;
+        settle();
+        say(live.size >= BUDGET
+          ? "Added " + added + " node(s). The canvas is full at " + BUDGET
+            + " - remove something, or narrow the question."
+          : added ? "Added " + added + " node(s), one hop from everything already here."
+                  : "Nothing new within one hop.");
+      }));
+    bar.appendChild(btn("Remove", "Take the selected node off the canvas",
+      function () { if (has) { live.delete(selected); selected = null; settle(20); drawDetail(); } }));
+    bar.appendChild(btn("Clear", "Empty the canvas", function () { clear(); draw(); drawDetail(); drawBar(); }));
+    bar.appendChild(el("span", "sep"));
+    bar.appendChild(el("span", "lbl", "Show"));
+    for (const k of EDGE_KINDS) {
+      const on = !hiddenKinds.has(k);
+      const c = el("button", "chip" + (on ? "" : " off"));
+      c.type = "button";
+      const dot = el("span", "legend-dot");
+      dot.style.borderColor = k === "contains" ? "var(--muted)" : "var(--accent)";
+      c.appendChild(dot);
+      c.appendChild(document.createTextNode(k));
+      c.title = on ? "Hide " + k + " edges" : "Show " + k + " edges";
+      c.onclick = function () {
+        if (hiddenKinds.has(k)) hiddenKinds.delete(k); else hiddenKinds.add(k);
+        settle(20); drawBar();
+      };
+      bar.appendChild(c);
+    }
+    if (note) {
+      const p = el("p", "note", note);
+      p.style.cssText = "flex-basis:100%;margin:6px 0 0;font-size:12.5px";
+      bar.appendChild(p);
+    }
+  }
+
+  function drawHits(res) {
+    const rows = res.rows;
+    hits.innerHTML = "";
+    if (!rows.length) {
+      hits.appendChild(el("p", "empty", q.value.trim()
+        ? "Nothing matches that name on the branches indexed."
+        : "Search for a function, a table column, a route or a service, then build the graph "
+          + "outwards from it."));
       return;
     }
-
-    if (stack.length) {
-      const c = el("div", "crumbs");
-      const back = el("button", "", "← back");
-      back.type = "button";
-      back.onclick = function () { focus = stack.pop(); expanded = {}; drawFocus(); drawHits(search(q.value)); };
-      c.appendChild(back);
-      c.appendChild(el("span", "", stack.slice(-4).map(function (x) { return P.L[x]; }).join("  ›  ")));
-      main.appendChild(c);
+    for (const row of rows) {
+      const b = el("button", "hit");
+      b.type = "button";
+      if (live.has(row.i)) b.setAttribute("aria-current", "true");
+      const nm = el("span", "nm");
+      nm.appendChild(kindPill(row.i));
+      nm.appendChild(document.createTextNode(P.L[row.i]));
+      b.appendChild(nm);
+      const extra = row.refs.length > 1 ? "  -  " + row.refs.length + " branches" : "";
+      b.appendChild(el("span", "sub", (where(row.i) || kindOf(row.i)) + extra));
+      b.onclick = function () {
+        // Adding keeps what is already there; starting over is one click away on Clear.
+        if (live.has(row.i)) { select(row.i); return; }
+        const first = live.size === 0;
+        add(row.i, selected === null ? undefined : selected);
+        selected = row.i;
+        if (first) expand(row.i, 10);
+        settle();
+        drawDetail(); drawHits(search(q.value));
+        say(first ? "Start here, then expand. Double-clicking a node pulls in its neighbours."
+                  : "Added " + P.L[row.i] + " to the canvas.");
+      };
+      hits.appendChild(b);
     }
+    if (res.total > rows.length) {
+      hits.appendChild(el("p", "ev", "showing " + rows.length + " of "
+        + res.total.toLocaleString() + " matches - narrow the search to see the rest"));
+    }
+  }
 
+  let expanded = {};
+  function drawDetail() {
+    detail.innerHTML = "";
+    expanded = {};
+    if (selected === null) {
+      detail.appendChild(el("p", "empty",
+        "Pick a node on the canvas to see what it touches, with the file and line each "
+        + "relationship was read from."));
+      return;
+    }
     const head = el("div", "exp-head");
     const left = el("div", "");
     const h = el("h3", "");
-    h.appendChild(kindPill(focus));
-    h.appendChild(document.createTextNode(P.L[focus]));
+    h.appendChild(kindPill(selected));
+    h.appendChild(document.createTextNode(P.L[selected]));
     left.appendChild(h);
-    const w = where(focus);
-    if (w) left.appendChild(el("div", "where", w + (refOf(focus) ? "  ·  " + refOf(focus) : "")));
+    const w = where(selected);
+    if (w) left.appendChild(el("div", "where", w + (refOf(selected) ? "  -  " + refOf(selected) : "")));
     head.appendChild(left);
+    detail.appendChild(head);
 
-    const acts = el("div", "exp-acts");
-    const pb = el("button", "btn" + (pathStart === focus ? " on" : ""),
-      pathStart === focus ? "path start ✓" : "set as path start");
-    pb.type = "button";
-    pb.onclick = function () { pathStart = pathStart === focus ? null : focus; drawFocus(); };
-    acts.appendChild(pb);
-    head.appendChild(acts);
-    main.appendChild(head);
-
-    if (pathStart !== null && pathStart !== focus) {
-      const chain = findPath(pathStart, focus);
-      const box = el("div", "chain");
-      if (!chain) {
-        box.appendChild(el("span", "muted",
-          "No chain of six hops or fewer connects " + P.L[pathStart] + " to this, going through "
-          + "real relationships only."));
-      } else {
-        box.appendChild(el("b", "", P.L[pathStart] + " → " + P.L[focus] + "  ·  " + chain.length + " hop"
-          + (chain.length === 1 ? "" : "s")));
-        const ol = el("ol", "");
-        for (const step of chain) {
-          const li = el("li", "");
-          const v = VERB[step.e.kind] || [step.e.kind, step.e.kind];
-          li.appendChild(document.createTextNode(
-            P.L[step.from] + "  " + (step.e.dir === "out" ? v[0] : v[1]) + "  " + P.L[step.to]));
-          if (step.e.where) li.appendChild(el("code", "", "  " + step.e.where));
-          ol.appendChild(li);
-        }
-        box.appendChild(ol);
-      }
-      main.appendChild(box);
-    }
-
-    const body = el("div", "exp-body");
-    const canvas = el("div", "exp-canvas");
-    const rel = el("div", "exp-rel");
-    body.appendChild(canvas); body.appendChild(rel);
-    main.appendChild(body);
-
-    const all = links(focus);
+    const all = links(selected);
     const groups = new Map();
     for (const e of all) {
       const key = e.dir + "|" + e.kind;
@@ -782,11 +1194,12 @@ function boot(P) {
       g.push(e);
     }
     if (!groups.size) {
-      rel.appendChild(el("p", "empty", "Nothing in the index links to this, on the branches indexed."));
+      detail.appendChild(el("p", "empty", "Nothing in the index links to this, on the branches indexed."));
+      return;
     }
     const order = [...groups.keys()].sort(function (a, b) {
-      const w = function (k) { return k.indexOf("contains") >= 0 ? 1 : 0; };
-      return w(a) - w(b) || groups.get(b).length - groups.get(a).length;
+      const w2 = function (k) { return k.indexOf("contains") >= 0 ? 1 : 0; };
+      return w2(a) - w2(b) || groups.get(b).length - groups.get(a).length;
     });
     for (const key of order) {
       const g = groups.get(key);
@@ -798,101 +1211,37 @@ function boot(P) {
       hd.appendChild(el("b", "", String(g.length)));
       grp.appendChild(hd);
       g.sort(function (a, b) { return degree(b.j) - degree(a.j) || P.L[a.j].localeCompare(P.L[b.j]); });
-      const cap = expanded[key] ? g.length : Math.min(g.length, 12);
-      for (let x = 0; x < cap; x++) grp.appendChild(nodeButton("rel", g[x].j, kind, g[x].where, dir));
+      const cap = expanded[key] ? g.length : Math.min(g.length, 10);
+      for (let x = 0; x < cap; x++) {
+        const e = g[x];
+        const b = el("button", "rel");
+        b.type = "button";
+        const line = el("span", "");
+        line.appendChild(kindPill(e.j));
+        line.appendChild(document.createTextNode(P.L[e.j]));
+        if (live.has(e.j)) line.appendChild(el("span", "ev", " on the canvas"));
+        b.appendChild(line);
+        const ev = e.where || where(e.j);
+        if (ev) b.appendChild(el("span", "ev", ev));
+        b.onclick = function () { add(e.j, selected); selected = e.j; settle(); drawDetail(); drawHits(search(q.value)); };
+        grp.appendChild(b);
+      }
       if (g.length > cap) {
         const m = el("button", "more", "show all " + g.length);
         m.type = "button";
-        m.onclick = function () { expanded[key] = true; drawFocus(); };
+        m.onclick = function () { expanded[key] = true; drawDetail(); };
         grp.appendChild(m);
       }
-      // What this page holds and what the index holds differ by the constants that nothing
-      // references. Saying so is the difference between a smaller list and a wrong one.
-      if (kind === "contains" && kindOf(focus) === "service") {
-        const d = (P.drop || {})[P.L[focus]] || 0;
+      if (kind === "contains" && kindOf(selected) === "service") {
+        const d = (P.drop || {})[P.L[selected]] || 0;
         if (d) {
           grp.appendChild(el("p", "ev", d.toLocaleString()
             + " unreferenced constants are not in this page; strata node service:"
-            + P.L[focus] + " lists them."));
+            + P.L[selected] + " lists them."));
         }
       }
-      rel.appendChild(grp);
+      detail.appendChild(grp);
     }
-
-    canvas.appendChild(drawRing(focus, all));
-  }
-
-  // Deterministic ring, for the same reason the service map above is one: a physics
-  // simulation rearranges itself on every load, so two people looking at "the same" picture
-  // see different ones and cannot point at anything.
-  const COLOR = {
-    service: "var(--accent)", table: "var(--d)", column: "var(--d)", endpoint: "var(--stream)",
-    topic: "var(--warn)", function: "var(--f)", method: "var(--f)"
-  };
-  function drawRing(c, all) {
-    const NS = "http://www.w3.org/2000/svg";
-    const W = 440, H = 440, cx = W / 2, cy = H / 2, R = 155;
-    const svg = document.createElementNS(NS, "svg");
-    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
-    svg.setAttribute("role", "img");
-    const ranked = all.slice().sort(function (a, b) {
-      const w = function (e) { return e.kind === "contains" ? 1 : 0; };
-      return w(a) - w(b) || degree(b.j) - degree(a.j);
-    });
-    const seen = new Set(), ring = [];
-    for (const e of ranked) {
-      if (e.j === c || seen.has(e.j)) continue;
-      seen.add(e.j); ring.push(e);
-      if (ring.length === 14) break;
-    }
-    const mk = function (t, a) {
-      const n2 = document.createElementNS(NS, t);
-      for (const k in a) n2.setAttribute(k, a[k]);
-      return n2;
-    };
-    ring.forEach(function (e, idx) {
-      const ang = (idx / ring.length) * Math.PI * 2 - Math.PI / 2;
-      const x = cx + Math.cos(ang) * R, y = cy + Math.sin(ang) * R;
-      svg.appendChild(mk("path", {
-        d: "M" + cx + " " + cy + "L" + x + " " + y,
-        class: "g-edge " + e.dir
-      }));
-      const mx = cx + Math.cos(ang) * (R * 0.56), my = cy + Math.sin(ang) * (R * 0.56);
-      const lab = mk("text", { x: mx, y: my, class: "g-lab", "text-anchor": "middle" });
-      lab.textContent = e.kind;
-      svg.appendChild(lab);
-
-      const gnode = mk("g", { class: "g-node" });
-      gnode.appendChild(mk("circle", {
-        cx: x, cy: y, r: 7,
-        stroke: COLOR[kindOf(e.j)] || "var(--muted)"
-      }));
-      const t = mk("text", {
-        x: x, y: y - 12, "text-anchor": Math.cos(ang) > 0.3 ? "start" : Math.cos(ang) < -0.3 ? "end" : "middle"
-      });
-      const name = P.L[e.j];
-      t.textContent = name.length > 22 ? name.slice(0, 21) + "…" : name;
-      gnode.appendChild(t);
-      gnode.onclick = function () { go(e.j); };
-      const ttl = document.createElementNS(NS, "title");
-      ttl.textContent = e.kind + "  ·  " + name + (e.where ? "  ·  " + e.where : "");
-      gnode.appendChild(ttl);
-      svg.appendChild(gnode);
-    });
-
-    const f = mk("g", { class: "g-node focus" });
-    f.appendChild(mk("circle", { cx: cx, cy: cy, r: 11, stroke: COLOR[kindOf(c)] || "var(--muted)" }));
-    const ft = mk("text", { x: cx, y: cy + 26, "text-anchor": "middle" });
-    ft.textContent = P.L[c].length > 26 ? P.L[c].slice(0, 25) + "…" : P.L[c];
-    f.appendChild(ft);
-    svg.appendChild(f);
-
-    if (all.length > ring.length) {
-      const note = mk("text", { x: cx, y: H - 6, "text-anchor": "middle", class: "g-lab" });
-      note.textContent = "showing " + ring.length + " of " + all.length + " — the full list is on the right";
-      svg.appendChild(note);
-    }
-    return svg;
   }
 
   let timer = null;
@@ -900,8 +1249,12 @@ function boot(P) {
     clearTimeout(timer);
     timer = setTimeout(function () { drawHits(search(q.value)); }, 90);
   };
+
+  apply();
+  drawBar();
   drawHits({ rows: [], total: 0 });
-  drawFocus();
+  drawDetail();
+  draw();
 }
 
 </script>

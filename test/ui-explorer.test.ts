@@ -69,6 +69,16 @@ function stubDom(html: string): { ids: Map<string, any>; run: () => Promise<void
       style: {}, _text: "", className: "",
       // A real <input> has an empty string here, never undefined.
       value: "", placeholder: "", type: "",
+      classList: { add: () => {}, remove: () => {}, contains: () => false },
+      // The canvas measures itself to map a pointer to graph coordinates.
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 500 }),
+      setPointerCapture: () => {}, releasePointerCapture: () => {},
+      append: (...xs: any[]) => {
+        for (const x of xs) {
+          n.children.push(typeof x === "string"
+            ? { tag: "#text", children: [], textContent: x, find: () => [] } : x);
+        }
+      },
       get textContent(): string {
         return n._text || n.children.map((c: any) => c.textContent).join("");
       },
@@ -102,7 +112,8 @@ function stubDom(html: string): { ids: Map<string, any>; run: () => Promise<void
     createElementNS: (_ns: string, t: string) => make(t),
     createTextNode: (t: string) => ({ tag: "#text", children: [], textContent: String(t), find: () => [] }),
   };
-  for (const id of ["stats", "map", "shared", "lineage", "gaps", "repos", "fresh", "q", "exp", "hits", "expMain", "gq"]) {
+  for (const id of ["stats", "map", "shared", "lineage", "gaps", "repos", "fresh", "q", "exp",
+                    "hits", "expMain", "gq", "canvas", "bar", "hint", "sharedCap"]) {
     ids.set(id, make("div"));
   }
   const grab = (id: string): string => {
@@ -111,6 +122,10 @@ function stubDom(html: string): { ids: Map<string, any>; run: () => Promise<void
   };
   const dataNode = make("div"); dataNode.textContent = grab("data"); ids.set("data", dataNode);
   const graphNode = make("div"); graphNode.textContent = grab("graph"); ids.set("graph", graphNode);
+  // The layout animates; node:test has no frame clock, so one is provided.
+  (globalThis as any).requestAnimationFrame = (cb: () => void) => setTimeout(cb, 1);
+  (globalThis as any).cancelAnimationFrame = (id: any) => clearTimeout(id);
+  (globalThis as any).matchMedia = () => ({ matches: false });
   const script = /<script>([\s\S]*)<\/script>/.exec(html)?.[1] ?? "";
   return {
     ids,
@@ -123,40 +138,78 @@ function stubDom(html: string): { ids: Map<string, any>; run: () => Promise<void
   };
 }
 
-test("the shipped page script boots and renders the explorer", async () => {
-  const { ix, g } = fixture();
+/** Drive the page the way a person does: search, click a hit, read the canvas. */
+async function openPage(ix: Index, g: SymbolGraph) {
   const html = renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g));
   const dom = stubDom(html);
   await dom.run();
+  const q = dom.ids.get("gq")!;
+  const settle = () => new Promise((r) => setTimeout(r, 180));
+  const hitsFor = async (term: string) => {
+    q.value = term; q.oninput();
+    await settle();
+    return dom.ids.get("hits")!.find((x: any) => x.tag === "button");
+  };
+  const pick = async (term: string, kind?: string) => {
+    const rows = await hitsFor(term);
+    const b = rows.find((x: any) => x.textContent.includes(term) && (!kind || x.textContent.startsWith(kind)));
+    assert.ok(b, `search could not find ${kind ?? ""} ${term}`);
+    b.onclick();
+    await settle();
+    return b;
+  };
+  const press = async (label: string) => {
+    const b = dom.ids.get("bar")!.find((x: any) => x.tag === "button" && x.textContent.includes(label))[0];
+    assert.ok(b, `no toolbar button named ${label}`);
+    b.onclick();
+    await settle();
+  };
+  const canvas = () => {
+    const c = dom.ids.get("canvas")!;
+    return { nodes: c.find((x: any) => x.tag === "circle").length, edges: c.find((x: any) => x.tag === "path").length };
+  };
+  return { dom, q, pick, press, canvas, hitsFor, settle,
+           detail: () => dom.ids.get("expMain")!, note: () => dom.ids.get("bar")!.textContent };
+}
 
-  const hits = dom.ids.get("hits")!;
-  const main = dom.ids.get("expMain")!;
-  assert.ok(hits.children.length > 0, "the search panel rendered nothing at all");
-  assert.ok(main.children.length > 0, "the focus panel rendered nothing at all");
-  // A boot failure renders into the shell instead; make sure that is not what we are seeing.
+test("the shipped page script boots and offers its questions", async () => {
+  const { dom, canvas } = await openPage(...Object.values(fixture()) as [Index, SymbolGraph]);
+  assert.ok(dom.ids.get("hits")!.children.length > 0, "the search panel rendered nothing");
+  const bar = dom.ids.get("bar")!.textContent;
+  for (const q of ["What breaks?", "Who calls this?", "What data?", "Path"]) {
+    assert.ok(bar.includes(q), `the toolbar is missing: ${q}`);
+  }
+  assert.equal(canvas().nodes, 0, "the canvas should start empty");
   const shell = dom.ids.get("exp")!.textContent;
   assert.ok(!/could not/.test(shell), `the explorer reported a failure: ${shell}`);
 });
 
-test("searching finds a column and focusing it shows who reads and writes it", async () => {
+test("picking a result builds a graph rather than showing one node", async () => {
+  // The old view drew one centre and its neighbours and replaced itself on every click, so a
+  // chain could never be seen. The first pick seeds the canvas AND expands it.
   const { ix, g } = fixture();
-  const html = renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g));
-  const dom = stubDom(html);
-  await dom.run();
+  const { pick, canvas } = await openPage(ix, g);
+  await pick("orders.status");
+  const after = canvas();
+  assert.ok(after.nodes > 1, `only ${after.nodes} node(s) on the canvas`);
+  assert.ok(after.edges > 0, "no edges were drawn");
+});
 
-  const q = dom.ids.get("gq")!;
-  q.value = "orders.status";
-  q.oninput();
-  await new Promise((r) => setTimeout(r, 150));
+test("expanding adds hops without throwing away what is there", async () => {
+  const { ix, g } = fixture();
+  const { pick, press, canvas } = await openPage(ix, g);
+  await pick("orders.status");
+  const before = canvas().nodes;
+  await press("Expand all");
+  const after = canvas().nodes;
+  assert.ok(after >= before, `the canvas shrank from ${before} to ${after}`);
+});
 
-  const hits = dom.ids.get("hits")!;
-  const row = hits.find((x: any) => x.tag === "button" && x.textContent.includes("orders.status"))[0];
-  assert.ok(row, "searching for a column did not find it");
-  row.onclick();
-
-  const main = dom.ids.get("expMain")!;
-  const text = main.textContent;
-  // The reader and the writer are different relationships and must not be merged.
+test("a read and a write stay different relationships, with their evidence", async () => {
+  const { ix, g } = fixture();
+  const { pick, detail } = await openPage(ix, g);
+  await pick("orders.status");
+  const text = detail().textContent;
   assert.ok(text.includes("is read by"), "no reader group");
   assert.ok(text.includes("is written by"), "no writer group");
   assert.ok(text.includes("getOrders") && text.includes("markShipped"));
@@ -165,108 +218,65 @@ test("searching finds a column and focusing it shows who reads and writes it", a
 });
 
 test("a schema-qualified table keeps its columns", async () => {
-  // Column names cannot contain a dot; table names can. Splitting a column label on the first
-  // dot files warehouse.trips.id under "warehouse" and quietly empties the table.
+  // Column names cannot contain a dot; table names can. Splitting on the first dot files
+  // warehouse.trips.fare under "warehouse" and quietly empties the table.
   const { ix, g } = fixture();
   ix.usages.push({
     repo: "worker", ref: "main", table: "warehouse.trips", column: "fare", kind: "WRITES",
     symbol: "worker:j.ts:markShipped", evidence: { repo: "worker", path: "j.ts", line: 7, text: "" },
   });
-  const html = renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g));
-  const dom = stubDom(html);
-  await dom.run();
-
-  const q = dom.ids.get("gq")!;
-  q.value = "warehouse.trips"; q.oninput();
-  await new Promise((r) => setTimeout(r, 150));
-  const row = dom.ids.get("hits")!.find(
-    (x: any) => x.tag === "button" && /table/.test(x.textContent))[0];
-  assert.ok(row, "the schema-qualified table is not findable");
-  row.onclick();
-  assert.ok(dom.ids.get("expMain")!.textContent.includes("warehouse.trips.fare"),
+  const { pick, detail } = await openPage(ix, g);
+  await pick("warehouse.trips", "table");
+  assert.ok(detail().textContent.includes("warehouse.trips.fare"),
     "the table lost its column to a first-dot split");
 });
 
-test("the page answers a path question the same way the command line does", async () => {
-  // The page carries its own copy of the traversal. When the copy was stricter, asking how a
-  // service relates to a function it contains gave NO CONNECTION in the page and a one-hop
-  // answer on the command line — two answers to one question.
-  const { ix, g } = fixture();
-  const html = renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g));
-  const dom = stubDom(html);
-  await dom.run();
-
-  const q = dom.ids.get("gq")!;
-  const main = dom.ids.get("expMain")!;
-  const focusOn = async (name: string, kind?: string): Promise<void> => {
-    q.value = name; q.oninput();
-    await new Promise((r) => setTimeout(r, 150));
-    const b = dom.ids.get("hits")!.find((x: any) =>
-      x.tag === "button" && x.textContent.includes(name) && (!kind || x.textContent.includes(kind)))[0];
-    assert.ok(b, `search could not find ${name}`);
-    b.onclick();
-  };
-
-  await focusOn("api", "service");
-  main.find((x: any) => x.tag === "button" && x.textContent.includes("path start"))[0].onclick();
-  await focusOn("getOrders");
-  // Assert on the rendered chain, not on prose: the stub concatenates text without spaces.
-  const steps = main.find((x: any) => x.tag === "ol")[0];
-  assert.ok(steps && steps.children.length >= 1,
-    "the page found no path from a service to a function it contains");
-  assert.ok(steps.textContent.includes("contains"), "the containment hop was not named");
-});
-
-test("a class in the page lists its own methods", async () => {
-  // Containment is stripped from the pack and rebuilt in the browser. Service and table
-  // containment were rebuilt; class containment was not, so a class and its own methods were
-  // structurally unconnected — and once rebuilt, keying it without the branch made the map
-  // point at one ref's class while the reader was focused on the other's.
+test("a class lists its own methods", async () => {
+  // Containment is stripped from the pack and rebuilt in the browser; class containment was
+  // the kind that was never rebuilt, so a class and its methods were unconnected.
   const { ix, g } = fixture();
   g.nodes.push(
     { id: "api:h.ts:Helper", repo: "api", ref: "main", path: "h.ts", name: "Helper", kind: "class", line: 30, endLine: 60, exported: true },
     { id: "api:h.ts:Helper.load", repo: "api", ref: "main", path: "h.ts", name: "Helper.load", kind: "method", line: 32, endLine: 40, exported: true },
   );
-  const html = renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g));
-  const dom = stubDom(html);
-  await dom.run();
+  const { pick, detail } = await openPage(ix, g);
+  await pick("Helper", "class");
+  assert.ok(detail().textContent.includes("Helper.load"), "the class lists none of its methods");
+});
 
-  const q = dom.ids.get("gq")!;
-  q.value = "Helper"; q.oninput();
-  await new Promise((r) => setTimeout(r, 150));
-  const cls = dom.ids.get("hits")!.find(
-    (x: any) => x.tag === "button" && x.textContent.startsWith("class"))[0];
-  assert.ok(cls, "the class is not findable");
-  cls.onclick();
-  const groups = dom.ids.get("expMain")!.find((x: any) => x.tag === "h4").map((h: any) => h.textContent);
-  assert.ok(groups.some((t: string) => t.startsWith("contains")),
-    `the class lists none of its methods: ${groups.join(" | ")}`);
-  assert.ok(dom.ids.get("expMain")!.textContent.includes("Helper.load"));
+test("what-breaks names the services that would feel a change", async () => {
+  const { ix, g } = fixture();
+  const { pick, press, note, canvas } = await openPage(ix, g);
+  await pick("orders.status");
+  const before = canvas().nodes;
+  await press("What breaks?");
+  assert.match(note(), /would be felt in \d+ service\(s\)/);
+  assert.ok(note().includes("api") && note().includes("worker"), note());
+  assert.ok(canvas().nodes >= before);
 });
 
 test("a path across services is found and reads as a sentence", async () => {
   const { ix, g } = fixture();
-  const html = renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g));
-  const dom = stubDom(html);
-  await dom.run();
+  const { pick, press, note } = await openPage(ix, g);
+  await pick("GET /orders", "endpoint");
+  await press("Path from here");
+  assert.match(note(), /Path start/);
+  await pick("markShipped");
+  await press("Path to here");
+  assert.match(note(), /\d+ hop\(s\)/);
+  assert.ok(/handled by|reads|is written by|writes/.test(note()), note());
+});
 
-  const q = dom.ids.get("gq")!;
-  const main = dom.ids.get("expMain")!;
-  const focusOn = async (name: string): Promise<void> => {
-    q.value = name; q.oninput();
-    await new Promise((r) => setTimeout(r, 150));
-    const b = dom.ids.get("hits")!.find((x: any) => x.tag === "button" && x.textContent.includes(name))[0];
-    assert.ok(b, `search could not find ${name}`);
-    b.onclick();
-  };
-
-  await focusOn("GET /orders");
-  const setStart = main.find((x: any) => x.tag === "button" && x.textContent.includes("path start"))[0];
-  assert.ok(setStart, "no way to start a path");
-  setStart.onclick();
-
-  await focusOn("markShipped");
-  const text = main.textContent;
-  assert.ok(text.includes("hop"), "no path was reported between an endpoint and a cross-service writer");
-  assert.ok(/handle|read|write/.test(text), "the path did not name its relationships");
+test("the page answers a path question the same way the command line does", async () => {
+  // The page carries its own copy of the traversal. When the copy was stricter, asking how a
+  // service relates to a function it contains gave NO CONNECTION in the page and a one-hop
+  // answer on the command line - two answers to one question.
+  const { ix, g } = fixture();
+  const { pick, press, note } = await openPage(ix, g);
+  await pick("api", "service");
+  await press("Path from here");
+  await pick("getOrders");
+  await press("Path to here");
+  assert.match(note(), /1 hop\(s\)/);
+  assert.ok(note().includes("contains"), note());
 });
