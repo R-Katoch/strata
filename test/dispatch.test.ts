@@ -66,3 +66,24 @@ test("the value reader still refuses anything that is not one read-only statemen
     assert.throws(() => assertReadOnlyStatement(bad), new RegExp("refusing"), bad);
   }
 });
+
+test("two routes of the SAME repo matching one value is refused too", () => {
+  // A literal sibling and a parameterised route at the same depth is an ordinary REST shape.
+  // Picking the alphabetically-first was a guess, and a guess here fabricates a dependency.
+  const eps = [
+    { repo: "a", method: "GET", path: "/v1/branches/{id}/employees/active" },
+    { repo: "a", method: "GET", path: "/v1/branches/{id}/employees/{employeeId}" },
+  ];
+  assert.equal(matchRoute("/v1/branches/55/employees/active", eps), null);
+  // The unambiguous sibling still resolves.
+  assert.equal(matchRoute("/v1/branches/55/employees/77", eps)?.path,
+    "/v1/branches/{id}/employees/{employeeId}");
+});
+
+test("a protocol-relative URL is not read as an internal path", () => {
+  // `//host/path` starts with a slash but is a URL; reading it as a path fed the HOST into
+  // the route comparison as if it were a segment.
+  assert.equal(routeOf("//evil.example/v1/riders"), "/v1/riders");
+  assert.equal(routeOf("https://api.pidge.in/v1/riders#section"), "/v1/riders");
+  assert.equal(routeOf("/v1/riders#frag"), "/v1/riders");
+});

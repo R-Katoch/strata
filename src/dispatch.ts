@@ -87,9 +87,16 @@ function ident(name: string): string {
 export function routeOf(value: string): string | null {
   const v = value.trim();
   if (!v || v.length > 300) return null;
-  if (v.startsWith("/")) return v.split("?")[0] ?? null;
-  const m = /^https?:\/\/[^/\s]+(\/[^\s?]*)/.exec(v);
-  return m?.[1] ?? null;
+  const cut = (p: string): string => (p.split("?")[0] ?? p).split("#")[0] ?? p;
+  // `//host/path` is protocol-relative — a URL, not a path on this estate. Reading it as one
+  // fed the HOST into the segment comparison as if it were part of the route.
+  if (v.startsWith("//")) {
+    const m2 = /^\/\/[^/\s]+(\/[^\s?#]*)/.exec(v);
+    return m2?.[1] ? cut(m2[1]) : null;
+  }
+  if (v.startsWith("/")) return cut(v);
+  const m = /^https?:\/\/[^/\s]+(\/[^\s?#]*)/.exec(v);
+  return m?.[1] ? cut(m[1]) : null;
 }
 
 /**
@@ -123,13 +130,18 @@ export function matchRoute(
   });
 
   const repos = new Set(hits.map((h) => h.repo));
-  if (!hits.length || repos.size !== 1) return null;
+  const paths = new Set(hits.map((h) => h.path));
+  // Two different ROUTES can both satisfy the comparison inside one repository — a literal
+  // sibling and a parameterised one at the same depth, which is an ordinary REST shape:
+  //   /v1/branches/{id}/employees/active   and   /v1/branches/{id}/employees/{employeeId}
+  // Picking the alphabetically-first was a guess, and a guess here fabricates a dependency.
+  // Refused for the same reason two repositories serving one path are refused.
+  if (!hits.length || repos.size !== 1 || paths.size !== 1) return null;
   // The data holds a URL, not a verb. Claiming one method when several serve the path would
   // be inventing the half the row does not contain.
-  const paths = new Set(hits.map((h) => h.path));
   return {
     repo: hits[0]!.repo,
-    path: paths.size === 1 ? hits[0]!.path : [...paths].sort()[0]!,
+    path: hits[0]!.path,
     methods: [...new Set(hits.map((h) => h.method))].sort(),
   };
 }

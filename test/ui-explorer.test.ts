@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { gunzipSync } from "node:zlib";
 import { packExplorer } from "../src/explorer.js";
@@ -374,4 +375,28 @@ test("the page answers a path question the same way the command line does", asyn
   await press("Path to here");
   assert.match(note(), /1 hop\(s\)/);
   assert.ok(note().includes("contains"), note());
+});
+
+test("the embedded browser script carries no template-literal hazard", () => {
+  // The page is one big TypeScript template literal, so a bare backtick or a ${ inside the
+  // browser JS either breaks the build or silently corrupts the page. It has cost four
+  // separate build failures while this file was being written; a test is cheaper than
+  // remembering.
+  const { ix, g } = fixture();
+  const html = renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g));
+  // Read the SOURCE, not the rendered output: by the time it is rendered the escaping has
+  // already been applied and the hazard is invisible.
+  const src = readFileSync(new URL("../src/ui-page.ts", import.meta.url), "utf8");
+  const start = src.indexOf("<script>\n");
+  const end = src.lastIndexOf("</script>");
+  assert.ok(start > 0 && end > start, "could not find the embedded script");
+
+  const offenders: string[] = [];
+  src.slice(start, end).split("\n").forEach((line, i) => {
+    const bare = line.replace(/\\`/g, "").includes("`");
+    if (bare || line.includes("${")) offenders.push(`${i + 1}: ${line.trim().slice(0, 70)}`);
+  });
+  assert.deepEqual(offenders, [],
+    `these lines would break the template literal:\n  ${offenders.join("\n  ")}`);
+  assert.ok(html.includes("<svg"), "the page rendered without a canvas");
 });

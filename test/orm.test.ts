@@ -105,3 +105,17 @@ counter.update({ a: 1 });
   assert.equal(unresolved.length, 0, "an array method was reported as an unmapped model");
   assert.ok(sites.every((s) => !s.certain), "an array method was treated as a certain model call");
 });
+
+test("an uncertain receiver produces nothing, even when its name matches a real model", () => {
+  // The `certain` check used to be consulted only when the TABLE LOOKUP failed. So an
+  // ordinary local variable sharing a name with a real model elsewhere in the repository —
+  // a cache, a DTO, an array called AlertModel — resolved to that model's table and was
+  // recorded as a confirmed read of it. A fabricated fact, indistinguishable from a real one.
+  const { sites } = extractOrm("s.js", `
+const AlertModel = loadFromCache();
+const hit = AlertModel.find({ severity: 2 });
+`);
+  // It may be collected as a candidate, but never as a confident one.
+  assert.ok(sites.every((s) => !s.certain),
+    "a plain variable was treated as a confidently resolved model");
+});

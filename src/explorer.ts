@@ -287,6 +287,7 @@ export function packExplorer(
   const regions: Region[] = findRegions(
     N, callsBoth,
     (i) => nodeAt(i).repo ?? "", (i) => nodeAt(i).file ?? "", (i) => nodeAt(i).label,
+    (i) => callsOut[i]?.length ?? 0,
   );
   const endpointsFor = (g?.endpoints ?? []).map((e) => ({
     node: slot.get(nodeIdOf(e.repo, e.method, e.path)) ?? -1,

@@ -27,18 +27,21 @@ export function renderPage(d: UiData, pack: ExplorerPack | null): string {
   --accent:#1f6f5c; --accent-soft:#e8f1ee; --http:#1f6f5c; --stream:#a8632a;
   --warn:#8a5a00; --warn-soft:#fdf4e3;
   --w:#b03030; --d:#7a4ea8; --f:#1f6f5c; --p:#6b675f;
+  --read:#2f6f9f; --write:#b5541f;
 }
 @media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
   --bg:#141412; --panel:#1c1c19; --ink:#eceae5; --muted:#9a958b; --line:#2e2d29;
   --accent:#5fbfa3; --accent-soft:#17302a; --http:#5fbfa3; --stream:#d79a5e;
   --warn:#d7b065; --warn-soft:#2a2316;
   --w:#e07a7a; --d:#b99ae0; --f:#5fbfa3; --p:#9a958b;
+  --read:#7cb6e0; --write:#e59457;
 }}
 :root[data-theme="dark"]{
   --bg:#141412; --panel:#1c1c19; --ink:#eceae5; --muted:#9a958b; --line:#2e2d29;
   --accent:#5fbfa3; --accent-soft:#17302a; --http:#5fbfa3; --stream:#d79a5e;
   --warn:#d7b065; --warn-soft:#2a2316;
   --w:#e07a7a; --d:#b99ae0; --f:#5fbfa3; --p:#9a958b;
+  --read:#7cb6e0; --write:#e59457;
 }
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);
@@ -131,11 +134,11 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 .flow-end.data{background:var(--d)} .flow-end.stream{background:var(--warn)} .flow-end.code{background:var(--muted)}
 /* ── the map ─────────────────────────────────────────────────────────────────── */
 .arrow{stroke:none}
-.a-http{fill:var(--http)} .a-read{fill:var(--f)} .a-write{fill:var(--w)}
+.a-http{fill:var(--http)} .a-read{fill:var(--read)} .a-write{fill:var(--write)}
 .a-col{fill:var(--line)} .a-hot{fill:var(--accent)}
 .ge.m-http{stroke:var(--http);stroke-width:2;opacity:.85}
-.ge.m-read{stroke:var(--f);stroke-width:1.5;opacity:.6}
-.ge.m-write{stroke:var(--w);stroke-width:2;opacity:.8}
+.ge.m-read{stroke:var(--read);stroke-width:1.6;opacity:.7}
+.ge.m-write{stroke:var(--write);stroke-width:2.2;opacity:.9}
 .ge.m-col{stroke:var(--line);stroke-width:1;opacity:.5}
 .ge.hot{stroke:var(--accent);stroke-width:3;opacity:1}
 .gn text{font-size:11px;font-weight:600}
@@ -756,7 +759,7 @@ function boot(P) {
     return { added: added, skipped: skipped, total: es.length };
   }
 
-  function clear() { live.clear(); selected = null; }
+  function clear() { live.clear(); selected = null; expanded = {}; }
 
   // ── layout ────────────────────────────────────────────────────────────────────────
   function tick(strength) {
@@ -805,6 +808,11 @@ function boot(P) {
   }
 
   function settle(steps) {
+    // Anything that lays out the detail graph IS the detail graph being shown. Several
+    // actions - a region, a flow, a search hit, Clear - drew it while the mode still said
+    // "map", so the next scroll or background click rebuilt the map over the top and the
+    // canvas appeared to change its mind. One choke point, so that cannot drift again.
+    if (mode !== "graph") { mode = "graph"; drawBar(); }
     if (anim) { cancelAnimationFrame(anim); anim = null; }
     let i = 0;
     const total = steps || (reduceMotion ? 1 : 60);
@@ -969,8 +977,10 @@ function boot(P) {
   }
 
   /** The nodes and edges the map shows at the current zoom. */
+  let columnsFor = 0;
   function mapView() {
     const level = mapLevel();
+    columnsFor = 0;
     const nodes = [];
     const edges = [];
     // A repository with no data facts, no routes and no calls has nothing to do with how data
@@ -995,7 +1005,9 @@ function boot(P) {
       }
       if (level >= 2) {
         // The columns themselves, on the most-shared tables only. Drawing every column of
-        // forty-four tables is four hundred dots and no information.
+        // forty-four tables is four hundred dots and no information — so the hint below says
+        // how many tables actually got them, rather than promising columns for all of them.
+        columnsFor = Math.min(12, shown.size);
         for (const t of sharedTables.slice(0, 12)) {
           for (const node of MAP.tb[t].cn) {
             nodes.push({ k: "cl", i: node, label: P.L[node], table: t });
@@ -1122,7 +1134,7 @@ function boot(P) {
     svg.appendChild(gE); svg.appendChild(gL); svg.appendChild(gN);
     drawLegend();
     const names = ["services and the calls between them", "services and the tables they share",
-                   "services, shared tables and their columns"];
+                   "services, shared tables, and the columns of the " + columnsFor + " most shared"];
     hint.textContent = v.nodes.length + " node(s)  ·  " + names[v.level]
       + (quietServices ? "  ·  " + quietServices + " repo(s) with nothing indexed are not drawn" : "")
       + "  ·  scroll to zoom, double-click to open";
@@ -1134,7 +1146,7 @@ function boot(P) {
     if (!legendEl) return;
     legendEl.innerHTML = "";
     const items = mode === "map"
-      ? [["var(--http)", "calls over HTTP"], ["var(--w)", "writes"], ["var(--f)", "reads"],
+      ? [["var(--http)", "calls over HTTP"], ["var(--write)", "writes"], ["var(--read)", "reads"],
          ["var(--accent)", "selected"]]
       : [["var(--accent)", "service"], ["var(--d)", "table / column"],
          ["var(--stream)", "route"], ["var(--f)", "function"], ["var(--w)", "class"]];
@@ -1153,6 +1165,19 @@ function boot(P) {
   }
 
   let mapSel = null, mapDrag = null;
+
+  /** Back to the estate map, from wherever the canvas happens to be. */
+  function toMap() {
+    mapSel = null;
+    selected = null;
+    if (!mapPos.size) seedMap();
+    view = { x: -1500, y: -1500, w: 3000, h: 3000 };
+    apply();
+    settleMap();
+    drawBar();
+    drawMapDetail(null);
+    say("Scroll to zoom in: shared tables appear, then their columns. Double-click to open one.");
+  }
 
   /**
    * What a map node actually contains.
@@ -1251,6 +1276,7 @@ function boot(P) {
       if (streams.length) {
         const g2 = group("topics", streams.length);
         for (const t of streams.slice(0, 12)) g2.appendChild(row(t[1], t[2]));
+        if (streams.length > 12) g2.appendChild(el("p", "ev", "and " + (streams.length - 12) + " more"));
         detail.appendChild(g2);
       }
       return;
@@ -1320,6 +1346,7 @@ function boot(P) {
   }
 
   function settleMap(steps) {
+    if (mode !== "map") { mode = "map"; drawBar(); }
     if (anim) { cancelAnimationFrame(anim); anim = null; }
     let i = 0;
     const total = steps || (reduceMotion ? 1 : 34);
@@ -1408,11 +1435,21 @@ function boot(P) {
       apply();
     }
   };
-  svg.onpointerup = function () { drag = null; mapDrag = null; pan = null; svg.classList.remove("dragging"); };
+  // Remembered across the pointerup that clears them, because the click event fires after
+  // the guard that used them was therefore always true: panning the background deselected
+  // whatever the reader was looking at, every time.
+  let movedPointer = false;
+  svg.onpointerup = function () {
+    movedPointer = Boolean(pan || drag || mapDrag);
+    drag = null; mapDrag = null; pan = null;
+    svg.classList.remove("dragging");
+  };
   svg.onpointercancel = svg.onpointerup;
   svg.onclick = function () {
+    // A drag is not a click on the background.
+    if (movedPointer) { movedPointer = false; return; }
     if (mode === "map") { mapSel = null; drawMap(); drawMapDetail(null); return; }
-    if (!pan || !drag) select(null);
+    select(null);
   };
   svg.onwheel = function (ev) {
     ev.preventDefault();
@@ -1505,13 +1542,14 @@ function boot(P) {
   /** Who calls this, transitively, up to three hops - the callers question. */
   function callersOf(i) {
     const seen = new Set([i]);
-    let frontier = [i], found = 0;
+    let frontier = [i], found = 0, drawn = 0;
     for (let hop = 0; hop < 3; hop++) {
       const next = [];
       for (const cur of frontier) {
         for (const e of links(cur)) {
           if (e.dir !== "in" || e.kind !== "calls" || seen.has(e.j)) continue;
-          seen.add(e.j); next.push(e.j); add(e.j, cur); found++;
+          seen.add(e.j); next.push(e.j); found++;
+          if (add(e.j, cur)) drawn++;
         }
       }
       frontier = next;
@@ -1519,6 +1557,7 @@ function boot(P) {
     settle();
     say(found
       ? found + " caller(s) of " + P.L[i] + ", up to three hops out."
+        + (drawn < found ? " The canvas is full, so " + drawn + " are drawn." : "")
       : "Nothing in the index calls " + P.L[i] + ". That is NOT proof it is dead - an "
         + "unresolved call breaks the chain, and the page below says how many there are.");
   }
@@ -1576,9 +1615,17 @@ function boot(P) {
   const EDGE_KINDS = ["calls", "reads", "writes", "handles", "requests", "produces",
     "consumes", "serves", "defines", "implements", "mirrors", "contains"];
 
-  function btn(label, title, fn, on) {
+  function btn(label, title, fn, on, enabled) {
     const b = el("button", "btn" + (on ? " on" : ""), label);
-    b.type = "button"; b.title = title || label; b.onclick = fn;
+    b.type = "button";
+    b.title = title || label;
+    b.onclick = fn;
+    // A button that quietly does nothing is worse than one that is visibly unavailable —
+    // these six did exactly that whenever no node was selected, which is always, on the map.
+    if (enabled === false) {
+      b.disabled = true;
+      b.title = title + " — select a node first";
+    }
     return b;
   }
 
@@ -1586,28 +1633,22 @@ function boot(P) {
     bar.innerHTML = "";
     const has = selected !== null;
     bar.appendChild(btn("Map", "The estate: services, the tables they share, and what flows between",
-      function () {
-        mode = "map"; mapSel = null; selected = null;
-        if (!mapPos.size) seedMap();
-        view = { x: -1500, y: -1500, w: 3000, h: 3000 };
-        apply(); settleMap(); drawBar(); drawDetail();
-        say("Scroll to zoom in: tables appear, then their columns. Double-click to open one.");
-      }, mode === "map"));
+      toMap, mode === "map"));
     bar.appendChild(el("span", "sep"));
     bar.appendChild(el("span", "lbl", "Ask"));
     bar.appendChild(btn("What breaks?", "Everything two hops out that would feel a change here",
-      function () { if (has) blastRadius(selected); }, false));
+      function () { if (has) blastRadius(selected); }, false, has));
     bar.appendChild(btn("Who calls this?", "Callers, transitively, up to three hops",
-      function () { if (has) callersOf(selected); }, false));
+      function () { if (has) callersOf(selected); }, false, has));
     bar.appendChild(btn("What data?", "Every column this touches, with its table",
-      function () { if (has) dataOf(selected); }, false));
+      function () { if (has) dataOf(selected); }, false, has));
     bar.appendChild(btn(pathStart === null ? "Path from here" : "Path to here",
       "Pick two nodes and see the shortest chain of real relationships between them",
-      function () { if (has) pathTo(selected); }, pathStart !== null));
+      function () { if (has) pathTo(selected); }, pathStart !== null, has));
     bar.appendChild(el("span", "sep"));
     bar.appendChild(el("span", "lbl", "Canvas"));
     bar.appendChild(btn("Expand", "Pull in this node's neighbours",
-      function () { if (has) grow(selected); }));
+      function () { if (has) grow(selected); }, false, has));
     bar.appendChild(btn("Expand all", "One more hop from everything on the canvas",
       function () {
         const ids = [...live.keys()];
@@ -1622,8 +1663,13 @@ function boot(P) {
                   : "Nothing new within one hop.");
       }));
     bar.appendChild(btn("Remove", "Take the selected node off the canvas",
-      function () { if (has) { live.delete(selected); selected = null; settle(20); drawDetail(); } }));
-    bar.appendChild(btn("Clear", "Empty the canvas", function () { clear(); draw(); drawDetail(); drawBar(); }));
+      function () { if (has) { live.delete(selected); selected = null; settle(20); drawDetail(); } },
+      false, has));
+    bar.appendChild(btn("Clear", "Empty the canvas and go back to the map", function () {
+      clear();
+      pathStart = null;
+      toMap();
+    }));
     bar.appendChild(el("span", "sep"));
     bar.appendChild(el("span", "lbl", "Show"));
     for (const k of EDGE_KINDS) {
@@ -1691,7 +1737,6 @@ function boot(P) {
   let expanded = {};
   function drawDetail() {
     detail.innerHTML = "";
-    expanded = {};
     if (selected === null) {
       detail.appendChild(el("p", "empty",
         "Pick a node on the canvas to see what it touches, with the file and line each "
@@ -1777,12 +1822,12 @@ function boot(P) {
 
   function drawTabs() {
     tabsEl.innerHTML = "";
-    const defs = [
+    const tabDefs = [
       ["regions", "Regions", REGIONS.length],
       ["flows", "Flows", FLOWS.length],
       ["search", "Search", 0],
     ];
-    for (const d of defs) {
+    for (const d of tabDefs) {
       if (d[2] === 0 && d[0] !== "search") continue;
       const b = el("button", tab === d[0] ? "on" : "", d[1] + (d[2] ? " " + d[2] : ""));
       b.type = "button";

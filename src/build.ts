@@ -475,11 +475,19 @@ function resolveOrm(
     }
 
     for (const site of list) {
+      /**
+       * An uncertain receiver produces NOTHING, whether or not its name happens to match.
+       *
+       * This check used to sit inside the failure branch, so a site was dropped only when
+       * the table lookup also failed. If an ordinary local variable happened to share a name
+       * with a real model declared anywhere else in the repository — `AlertModel` as a cache,
+       * a DTO, an array — then `rows.find(...)` on it resolved to the real table and was
+       * recorded as a confirmed read of it. A fabricated fact, indistinguishable from a
+       * verified one, which is the exact failure the flag exists to prevent.
+       */
+      if (!site.certain) continue;
       const table = byName.get(site.model);
       if (!table || clashes.has(site.model)) {
-        // An uncertain receiver is not evidence of anything — `rows.find(...)` is not a
-        // missing model mapping, and reporting it as one buries the real ones.
-        if (!site.certain) continue;
         ix.gaps.push({
           repo, ref,
           why: clashes.has(site.model)

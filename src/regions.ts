@@ -48,6 +48,8 @@ export function findRegions(
   repoOf: (i: number) => string,
   fileOf: (i: number) => string,
   labelOf: (i: number) => string,
+  /** How many things this calls. An orchestrator, not a utility everything calls. */
+  callsOut: (i: number) => number,
 ): Region[] {
   const label = new Int32Array(n);
   for (let i = 0; i < n; i++) label[i] = i;
@@ -88,7 +90,7 @@ export function findRegions(
     for (const i of members) repos.set(repoOf(i), (repos.get(repoOf(i)) ?? 0) + 1);
     const repo = [...repos.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "";
     regions.push({
-      label: nameRegion(members, fileOf, labelOf),
+      label: nameRegion(members, fileOf, labelOf, callsOut),
       repo,
       members: members.sort((a, b) => a - b),
       cohesion: total ? within / total : 0,
@@ -99,17 +101,27 @@ export function findRegions(
     (b.members.length * b.cohesion) - (a.members.length * a.cohesion));
   // The same part of one repository, indexed on two branches, is ONE part. Without this the
   // list reads as duplicates and the reader doubts everything else on it.
-  const seen = new Set<string>();
-  const unique: Region[] = [];
+  // Deduped on the NAME and the members, not the name alone.
+  //
+  // The same part indexed on two branches has nearly the same members, so it collapses. Two
+  // unrelated clusters that merely fell back to the same generic directory name do not —
+  // dropping one of those discarded a real part of the system because of a naming accident.
+  const kept: Region[] = [];
   for (const r of regions) {
-    // By repository and name only: the same part indexed on two branches differs by a few
-    // members, so including the size let both through and the list read as duplicates.
-    const key = `${r.repo}|${r.label}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    unique.push(r);
+    const same = kept.find((k) => {
+      if (k.repo !== r.repo || k.label !== r.label) return false;
+      // Compared by NAME, not by node index. The same part indexed on two branches has two
+      // different sets of indices and would never overlap, so every region appeared twice.
+      const mine = new Set(r.members.map(labelOf));
+      let shared = 0;
+      for (const m of k.members) if (mine.has(labelOf(m))) shared++;
+      return shared >= Math.min(k.members.length, r.members.length) * 0.5;
+    });
+    if (same) continue;
+    kept.push(r);
+    if (kept.length >= MAX_REGIONS) break;
   }
-  return unique.slice(0, MAX_REGIONS);
+  return kept;
 }
 
 /**
@@ -121,6 +133,7 @@ export function findRegions(
  */
 function nameRegion(
   members: number[], fileOf: (i: number) => string, labelOf: (i: number) => string,
+  degree: (i: number) => number,
 ): string {
   // The DEEPEST directory most of the members share. The shallowest one is almost always a
   // convention rather than a name - every repo has a `src`, and half have a `helper` - so
@@ -140,7 +153,10 @@ function nameRegion(
   }
   const ranked = [...seg.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   const top = ranked[0];
-  if (top) {
+  // A floor on the winner, not only on the qualifier. Without one, a fifty-member region
+  // whose members all sit under boilerplate directories except a single outlier in a
+  // uniquely-named folder was named after that one outlier.
+  if (top && top[1] >= Math.max(2, members.length * 0.25)) {
     // A second shared name makes a vague one precise: "Broadcast · adapters".
     const second = ranked[1];
     const pair = top[1] >= members.length * 0.3 && second
@@ -156,11 +172,21 @@ function nameRegion(
   }
   const fallbackDir = [...structural.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+  /**
+   * No directory describes this group, so name it after what it is organised AROUND.
+   *
+   * Falling back to the shared structural directory produced seventeen regions all called
+   * "Src" in one repository — true of every one and useful for none. The member chosen is
+   * the one that CALLS the most, not the one most called: the most-called member of any
+   * group is a utility (`isEmpty`, `warn`), which says nothing about what the group does.
+   */
+  let hub = members[0] ?? -1;
+  for (const m of members) if (degree(m) > degree(hub)) hub = m;
+  const name = hub >= 0 ? labelOf(hub) : "";
+  if (name) return "Around " + name.split(".").pop();
   if (fallbackDir) return pretty(fallbackDir);
-
-  const first = members.map(labelOf).filter(Boolean).sort()[0] ?? "";
-  const word = /^[A-Za-z]+/.exec(first)?.[0] ?? "";
-  return word ? pretty(word) : "unnamed";
+  if (top) return pretty(top[0]);
+  return "unnamed";
 }
 
 function pretty(s: string): string {
