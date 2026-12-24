@@ -74,7 +74,7 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     --ticket <id>     answer against a ticket's version of the graph
     --ref <ref>       restrict to one branch
     --limit <n>       cap a list (default 40)
-    --env <path>      dotenv file holding datastore credentials (catalog only)
+    --env <path>      dotenv file holding datastore credentials (catalog and dispatch)
     --store <name>    read only this datastore (catalog only, repeatable)
     --allow-prod      permit datastores marked env: prod (catalog only)
     --fetch           update remote-tracking refs first (build only)

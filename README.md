@@ -9,6 +9,36 @@ on `dev`?* Four services can read one table and none of their graphs know about 
 strata answers that. It is a parser and some git plumbing — no model, no tokens, no server,
 and it knows nothing about any particular organisation until you run `init`.
 
+## The graph
+
+`strata ui` writes one self-contained HTML file — no server, no network, no build step. It
+opens as a **map of the estate** and zoom is the level of detail:
+
+| Zoom | What it draws |
+|------|---------------|
+| out  | services, and the calls between them |
+| in   | and the tables more than one service touches |
+| in further | and the columns of the most-shared tables |
+
+Click a service to see its routes, tables and topics; double-click to drop into the detailed
+graph of its functions and columns. Edges are directed and coloured — teal for an HTTP call,
+one colour for reads and another for writes.
+
+The left panel is the way in when you do not yet know what to search for:
+
+- **Regions** — parts of the system that call themselves more than anything else, found by
+  label propagation over the call graph and named after the directory or the function they
+  are organised around. Deterministic: the same index always produces the same regions.
+- **Flows** — a request followed through the code until it reaches data, for example
+  `POST /internal/executions/{id}/dispatch → SchedulerService.dispatchCurrentExecution →
+  ExecutionProducerService.publish → rider_transaction_executions.dispatched_at`.
+- **Search** — every symbol, column, route and topic in the estate.
+
+Four questions sit in the toolbar, the same ones the MCP tools answer: **What breaks? · Who
+calls this? · What data? · Path**. The canvas is capped at 180 nodes and says what it left
+out; every relationship in the panel carries the file and line it was read from.
+
+
 ## Start
 
 ```bash
