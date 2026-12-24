@@ -289,17 +289,24 @@ export async function liveBranches(
   // `%(refname)` not `%(refname:short)`: git shortens `refs/remotes/origin/HEAD` to just
   // `origin`, which then survives the prefix strip and enters the config as a branch named
   // "origin" that resolves to nothing.
-  const raw = await git(dir, [
+  const read = async (where: string): Promise<string> => git(dir, [
     "for-each-ref", "--sort=-committerdate",
-    "--format=%(committerdate:iso-strict)%09%(refname)", "refs/remotes/origin",
+    "--format=%(committerdate:iso-strict)%09%(refname)", where,
   ]);
+
+  // Remote-tracking refs are the truth about a project that was cloned. A repository created
+  // in place has none, and reading only those reported it as having NO BRANCHES — so a local
+  // estate was configured with nothing to index and every repo came out "no readable ref".
+  let raw = await read("refs/remotes/origin");
+  let prefix = "refs/remotes/origin/";
+  if (!raw.trim()) { raw = await read("refs/heads"); prefix = "refs/heads/"; }
 
   const all: Array<{ ref: string; updatedAt: string }> = [];
   for (const line of raw.split("\n")) {
     const [date, name] = line.split("\t");
     if (!date || !name) continue;
     if (name.endsWith("/HEAD")) continue;
-    const ref = name.replace(/^refs\/remotes\/origin\//, "");
+    const ref = name.startsWith(prefix) ? name.slice(prefix.length) : name;
     if (!ref || ref === "HEAD") continue;
     all.push({ ref, updatedAt: date });
   }

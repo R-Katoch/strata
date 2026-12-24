@@ -1,6 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isIntegrationBranch, compileBranchPattern } from "../src/forge.js";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { isIntegrationBranch, compileBranchPattern, liveBranches, listLocalRepos } from "../src/forge.js";
+
+function sh(dir: string, ...args: string[]): string {
+  return execFileSync("git", ["-C", dir, ...args], {
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t",
+      GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t",
+    },
+  }).toString().trim();
+}
 
 /**
  * Which branches `init` may auto-select.
@@ -149,4 +163,25 @@ test("a repo offers an https url alongside ssh", async () => {
     assert.ok(src.includes(forge), `${forge} is not captured, so there is no https fallback`);
   }
   assert.match(src, /httpsUrl/, "no https url is recorded");
+});
+
+test("a repository with no remote still reports its branches", async () => {
+  // Reading only refs/remotes/origin meant a repo created in place - which is what a local
+  // estate is - looked like it had no branches, so `strata demo` and `--forge local`
+  // configured nothing to index and every repo came out "no readable ref - skipped".
+  const dir = mkdtempSync(join(tmpdir(), "strata-local-"));
+  try {
+    sh(dir, "init", "-q");
+    writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+    sh(dir, "add", "-A");
+    sh(dir, "commit", "-q", "-m", "one");
+    const head = sh(dir, "rev-parse", "--abbrev-ref", "HEAD");
+
+    const live = await liveBranches(dir, head, { max: 3, withinDays: 3650 });
+    assert.deepEqual(live.map((b) => b.ref), [head],
+      "a repository with no origin reported no branches");
+
+    const [repo] = await listLocalRepos(join(dir, ".."));
+    assert.ok(repo, "the repository was not listed at all");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

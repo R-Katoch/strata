@@ -340,6 +340,97 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  if (cmd === "demo") {
+    /**
+     * Prove the whole tool works, on something that is not the reader's own code.
+     *
+     * The first honest answer to "does this do anything?" used to be "clone thirty
+     * repositories and find out". This writes a small estate, indexes it, asks it the
+     * questions the tool exists for, and CHECKS the answers — so a silent install failure
+     * cannot pass for a successful demo.
+     */
+    const root = resolve(arg(argv, "dir") ?? join(tmpdir(), "strata-demo"));
+    if (flag(argv, "clean")) {
+      removeSampleOrg(root);
+      rmSync(join(root, ".strata"), { recursive: true, force: true });
+      rmSync(join(root, "graph.yml"), { force: true });
+      console.log(`removed the sample estate under ${root}`);
+      return 0;
+    }
+    mkdirSync(root, { recursive: true });
+    console.log(`A sample estate — three services, no credentials, nothing to configure.\n`);
+    const repos = writeSampleOrg(root);
+    for (const r of repos) console.log(`  wrote ${r}`);
+
+    const cfgPath = join(root, "graph.yml");
+    await runInit({
+      configPath: cfgPath, envPath: join(root, ".env"),
+      forge: "local", root, organisation: "Sample",
+      production: "master|main", integration: "develop|dev",
+      all: true, yes: true, skipCredentials: true,
+    });
+
+    const cfg2 = loadConfig(cfgPath);
+    // Offline and without asking a remote: the sample estate has no remote, and a demo that
+    // needs the network is not a demo of this tool.
+    const built = await buildAll(cfg2, { checkRemote: false, fetch: false });
+    saveIndex(cfg2, built.index);
+    saveGraph(cfg2, built.graph);
+    const ix2 = built.index, g2 = built.graph;
+    console.log(`\nIndexed ${ix2.usages.length} data fact(s) across ${ix2.refs.length} branch(es).\n`);
+
+    // Each of these is a different layer: SQL, an ORM, a .sql file, HTTP between services.
+    const tour: Array<[string, string[]]> = [
+      ["Which services would feel a change to `stock`?",
+        blastRadius(ix2, "stock").result.map((r) => `  ${r.repo.padEnd(16)} ${r.strongest}  ${r.sites} site(s)`)],
+      ["Who writes `holds.sku`, and from which function?",
+        whereUsed(ix2, "holds", "sku", { limit: 4 }).result.map((u) =>
+          `  ${u.kind.padEnd(9)} ${u.where}${u.symbol ? `  in ${u.symbol.slice(u.symbol.lastIndexOf(":") + 1)}` : ""}`)],
+      ["Which columns does the ORM touch, with no SQL string anywhere?",
+        whereUsed(ix2, "stock", undefined, { limit: 60 }).result
+          .filter((u) => /replenish\.service/.test(u.where))
+          .map((u) => `  ${u.kind.padEnd(9)} ${u.column.padEnd(14)} ${u.where}` +
+            `${u.symbol ? `  in ${u.symbol.slice(u.symbol.lastIndexOf(":") + 1)}` : ""}`)],
+      ["Which service calls which, over HTTP?",
+        serviceGraph(g2).result.map((e) => `  ${e.from} → ${e.to}   ${e.routes.length} route(s)`)],
+    ];
+    for (const [question, lines] of tour) {
+      console.log(question);
+      console.log(lines.length ? lines.join("\n") : "  (nothing — see the gaps below)");
+      console.log();
+    }
+
+    // A demo that cannot tell success from failure is a screenshot, not a test.
+    const failures: string[] = [];
+    if (!blastRadius(ix2, "stock").result.some((r) => r.repo === "replenishment")) {
+      failures.push("the ORM layer found nothing — `stock` should be touched by replenishment");
+    }
+    if (!whereUsed(ix2, "holds", "sku").result.some((u) => (u.symbol ?? "").includes("createHold"))) {
+      failures.push("facts were not attributed to a function — `holds.sku` should be inside createHold");
+    }
+    if (!serviceGraph(g2).result.some((e) => e.from === "checkout-api" && e.to === "inventory-svc")) {
+      failures.push("the HTTP link between the two services was not found");
+    }
+    if (!ix2.usages.some((u) => u.evidence.path.endsWith(".sql"))) {
+      failures.push("the .sql report file contributed nothing");
+    }
+    if (failures.length) {
+      console.log(`This install is NOT working correctly:`);
+      for (const f of failures) console.log(`  · ${f}`);
+      return 1;
+    }
+
+    const page = resolve(root, ".strata", "graph.html");
+    mkdirSync(dirname(page), { recursive: true });
+    writeFileSync(page, renderPage(buildUiData(ix2, g2, strataVersion()), packExplorer(ix2, g2)));
+    console.log(`Every layer answered. SQL, an ORM, a .sql file and a call between services.\n`);
+    console.log(`Open the graph:   ${page}`);
+    console.log(`Ask it yourself:  strata blast stock --config ${cfgPath}`);
+    console.log(`Point it at YOUR code:\n    cd <your repos> && strata init\n`);
+    console.log(`Tidy up:          strata demo --clean${arg(argv, "dir") ? ` --dir ${root}` : ""}`);
+    return 0;
+  }
+
   // Every remaining command needs a config.
   if (!configPath || !existsSync(configPath)) {
     const st = loadState(configPath);
@@ -552,97 +643,6 @@ async function main(): Promise<number> {
     }
     console.log(`\nOne file, no server and no network — open it, send it, or put it behind a link.`);
     if (!g) console.log(`No symbol layer in this index, so the service map is empty. Run \`strata build\`.`);
-    return 0;
-  }
-
-  if (cmd === "demo") {
-    /**
-     * Prove the whole tool works, on something that is not the reader's own code.
-     *
-     * The first honest answer to "does this do anything?" used to be "clone thirty
-     * repositories and find out". This writes a small estate, indexes it, asks it the
-     * questions the tool exists for, and CHECKS the answers — so a silent install failure
-     * cannot pass for a successful demo.
-     */
-    const root = resolve(arg(argv, "dir") ?? join(tmpdir(), "strata-demo"));
-    if (flag(argv, "clean")) {
-      removeSampleOrg(root);
-      rmSync(join(root, ".strata"), { recursive: true, force: true });
-      rmSync(join(root, "graph.yml"), { force: true });
-      console.log(`removed the sample estate under ${root}`);
-      return 0;
-    }
-    mkdirSync(root, { recursive: true });
-    console.log(`A sample estate — three services, no credentials, nothing to configure.\n`);
-    const repos = writeSampleOrg(root);
-    for (const r of repos) console.log(`  wrote ${r}`);
-
-    const cfgPath = join(root, "graph.yml");
-    await runInit({
-      configPath: cfgPath, envPath: join(root, ".env"),
-      forge: "local", root, organisation: "Sample",
-      production: "master|main", integration: "develop|dev",
-      all: true, yes: true, skipCredentials: true,
-    });
-
-    const cfg2 = loadConfig(cfgPath);
-    // Offline and without asking a remote: the sample estate has no remote, and a demo that
-    // needs the network is not a demo of this tool.
-    const built = await buildAll(cfg2, { checkRemote: false, fetch: false });
-    saveIndex(cfg2, built.index);
-    saveGraph(cfg2, built.graph);
-    const ix2 = built.index, g2 = built.graph;
-    console.log(`\nIndexed ${ix2.usages.length} data fact(s) across ${ix2.refs.length} branch(es).\n`);
-
-    // Each of these is a different layer: SQL, an ORM, a .sql file, HTTP between services.
-    const tour: Array<[string, string[]]> = [
-      ["Which services would feel a change to `stock`?",
-        blastRadius(ix2, "stock").result.map((r) => `  ${r.repo.padEnd(16)} ${r.strongest}  ${r.sites} site(s)`)],
-      ["Who writes `holds.sku`, and from which function?",
-        whereUsed(ix2, "holds", "sku", { limit: 4 }).result.map((u) =>
-          `  ${u.kind.padEnd(9)} ${u.where}${u.symbol ? `  in ${u.symbol.slice(u.symbol.lastIndexOf(":") + 1)}` : ""}`)],
-      ["Which columns does the ORM touch, with no SQL string anywhere?",
-        whereUsed(ix2, "stock", undefined, { limit: 60 }).result
-          .filter((u) => /replenish\.service/.test(u.where))
-          .map((u) => `  ${u.kind.padEnd(9)} ${u.column.padEnd(14)} ${u.where}` +
-            `${u.symbol ? `  in ${u.symbol.slice(u.symbol.lastIndexOf(":") + 1)}` : ""}`)],
-      ["Which service calls which, over HTTP?",
-        serviceGraph(g2).result.map((e) => `  ${e.from} → ${e.to}   ${e.routes.length} route(s)`)],
-    ];
-    for (const [question, lines] of tour) {
-      console.log(question);
-      console.log(lines.length ? lines.join("\n") : "  (nothing — see the gaps below)");
-      console.log();
-    }
-
-    // A demo that cannot tell success from failure is a screenshot, not a test.
-    const failures: string[] = [];
-    if (!blastRadius(ix2, "stock").result.some((r) => r.repo === "replenishment")) {
-      failures.push("the ORM layer found nothing — `stock` should be touched by replenishment");
-    }
-    if (!whereUsed(ix2, "holds", "sku").result.some((u) => (u.symbol ?? "").includes("createHold"))) {
-      failures.push("facts were not attributed to a function — `holds.sku` should be inside createHold");
-    }
-    if (!serviceGraph(g2).result.some((e) => e.from === "checkout-api" && e.to === "inventory-svc")) {
-      failures.push("the HTTP link between the two services was not found");
-    }
-    if (!ix2.usages.some((u) => u.evidence.path.endsWith(".sql"))) {
-      failures.push("the .sql report file contributed nothing");
-    }
-    if (failures.length) {
-      console.log(`This install is NOT working correctly:`);
-      for (const f of failures) console.log(`  · ${f}`);
-      return 1;
-    }
-
-    const page = resolve(root, ".strata", "graph.html");
-    mkdirSync(dirname(page), { recursive: true });
-    writeFileSync(page, renderPage(buildUiData(ix2, g2, strataVersion()), packExplorer(ix2, g2)));
-    console.log(`Every layer answered. SQL, an ORM, a .sql file and a call between services.\n`);
-    console.log(`Open the graph:   ${page}`);
-    console.log(`Ask it yourself:  strata blast stock --config ${cfgPath}`);
-    console.log(`Point it at YOUR code:\n    cd <your repos> && strata init\n`);
-    console.log(`Tidy up:          strata demo --clean${arg(argv, "dir") ? ` --dir ${root}` : ""}`);
     return 0;
   }
 

@@ -1,5 +1,5 @@
 import ts from "typescript";
-import { symbolId } from "./symbols.js";
+import { symbolId, callbackName } from "./symbols.js";
 import { resolve, dirname, join, relative } from "node:path";
 import { languageOf, supports } from "./languages.js";
 
@@ -73,6 +73,27 @@ export interface ApiExtract {
 }
 
 /** HTTP verbs, as they appear in decorators and method names. */
+/**
+ * The symbol an Express route's handler resolves to.
+ *
+ * A named handler (`app.post("/x", createHold)`) resolves to that name. An inline one has no
+ * name, so the symbol layer invents the same one this does — otherwise the endpoint points at
+ * a string of source text, and no path can cross from a route into the code that serves it.
+ */
+function handlerSymbol(
+  repo: string, file: string, call: ts.CallExpression, verb: string,
+  first: ts.Expression | undefined, line: number,
+): { handler: string } | undefined {
+  const last = call.arguments[call.arguments.length - 1];
+  if (!last || call.arguments.length < 2) return undefined;
+  if (ts.isIdentifier(last)) return { handler: symbolId(repo, file, last.text) };
+  if (ts.isPropertyAccessExpression(last)) return { handler: symbolId(repo, file, last.name.text) };
+  if (ts.isArrowFunction(last) || ts.isFunctionExpression(last)) {
+    return { handler: symbolId(repo, file, callbackName(verb, first ? first.getText() : "", line)) };
+  }
+  return undefined;
+}
+
 const VERBS = ["get", "post", "put", "patch", "delete", "head", "options", "all"];
 /** Hapi's "any method" wildcard. A real route, and it is not spelled like a verb. */
 const ANY_METHOD = "*";
@@ -309,7 +330,10 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
           endpoints.push({
             repo, ref, method: fn.toUpperCase(), path: normalisePath(first.text),
             framework: "express", file, line: lineOf(n.getStart(sf)),
-            ...(n.arguments[1] ? { handler: n.arguments[n.arguments.length - 1]!.getText(sf).slice(0, 80) } : {}),
+            // An inline handler is a real function with no name of its own. The symbol layer
+            // now gives it one, derived from this same route, so the endpoint joins up to the
+            // body that serves it — and to everything that body calls.
+            ...(handlerSymbol(repo, file, n, fn, first, lineOf(n.getStart(sf))) ?? {}),
           });
         }
 

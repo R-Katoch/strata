@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { extractApi, linkCalls, normalisePath, type Endpoint, type Outbound } from "../src/api.js";
+import { extractSymbols } from "../src/symbols.js";
 
 /** Framework shapes here were read off a real estate, not invented. */
 
@@ -217,4 +218,32 @@ test("a real Hapi route is still found", () => {
   assert.equal(endpoints.length, 1);
   assert.equal(endpoints[0]!.method, "GET");
   assert.equal(endpoints[0]!.path, "/v1/riders");
+});
+
+test("an inline route handler is a symbol, and the route points at it", () => {
+  // `app.post("/x", async (req, res) => {…})` declares a function with no name at module
+  // level. It had no enclosing symbol, so every call inside it was dropped - on an Express
+  // service that is the whole request path - and the route pointed at a string of source.
+  const src = [
+    'const express = require("express");',
+    'const { createHold } = require("./holds");',
+    "const app = express();",
+    'app.post("/v1/holds", async (req, res) => { res.json(await createHold(req.body.sku, 1)); });',
+  ].join("\n");
+  const { endpoints } = extractApi("svc", "main", "server.js", src);
+  const { nodes, edges } = extractSymbols("svc", "main", "", "server.js", src);
+
+  const handler = nodes.find((n) => n.name === "POST /v1/holds");
+  assert.ok(handler, `the inline handler was not recorded: ${nodes.map((n) => n.name).join(", ")}`);
+  assert.equal(endpoints[0]!.handler, handler.id, "the route does not point at its handler");
+  assert.ok(edges.some((e) => e.kind === "calls" && e.from === handler.id && e.raw === "createHold"),
+    "the call inside the handler was dropped");
+});
+
+test("a callback inside a named function is not given a name of its own", () => {
+  // Those already attribute to the function around them. Naming every .map() body would add
+  // tens of thousands of nodes that answer nothing.
+  const src = `function go(rows) { return rows.map(function (r) { return compute(r); }); }`;
+  const { nodes } = extractSymbols("svc", "main", "", "a.js", src);
+  assert.deepEqual(nodes.map((n) => n.name), ["go"]);
 });

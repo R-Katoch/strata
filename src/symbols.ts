@@ -121,6 +121,23 @@ const BUILTIN_METHODS = new Set([
   "on", "once", "off", "emit", "bind", "call", "apply", "setTimeout", "setInterval",
 ]);
 
+/**
+ * The name given to a callback that nothing else names.
+ *
+ * `app.post("/v1/holds", async (req, res) => { … })` declares a function with no name, at
+ * module level, so it had no enclosing symbol — and every call inside it was therefore
+ * attributed to nothing and DROPPED. On an Express service that is the entire request path.
+ *
+ * Named after the call that receives it, so the symbol is something a person recognises:
+ * `POST /v1/holds` rather than `anonymous@14`. api.ts derives the same name for the route's
+ * handler, which is what joins the endpoint to the body that serves it.
+ */
+export function callbackName(receiver: string, firstArg: string, line: number): string {
+  const path = firstArg.replace(/^['"`]|['"`]$/g, "");
+  if (/^\/[^\s]*$/.test(path) && receiver) return `${receiver.toUpperCase()} ${path}`;
+  return `${receiver || "callback"}@${line}`;
+}
+
 export const symbolId = (repo: string, path: string, name: string): string => `${repo}:${path}:${name}`;
 
 export function extractSymbols(
@@ -289,6 +306,30 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
       walk(n.condition);
       guards.push(cond); walk(n.whenTrue); guards.pop();
       guards.push(`!(${cond})`); walk(n.whenFalse); guards.pop();
+      return;
+    }
+
+    /**
+     * A callback with no enclosing symbol becomes one, so its body is not lost.
+     *
+     * Only when `scope` is empty: a callback INSIDE a named function already attributes to
+     * that function, and naming every `.map()` body would add tens of thousands of nodes
+     * that answer nothing.
+     */
+    if ((ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && !scope.length && !n.name) {
+      const parent = n.parent;
+      let label = "";
+      if (parent && ts.isCallExpression(parent)) {
+        const callee = parent.expression;
+        const verb = ts.isPropertyAccessExpression(callee) ? callee.name.text
+          : ts.isIdentifier(callee) ? callee.text : "";
+        const first = parent.arguments[0];
+        label = callbackName(verb, first ? first.getText(sf) : "", lineOf(n.getStart(sf)));
+      } else {
+        label = callbackName("", "", lineOf(n.getStart(sf)));
+      }
+      const id = add(label, "function", n, false);
+      scope.push(id); n.forEachChild(walk); scope.pop();
       return;
     }
 
