@@ -28,6 +28,17 @@ import { discoverEnv, renderEnv, parseEnv, datastoreEntries, type DiscoveredVar,
 
 export type Phase = "access" | "select" | "credentials" | "ready";
 
+/**
+ * Repository names that conventionally hold deployment configuration.
+ *
+ * Matched on the NAME only, as a prompt — never as a classification. The deployment word
+ * has to BE the name, give or take an organisation prefix: a loose suffix match took
+ * `platform-api` and `deploy-notifier-service` for deployment repositories, which is how a
+ * helpful prompt turns into noise people learn to skip past.
+ */
+export const DEPLOY_REPO_NAME =
+  /^(?:[\w.]+-)?(?:gitops|infra|infrastructure|deploy|deployment|deployments|k8s|kube|kubernetes|helm|charts|manifests|argocd)(?:-(?:config|configs|charts|manifests|repo))?$/i;
+
 export interface InitState {
   phase: Phase;
   forge: ForgeKind;
@@ -291,6 +302,21 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
       chosen = answer.trim() ? parseSelection(answer, repos.length).map((i) => repos[i]!) : def;
     }
     if (!chosen.length) throw new Error("nothing selected");
+
+    // A deployment repo that is not indexed is the quietest gap there is: every
+    // `process.env.X` stays a dead end, and nothing in the output explains why. It is also
+    // cheap — a few thousand YAML files, no symbols — so it is worth one question.
+    const deployish = repos.filter((r) => DEPLOY_REPO_NAME.test(r.name));
+    const missingDeploy = deployish.filter((r) => !chosen.some((c) => c.name === r.name));
+    if (missingDeploy.length) {
+      say();
+      say(`  ${missingDeploy.map((r) => r.name).join(", ")} ` +
+          `look${missingDeploy.length === 1 ? "s" : ""} like your deployment repository.`);
+      say(`  Without it, strata can see that a service reads an environment variable but ` +
+          `never what that variable carries — so no config value is traceable.`);
+      const yes = await ask(`  Add ${missingDeploy.length === 1 ? "it" : "them"}? [Y/n] `, "y");
+      if (!/^n/i.test(yes.trim())) chosen = [...chosen, ...missingDeploy];
+    }
 
     // Clone anything chosen that is not on disk. Without this, a forge-driven init can only
     // ever index what somebody happened to clone already — which is the blind spot that makes

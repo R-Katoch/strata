@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { findConfig } from "../src/config.js";
+import { DEPLOY_REPO_NAME } from "../src/init.js";
 
 /**
  * A cross-repo index is used from OTHER repositories by definition. Resolving the config
@@ -58,4 +59,17 @@ test("STRATA_CONFIG is used, and a missing one is ignored rather than returned",
       if (prev === undefined) delete process.env.STRATA_CONFIG; else process.env.STRATA_CONFIG = prev;
     }
   } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test("the deploy-repo prompt matches real names and not every repo", () => {
+  // Being wrong here costs one extra question in `init`; being silent costs a whole layer of
+  // the graph, because nothing then explains why every `process.env.X` is a dead end.
+  for (const yes of ["gitops", "infra", "k8s", "helm-charts", "platform-gitops",
+    "company-infrastructure", "deployments", "argocd", "kubernetes"]) {
+    assert.ok(DEPLOY_REPO_NAME.test(yes), `${yes} should look like a deployment repo`);
+  }
+  for (const no of ["payout-service", "pidge_backend", "checkout-api", "inventory",
+    "platform-api", "deploy-notifier-service"]) {
+    assert.equal(DEPLOY_REPO_NAME.test(no), false, `${no} should NOT be taken for one`);
+  }
 });
