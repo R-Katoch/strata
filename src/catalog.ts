@@ -436,6 +436,48 @@ interface ReadContext {
   notes: string[];
 }
 
+
+/**
+ * MySQL and MariaDB, through the mysql2 driver.
+ *
+ * They share `information_schema` with Postgres, which is why a catalog query existed long
+ * before a way to send it — and sending it through the Postgres driver failed against a real
+ * server with a connection error that named neither problem.
+ *
+ * The session is made read-only at the SERVER, as the Postgres path does, so the guarantee
+ * does not rest on this file alone.
+ */
+async function readMySql(
+  url: string, sql: string, cred?: { user: string; pass: string },
+): Promise<TableShape[]> {
+  assertReadOnly(sql);
+  const mysql = await optionalDriver("mysql2", () => import("mysql2/promise" as string)) as {
+    createConnection(o: unknown): Promise<{
+      query(q: string): Promise<[Array<{ s: string; t: string; c: string }>, unknown]>;
+      end(): Promise<void>;
+    }>;
+  };
+  const u = new URL(url);
+  const conn = await mysql.createConnection({
+    host: u.hostname,
+    port: u.port ? Number(u.port) : 3306,
+    user: cred?.user || decodeURIComponent(u.username || "root"),
+    password: cred?.pass || decodeURIComponent(u.password || ""),
+    database: u.pathname.replace(/^\//, "") || undefined,
+    connectTimeout: LIMITS.connectMs,
+    // Exactly one statement per call. The driver's multi-statement mode is what turns a
+    // string-built query into a way to send a second one.
+    multipleStatements: false,
+    enableKeepAlive: false,
+  });
+  try {
+    await conn.query("SET SESSION TRANSACTION READ ONLY");
+    await conn.query(`SET SESSION max_execution_time = ${LIMITS.statementMs}`);
+    const [rows] = await conn.query(sql);
+    return group(rows);
+  } finally { await conn.end(); }
+}
+
 async function readOne(
   ds: DatastoreConfig, url: string, env: Record<string, string>, ctx: ReadContext,
 ): Promise<TableShape[]> {
@@ -445,6 +487,7 @@ async function readOne(
     : undefined;
 
   if (engine === "mongodb" || engine === "mongo") return readMongo(url, ds.sample ?? 50, ctx);
+  if (engine === "mysql" || engine === "mariadb") return readMySql(url, CATALOG_SQL.mysql!, cred);
 
   const sql = CATALOG_SQL[engine];
   if (!sql) throw new Error(`no catalog adapter for engine "${ds.engine}"`);
@@ -454,10 +497,10 @@ async function readOne(
   // so had a catalog query, but no MySQL client — it fell through to the Postgres driver and
   // failed against a real server with a connection error that named neither problem. An
   // engine without a driver says so.
-  if (engine !== "postgres") {
+  if (engine !== "postgres" && engine !== "postgresql") {
     throw new Error(
       `"${ds.engine}" has a catalog query but no driver yet, so it cannot be read. ` +
-      `Supported today: postgres, clickhouse, mongodb.`);
+      `Supported today: postgres, mysql, mariadb, clickhouse, mongodb.`);
   }
   // Postgres and MySQL take credentials in the connection string; splice them in when they
   // were configured separately rather than requiring the URL be rewritten.

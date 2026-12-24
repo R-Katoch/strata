@@ -289,6 +289,66 @@ async function readMongoValues(
   say(`  ${store}: ${out.looked.filter((l) => l.store === store).length} field(s) asked`);
 }
 
+
+/**
+ * Distinct values from ClickHouse, over its HTTP interface.
+ *
+ * No driver, for the same reason the schema reader has none: a dependency for one query is a
+ * dependency to pin and upgrade forever. The statement carries its own LIMIT and the request
+ * carries `readonly=1`, so the server refuses anything that writes even if this file is wrong.
+ */
+async function readClickHouseValues(
+  store: string,
+  cols: Array<{ schema: string; table: string; column: string }>,
+  cfg: GraphConfig,
+  opts: DispatchOptions,
+  out: DispatchResult,
+  record: (store: string, table: string, column: string, values: string[]) => number,
+): Promise<void> {
+  const ds = cfg.datastores.find((d) => d.name === store);
+  const raw = ds?.urlEnv ? opts.env[ds.urlEnv] : undefined;
+  if (!raw) { out.skipped.push(`${store}: no connection variable set`); return; }
+
+  const u = new URL(raw.replace(/^clickhouse:/, "http:"));
+  const user = decodeURIComponent(u.username || "default");
+  const pass = decodeURIComponent(u.password || "");
+  u.username = ""; u.password = "";
+  const until = Date.now() + LIMITS.totalMs;
+
+  for (const c of cols) {
+    if (Date.now() > until) {
+      out.skipped.push(`${store}: stopped at the ${LIMITS.totalMs / 1000}s ceiling`);
+      break;
+    }
+    const table = c.schema ? `${ident(c.schema)}.${ident(c.table)}` : ident(c.table);
+    const sql = `SELECT DISTINCT ${ident(c.column)} AS v FROM ${table} ` +
+      `WHERE ${ident(c.column)} IS NOT NULL LIMIT ${MAX_VALUES}`;
+    assertReadOnlyStatement(sql);
+    try {
+      const res = await fetch(u.toString(), {
+        method: "POST",
+        headers: {
+          "X-ClickHouse-User": user,
+          ...(pass ? { "X-ClickHouse-Key": pass } : {}),
+          "Content-Type": "text/plain",
+        },
+        // `readonly=1` is the server's own guarantee, not this file's.
+        body: `${sql} SETTINGS readonly = 1 FORMAT TabSeparated`,
+        signal: AbortSignal.timeout(LIMITS.statementMs),
+      });
+      if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 80)}`);
+      const values = (await res.text()).split("\n").map((l) => l.trim()).filter(Boolean);
+      record(store, c.schema ? `${c.schema}.${c.table}` : c.table, c.column, values.slice(0, MAX_VALUES));
+    } catch (err) {
+      out.looked.push({
+        store, table: `${c.schema}.${c.table}`, column: c.column, values: 0, matched: 0,
+        error: (err as Error).message.slice(0, 120),
+      });
+    }
+    await new Promise((r) => setTimeout(r, LIMITS.betweenMs));
+  }
+}
+
 export async function readDispatch(
   cfg: GraphConfig, catalog: Catalog, g: SymbolGraph, opts: DispatchOptions,
 ): Promise<DispatchResult> {
@@ -309,8 +369,9 @@ export async function readDispatch(
       continue;
     }
     const engine = ds.engine.toLowerCase();
-    if (engine !== "postgres" && engine !== "postgresql" && engine !== "mongodb" && engine !== "mongo") {
-      out.skipped.push(`${store}: ${ds.engine} — values are read from Postgres and Mongo only`);
+    const known = ["postgres", "postgresql", "mysql", "mariadb", "mongodb", "mongo", "clickhouse"];
+    if (!known.includes(engine)) {
+      out.skipped.push(`${store}: ${ds.engine} — no value reader for this engine yet`);
       continue;
     }
     for (const t of shape.tables) {
@@ -369,6 +430,7 @@ export async function readDispatch(
   };
 
   for (const [store, cols] of byStore) {
+    const dsEngine = (cfg.datastores.find((d) => d.name === store)?.engine ?? "").toLowerCase();
     /**
      * A ceiling on the whole datastore, as the schema reader has.
      *
@@ -379,6 +441,10 @@ export async function readDispatch(
     const until = Date.now() + LIMITS.totalMs;
     if (mongoStores.has(store)) {
       await readMongoValues(store, cols, cfg, opts, out, record, say);
+      continue;
+    }
+    if (dsEngine === "clickhouse") {
+      await readClickHouseValues(store, cols, cfg, opts, out, record);
       continue;
     }
     const ds = cfg.datastores.find((d) => d.name === store);
