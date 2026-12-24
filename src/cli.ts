@@ -20,7 +20,7 @@ import { buildUiData } from "./ui.js";
 import { projectGraph, neighbours, path as graphPath, findNodes, nodeId } from "./graph-view.js";
 import { renderPage } from "./ui-page.js";
 import { packExplorer } from "./explorer.js";
-import { writeSampleOrg, removeSampleOrg } from "./demo.js";
+import { writeSampleOrg, removeSampleOrg, sampleRepoCount } from "./demo.js";
 import { languageOf } from "./languages.js";
 import { readDispatch, dispatchFile, loadDispatch, type DispatchEdge as DispatchRow } from "./dispatch.js";
 import { readCatalog, saveCatalog, loadCatalog, envFor, envFile, LIMITS } from "./catalog.js";
@@ -372,7 +372,10 @@ async function main(): Promise<number> {
       return 0;
     }
     mkdirSync(root, { recursive: true });
-    console.log(`A sample estate — three services, no credentials, nothing to configure.\n`);
+    // Counted, not written down: the estate has grown twice and the sentence said "three"
+    // both times. A tour that misdescribes the thing in front of you is worse than no tour.
+    console.log(`A sample estate — ${sampleRepoCount()} repositories, no credentials, ` +
+      `nothing to configure.\n`);
     const repos = writeSampleOrg(root);
     for (const r of repos) console.log(`  wrote ${r}`);
 
@@ -407,6 +410,21 @@ async function main(): Promise<number> {
             `${u.symbol ? `  in ${u.symbol.slice(u.symbol.lastIndexOf(":") + 1)}` : ""}`)],
       ["Which service calls which, over HTTP?",
         serviceGraph(g2).result.map((e) => `  ${e.from} → ${e.to}   ${e.routes.length} route(s)`)],
+      // The deployment layer last, because it is the one nothing else can do: it answers a
+      // question about the CLUSTER from the repositories, and it is what turns
+      // `process.env.HOLD_TOPIC` from a dead end into a topic name per environment.
+      ["The code says `process.env.HOLD_TOPIC`. What does it actually carry?",
+        envValue(ix2, "HOLD_TOPIC").result.map((r) =>
+          `  ${r.environment.padEnd(10)} ${r.name} = ${r.value ?? `? ${r.unresolved}`}`)],
+      ["Which apps run in prod but not dev, or the other way round?",
+        (() => {
+          const d = envDiff(ix2, "dev", "prod").result;
+          return [
+            ...d.onlyOnA.map((x) => `  only in dev    ${x}`),
+            ...d.onlyOnB.map((x) => `  only in prod   ${x}`),
+            `  in both        ${d.both} app(s)`,
+          ];
+        })()],
       ["Which languages did it read, and what did each contribute?",
         (() => {
           // Grouped by LANGUAGE, not by extension: .ts and .js are one language, and
@@ -463,7 +481,8 @@ async function main(): Promise<number> {
     mkdirSync(dirname(page), { recursive: true });
     writeFileSync(page, renderPage(buildUiData(ix2, g2, strataVersion()), packExplorer(ix2, g2)));
     console.log(`Every layer answered: SQL, an ORM, a .sql file, a call between services, ` +
-      `and three languages — one of them read without a compiler.\n`);
+      `three languages — one read without a compiler — and the deployment that says what ` +
+      `the configuration IS in each environment.\n`);
     console.log(`Open the graph:   ${page}`);
     console.log(`Ask it yourself:  strata blast stock --config ${cfgPath}`);
     console.log(`Point it at YOUR code:\n    cd <your repos> && strata init\n`);

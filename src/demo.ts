@@ -175,7 +175,13 @@ const producer = new Kafka({ brokers: [process.env.KAFKA_BROKER] }).producer();
 async function publish(topic, payload) {
   await producer.send({ topic, messages: [{ value: JSON.stringify(payload) }] });
 }
-module.exports = { publish };
+
+// The topic this service publishes its own events to is configuration, not code. Nothing in
+// this repository can say what it is; the deploy repository can, per environment.
+async function publishHoldEvent(payload) {
+  await producer.send({ topic: process.env.HOLD_TOPIC, messages: [{ value: JSON.stringify(payload) }] });
+}
+module.exports = { publish, publishHoldEvent };
 `,
     },
     { path: "src/db.js", body: `const { Pool } = require("pg");\nconst db = new Pool({ connectionString: process.env.DATABASE_URL });\nmodule.exports = { db };\n` },
@@ -290,7 +296,183 @@ SELECT s.sku, s.on_hand FROM stock s WHERE s.on_hand < s.reorder_level;
     },
     { path: "package.json", body: `{ "name": "replenishment", "version": "1.0.0" }\n` },
   ],
+  "platform-gitops": [
+    {
+      path: "argocdproj/apps/templates/application.yaml",
+      body: `{{- range $app := .Values.apps -}}
+{{- if $app.enabled -}}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ $.Values.project.name }}-{{ $app.name }}
+spec:
+  sources:
+    - path: charts/{{ $app.chart }}
+      helm:
+        valueFiles:
+          - values.yaml
+          - $values/config/base/common.yaml
+          - $values/config/{{ $.Values.project.config }}/common.yaml
+          - $values/config/{{ $.Values.project.config }}/{{ $app.config }}.yaml
+{{- end -}}
+{{- end -}}
+`,
+    },
+    {
+      path: "argocdproj/overlays/values.yaml",
+      body: `overlays:
+- name: dev
+  enabled: true
+  cluster: eu-dev
+  config: dev
+  env: development
+- name: prod
+  enabled: true
+  cluster: eu-prod
+  config: prod
+  env: production
+`,
+    },
+    {
+      path: "overlays/dev/services.yaml",
+      body: `apps:
+- name: inventory-svc
+  enabled: true
+  chart: inventory-svc
+  config: inventory-svc
+  namespace: inventory
+- name: checkout-api
+  enabled: true
+  chart: checkout-api
+  config: checkout-api
+  namespace: checkout
+`,
+    },
+    {
+      path: "overlays/prod/services.yaml",
+      body: `apps:
+- name: inventory-svc
+  enabled: true
+  chart: inventory-svc
+  config: inventory-svc
+  namespace: inventory
+- name: checkout-api
+  enabled: false
+  chart: checkout-api
+  config: checkout-api
+  namespace: checkout
+`,
+    },
+    {
+      path: "config/base/common.yaml",
+      body: `image:
+  registry: registry.example
+kafka:
+  brokers:
+`,
+    },
+    {
+      path: "config/dev/common.yaml",
+      body: `kafka:
+  brokers: kafka.dev.svc:9092
+  topics:
+    holds: dev.inventory.holds
+`,
+    },
+    {
+      path: "config/prod/common.yaml",
+      body: `kafka:
+  brokers: kafka.prod.svc:9092
+  topics:
+    holds: prod.inventory.holds
+`,
+    },
+    { path: "config/dev/inventory-svc.yaml", body: `image:\n  tag: "dev-412"\n` },
+    { path: "config/prod/inventory-svc.yaml", body: `image:\n  tag: "7"\n` },
+    { path: "config/dev/checkout-api.yaml", body: `image:\n  tag: "dev-118"\n` },
+    { path: "config/prod/checkout-api.yaml", body: `image:\n  tag: "3"\n` },
+    { path: "charts/inventory-svc/Chart.yaml", body: `name: inventory-svc\nversion: 0.1.0\n` },
+    {
+      path: "charts/inventory-svc/values.yaml",
+      body: `meta:
+  name: inventory-svc
+image:
+  repository: inventory-svc
+  tag: local
+`,
+    },
+    {
+      path: "charts/inventory-svc/templates/deployment.yaml",
+      body: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Values.meta.name }}
+spec:
+  template:
+    spec:
+      containers:
+        - name: {{ .Values.meta.name }}
+          image: "{{ .Values.image.registry }}/{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          envFrom:
+            - secretRef:
+                name: inventory-svc-secret
+          env:
+            - name: NODE_ENV
+              value: "{{ .Values.env }}"
+            - name: HOLD_TOPIC
+              value: "{{ .Values.kafka.topics.holds }}"
+            - name: KAFKA_BROKER
+              value: "{{ .Values.kafka.brokers }}"
+          ports:
+            - containerPort: 8080
+`,
+    },
+    {
+      path: "charts/inventory-svc/templates/secrets.yaml",
+      body: `apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: inventory-svc-secret
+spec:
+  data:
+  - secretKey: DATABASE_URL
+    remoteRef:
+      key: kv/{{ .Values.env }}/inventory-svc
+      property: DATABASE_URL
+`,
+    },
+    { path: "charts/checkout-api/Chart.yaml", body: `name: checkout-api\nversion: 0.1.0\n` },
+    {
+      path: "charts/checkout-api/values.yaml",
+      body: `meta:\n  name: checkout-api\nimage:\n  repository: checkout-api\n  tag: local\n`,
+    },
+    {
+      path: "charts/checkout-api/templates/deployment.yaml",
+      body: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Values.meta.name }}
+spec:
+  template:
+    spec:
+      containers:
+        - name: {{ .Values.meta.name }}
+          image: "{{ .Values.image.registry }}/{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          env:
+            - name: NODE_ENV
+              value: "{{ .Values.env }}"
+            - name: INVENTORY_URL
+              value: "http://inventory-svc.inventory.svc.cluster.local"
+`,
+    },
+  ],
 };
+
+/** How many repositories the sample estate has, so no description of it can go stale. */
+export function sampleRepoCount(): number {
+  return Object.keys(REPOS).length;
+}
 
 /** Write the sample estate and make each repository a real git repository. */
 export function writeSampleOrg(root: string): string[] {
@@ -330,4 +512,7 @@ export const DEMO_CHECKS = [
   { ask: "blast stock", expect: "replenishment" },
   { ask: "where-used holds.sku", expect: "createHold" },
   { ask: "services", expect: "inventory-svc" },
+  // The deployment layer earns its place only if the demo would FAIL without it.
+  { ask: "env HOLD_TOPIC", expect: "prod.inventory.holds" },
+  { ask: "environments", expect: "eu-prod" },
 ];

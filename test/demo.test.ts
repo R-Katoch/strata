@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { writeSampleOrg, removeSampleOrg } from "../src/demo.js";
+import { sampleRepoCount, writeSampleOrg, removeSampleOrg } from "../src/demo.js";
 import { extractSql } from "../src/extract.js";
 import { extractOrm } from "../src/orm.js";
 import { extractSymbols } from "../src/symbols.js";
@@ -19,8 +19,10 @@ test("the sample estate is real git repositories", () => {
   const root = mkdtempSync(join(tmpdir(), "strata-demo-test-"));
   try {
     const made = writeSampleOrg(root);
-    // Five services, in three languages: the estate has to show that it reads more than one.
-    assert.equal(made.length, 5);
+    // Five services in three languages, plus the deploy repository that says what their
+    // configuration actually IS. The count is derived so the tour cannot describe it wrongly.
+    assert.equal(made.length, sampleRepoCount());
+    assert.ok(made.length >= 5, "the estate must stay big enough to exercise every layer");
     for (const dir of made) {
       assert.ok(existsSync(join(dir, ".git")), `${dir} is not a git repository`);
       const log = execFileSync("git", ["-C", dir, "log", "--oneline"]).toString();
