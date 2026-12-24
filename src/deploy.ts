@@ -491,6 +491,171 @@ export function fillChain(
 }
 
 /**
+ * Deployment shapes other than Helm-plus-ArgoCD.
+ *
+ * Helm is one convention among several, and an organisation that uses another would otherwise
+ * get an index with its whole deployment layer missing — which is indistinguishable from an
+ * organisation that has none. These are the three shapes that cover almost everything else:
+ * Kustomize overlays, plain Kubernetes manifests, and Compose files.
+ *
+ * Each reads the SAME facts into the SAME shape, so every question above works regardless of
+ * how the estate happens to be laid out.
+ */
+
+/** Directory names that conventionally name an environment. Never inferred from anything else. */
+const ENV_DIRS = new Set([
+  "dev", "development", "develop", "staging", "stg", "stage", "prod", "production", "prd",
+  "qa", "uat", "test", "testing", "sandbox", "preprod", "pre-prod", "local", "default",
+]);
+
+/**
+ * The environment a path belongs to, when the path says so.
+ *
+ * Returns undefined rather than a guess. A manifest in `k8s/base/` belongs to every
+ * environment and none, and naming one would be an invention.
+ */
+export function environmentOfPath(path: string): string | undefined {
+  const parts = path.split("/");
+  // `overlays/<env>/…` and `envs/<env>/…` are explicit; a bare `<env>/…` is only trusted when
+  // the segment is one of the conventional names.
+  for (let i = 0; i < parts.length - 1; i++) {
+    const p = parts[i]!.toLowerCase();
+    if ((p === "overlays" || p === "overlay" || p === "envs" || p === "environments")
+      && parts[i + 1]) return parts[i + 1]!;
+  }
+  for (const p of parts.slice(0, -1)) {
+    if (ENV_DIRS.has(p.toLowerCase())) return p;
+  }
+  return undefined;
+}
+
+/**
+ * A Kustomize overlay: the image tags it pins and the literals it generates.
+ *
+ * Kustomize has no templating, so there is nothing to resolve — a value in a `literals:` list
+ * IS the value the container receives. What it does have is per-overlay patches, which is why
+ * the overlay directory is the environment.
+ */
+export function readKustomization(
+  repo: string, ref: string, path: string, text: string, gaps: DeployFacts["gaps"],
+): { env: ResolvedEnvVar[]; images: Array<{ name: string; tag: string }>; namespace?: string } {
+  const out = { env: [] as ResolvedEnvVar[], images: [] as Array<{ name: string; tag: string }> };
+  const v = readValues(text, path, gaps);
+  if (!v) return out;
+
+  const environment = environmentOfPath(path) ?? "";
+  const app = path.split("/").slice(-2)[0] ?? repo;
+  const namespace = typeof v["namespace"] === "string" ? v["namespace"] : undefined;
+
+  for (const gen of ["configMapGenerator", "secretGenerator"]) {
+    const list = v[gen];
+    if (!Array.isArray(list)) continue;
+    for (const g of list) {
+      if (!g || typeof g !== "object") continue;
+      const r = g as Record<string, unknown>;
+      // A secretGenerator's literals ARE the secret, in git. Reported as variables because
+      // that is what they are; redaction is the index's job, not this reader's.
+      const literals = Array.isArray(r["literals"]) ? r["literals"] : [];
+      for (const lit of literals) {
+        if (typeof lit !== "string") continue;
+        const eq = lit.indexOf("=");
+        if (eq <= 0) continue;
+        out.env.push({
+          repo, ref, workload: typeof r["name"] === "string" ? r["name"] : app, app,
+          environment, name: lit.slice(0, eq), value: lit.slice(eq + 1), path, line: 1,
+        });
+      }
+    }
+  }
+
+  const images = v["images"];
+  if (Array.isArray(images)) {
+    for (const i of images) {
+      if (!i || typeof i !== "object") continue;
+      const r = i as Record<string, unknown>;
+      const name = typeof r["newName"] === "string" ? r["newName"]
+        : typeof r["name"] === "string" ? r["name"] : "";
+      const tag = typeof r["newTag"] === "string" ? r["newTag"]
+        : typeof r["digest"] === "string" ? r["digest"] : "";
+      if (name && tag) out.images.push({ name, tag });
+    }
+  }
+  return namespace ? { ...out, namespace } : out;
+}
+
+/**
+ * A Compose file: services, their images, and the environment each is given.
+ *
+ * Compose is how most estates run locally and how plenty run in production. Its `environment`
+ * block is the same fact as a Deployment's `env` list, and a `${VAR}` in it is the same
+ * unresolved reference as a Helm `{{ }}` — reported, never filled in.
+ */
+export function readCompose(
+  repo: string, ref: string, path: string, text: string, gaps: DeployFacts["gaps"],
+): { workloads: DeployWorkload[]; env: ResolvedEnvVar[] } {
+  const out = { workloads: [] as DeployWorkload[], env: [] as ResolvedEnvVar[] };
+  const v = readValues(text, path, gaps);
+  const services = v?.["services"];
+  if (!services || typeof services !== "object") return out;
+
+  // `docker-compose.prod.yml` names its environment; a bare `docker-compose.yml` does not,
+  // and saying "default" would claim it is the one a cluster runs.
+  const file = path.split("/").pop() ?? "";
+  const m = /^(?:docker-)?compose\.([\w-]+)\.ya?ml$/.exec(file);
+  const environment = m?.[1] ?? environmentOfPath(path) ?? "";
+
+  for (const [name, raw] of Object.entries(services as Record<string, unknown>)) {
+    if (!raw || typeof raw !== "object") continue;
+    const svc = raw as Record<string, unknown>;
+    const w: DeployWorkload = {
+      repo, ref, path, kind: "ComposeService", name,
+      ...(environment ? { environment } : {}),
+      app: name, envFrom: [], env: [], secrets: [], ports: [],
+      ...(typeof svc["image"] === "string" ? { image: svc["image"] } : {}),
+    };
+    for (const p of Array.isArray(svc["ports"]) ? svc["ports"] : []) {
+      const port = /(\d+)\s*$/.exec(String(p));
+      if (port) w.ports.push(Number(port[1]));
+    }
+    for (const f of Array.isArray(svc["env_file"]) ? svc["env_file"] : []) {
+      if (typeof f === "string") w.envFrom.push(f);
+    }
+
+    // Compose accepts either a mapping or a list of `NAME=value` strings.
+    const envBlock = svc["environment"];
+    const pairs: Array<[string, string | undefined]> = Array.isArray(envBlock)
+      ? envBlock.filter((x): x is string => typeof x === "string").map((x) => {
+        const eq = x.indexOf("=");
+        return eq < 0 ? [x, undefined] : [x.slice(0, eq), x.slice(eq + 1)];
+      })
+      : envBlock && typeof envBlock === "object"
+        ? Object.entries(envBlock as Record<string, unknown>)
+          .map(([k, val]) => [k, val === null || val === undefined ? undefined : String(val)])
+        : [];
+
+    for (const [key, value] of pairs) {
+      // `${DB_URL}` means "whatever the shell had" — a reference, not a value.
+      const ref2 = value !== undefined ? /^\$\{?([A-Za-z_]\w*)/.exec(value) : null;
+      const resolved = ref2 ? undefined : value;
+      w.env.push({ name: key, line: 1, ...(resolved !== undefined ? { value: resolved } : {}) });
+      out.env.push({
+        repo, ref, workload: name, app: name, environment, name: key, path, line: 1,
+        ...(resolved !== undefined ? { value: resolved } : {}),
+        ...(resolved === undefined
+          ? {
+            unresolved: ref2
+              ? `takes its value from the shell variable ${ref2[1]} at compose time`
+              : `declared with no value, so it is passed through from the host`,
+          }
+          : {}),
+      });
+    }
+    out.workloads.push(w);
+  }
+  return out;
+}
+
+/**
  * Everything the deploy repo knows, from its whole tree at once.
  *
  * Deliberately not per-file: a workload's environment is a template in one file and its
@@ -639,6 +804,49 @@ export function extractDeploy(repo: string, ref: string, files: Map<string, stri
           continue;
         }
         facts.workloads.push(w);
+      }
+    }
+  }
+
+  // 6. Everything that is not a Helm chart. An estate laid out with Kustomize, plain
+  //    manifests or Compose would otherwise index with its whole deployment layer missing,
+  //    which looks exactly like an estate that has no deployment at all.
+  const inChart = (p: string): boolean =>
+    [...chartDirs].some((d) => p.startsWith(`${d}/`));
+
+  for (const p of paths) {
+    const text = files.get(p)!;
+    const file = p.split("/").pop() ?? "";
+
+    if (/^kustomization\.ya?ml$/.test(file)) {
+      const k = readKustomization(repo, ref, p, text, facts.gaps);
+      facts.resolved.push(...k.env);
+      continue;
+    }
+
+    if (/^(?:docker-)?compose(?:\.[\w-]+)?\.ya?ml$/.test(file)) {
+      const c = readCompose(repo, ref, p, text, facts.gaps);
+      facts.workloads.push(...c.workloads);
+      facts.resolved.push(...c.env);
+      continue;
+    }
+
+    // A plain manifest: Kubernetes YAML outside any chart. It has no templating, so the
+    // values map is empty and every string in it is already the literal.
+    if (inChart(p) || !/^kind:\s*\w+/m.test(text)) continue;
+    const environment = environmentOfPath(p);
+    for (const w of readTemplate(repo, ref, p, text, {})) {
+      const app = w.name || (p.split("/").slice(-2)[0] ?? repo);
+      facts.workloads.push({ ...w, app, ...(environment ? { environment } : {}) });
+      for (const e of w.env) {
+        facts.resolved.push({
+          repo, ref, workload: w.name, app, environment: environment ?? "",
+          name: e.name, path: p, line: e.line,
+          ...(e.value !== undefined ? { value: e.value } : {}),
+          ...(e.value === undefined
+            ? { unresolved: "the manifest names the variable but not its value" }
+            : {}),
+        });
       }
     }
   }

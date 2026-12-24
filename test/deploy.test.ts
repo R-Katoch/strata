@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   extractDeploy, readTemplate, readValueFileChain, resolveTemplate, mergeValues, fillChain, dig,
+  environmentOfPath,
 } from "../src/deploy.js";
 
 /**
@@ -281,4 +282,127 @@ spec:
             - name: config
               mountPath: /etc/config`, {});
   assert.deepEqual(w[0]?.env.map((e) => e.name), ["PORT"]);
+});
+
+/**
+ * Deployment shapes other than Helm.
+ *
+ * An organisation using Kustomize, plain manifests or Compose must not get an index whose
+ * deployment layer is silently empty — that is indistinguishable from having no deployment,
+ * and it is the failure mode that looks most like success.
+ */
+
+test("a Kustomize overlay's literals are values, and its directory is the environment", () => {
+  const files = new Map([
+    ["deploy/overlays/production/kustomization.yaml", `namespace: orders
+images:
+  - name: orders
+    newTag: "4.2.0"
+configMapGenerator:
+  - name: orders-config
+    literals:
+      - ORDER_TOPIC=prod.public.orders
+      - TIMEOUT_MS=1000`],
+    ["deploy/overlays/staging/kustomization.yaml", `configMapGenerator:
+  - name: orders-config
+    literals:
+      - ORDER_TOPIC=stg.public.orders`],
+  ]);
+  const f = extractDeploy("infra", "main", files);
+  const topic = (env: string): string | undefined =>
+    f.resolved.find((r) => r.name === "ORDER_TOPIC" && r.environment === env)?.value;
+  assert.equal(topic("production"), "prod.public.orders");
+  assert.equal(topic("staging"), "stg.public.orders");
+});
+
+test("a plain Kubernetes manifest is read without any chart around it", () => {
+  const files = new Map([
+    ["k8s/prod/api.yaml", `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          image: registry.example/api:7
+          env:
+            - name: ORDER_TOPIC
+              value: prod.public.orders`],
+  ]);
+  const f = extractDeploy("infra", "main", files);
+  assert.equal(f.resolved.find((r) => r.name === "ORDER_TOPIC")?.value, "prod.public.orders");
+  assert.equal(f.resolved[0]?.environment, "prod");
+  assert.equal(f.workloads[0]?.image, "registry.example/api:7");
+});
+
+test("a manifest in a directory that names no environment gets none, not a guess", () => {
+  const files = new Map([
+    ["manifests/api.yaml", `kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          env:
+            - name: PORT
+              value: "8080"`],
+  ]);
+  const f = extractDeploy("infra", "main", files);
+  assert.equal(f.workloads[0]?.environment, undefined);
+  assert.equal(f.resolved[0]?.environment, "");
+});
+
+test("Compose reads both the mapping and the list form of environment", () => {
+  const files = new Map([
+    ["docker-compose.prod.yml", `services:
+  api:
+    image: registry.example/api:7
+    ports:
+      - "8080:8080"
+    environment:
+      ORDER_TOPIC: prod.public.orders
+      PORT: 8080
+  worker:
+    image: registry.example/worker:7
+    environment:
+      - QUEUE_NAME=orders
+      - DB_URL=\${DB_URL}
+      - PASSTHROUGH`],
+  ]);
+  const f = extractDeploy("infra", "main", files);
+  const get = (n: string): typeof f.resolved[number] | undefined =>
+    f.resolved.find((r) => r.name === n);
+  assert.equal(get("ORDER_TOPIC")?.value, "prod.public.orders");
+  assert.equal(get("PORT")?.value, "8080");
+  assert.equal(get("QUEUE_NAME")?.value, "orders");
+  assert.equal(f.resolved.every((r) => r.environment === "prod"), true);
+  // A `${VAR}` is a reference to the shell, not a value — reported, never filled in.
+  assert.equal(get("DB_URL")?.value, undefined);
+  assert.match(get("DB_URL")?.unresolved ?? "", /shell variable DB_URL/);
+  assert.match(get("PASSTHROUGH")?.unresolved ?? "", /passed through from the host/);
+  assert.deepEqual(f.workloads.map((w) => w.name).sort(), ["api", "worker"]);
+  assert.deepEqual(f.workloads.find((w) => w.name === "api")?.ports, [8080]);
+});
+
+test("a bare compose file claims no environment", () => {
+  // `docker-compose.yml` is usually the developer's laptop. Calling it "default" would say a
+  // cluster runs it.
+  const files = new Map([
+    ["docker-compose.yml", `services:
+  api:
+    environment:
+      PORT: "3000"`],
+  ]);
+  const f = extractDeploy("infra", "main", files);
+  assert.equal(f.workloads[0]?.environment, undefined);
+});
+
+test("environmentOfPath trusts an explicit overlays/ segment over a conventional name", () => {
+  assert.equal(environmentOfPath("deploy/overlays/blue/kustomization.yaml"), "blue");
+  assert.equal(environmentOfPath("k8s/production/api.yaml"), "production");
+  assert.equal(environmentOfPath("charts/base/api.yaml"), undefined);
 });
