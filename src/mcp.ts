@@ -207,8 +207,11 @@ const TOOLS = [
       "\"it works in dev\" — answered from the overlay flags a person wrote, not inferred.",
     inputSchema: {
       type: "object",
-      properties: { a: { type: "string" }, b: { type: "string" } },
-      required: ["a", "b"],
+      properties: {
+        envA: { type: "string", description: "an environment name, e.g. gcp-dev" },
+        envB: { type: "string", description: "the environment to compare it with" },
+      },
+      required: ["envA", "envB"],
     },
   },
   {
@@ -365,7 +368,8 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
     const body = a.result.length
       ? [`Changing ${label} would be felt by ${a.result.length} service(s):`,
          ...a.result.map((r) => `  ${r.repo} — strongest ${r.strongest}, ${r.sites} site(s), on ${r.refs.join(", ")}`)].join("\n")
-      : `${label}: no service found touching it on any indexed branch.`;
+      : `${label}: nothing indexed touches it. That is not the same as nothing using it — ` +
+        `it may live in a repo or a branch this index does not cover.`;
     return text(body + footer(a));
   }
 
@@ -485,12 +489,12 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
     }
 
     if (name === "strata_env_diff") {
-      const a = envDiff(ix, String(args.a ?? ""), String(args.b ?? ""));
+      const a = envDiff(ix, String(args.envA ?? ""), String(args.envB ?? ""));
       return text([
         `${a.result.both} app(s) enabled in both, as ${a.result.ref || "the deploy branch"} sees them.`,
-        ``, `only in ${args.a}:`,
+        ``, `only in ${args.envA}:`,
         ...(a.result.onlyOnA.length ? a.result.onlyOnA.map((x) => `  + ${x}`) : [`  (none)`]),
-        ``, `only in ${args.b}:`,
+        ``, `only in ${args.envB}:`,
         ...(a.result.onlyOnB.length ? a.result.onlyOnB.map((x) => `  + ${x}`) : [`  (none)`]),
       ].join("\n") + footer(a));
     }

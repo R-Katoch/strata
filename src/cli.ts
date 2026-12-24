@@ -973,10 +973,16 @@ async function main(): Promise<number> {
       const g = loadGraph(cfg);
       if (g) a.blindSpots.unshift(...didYouMean(g, column ?? table));
     }
-    show(a, [
-      `changing ${argv[1]} would be felt by:`,
-      ...a.result.map((r) => `  ${r.repo.padEnd(22)} ${r.strongest.padEnd(8)} ${r.sites} site(s)  [${r.refs.join(", ")}]`),
-    ], json);
+    show(a, a.result.length
+      ? [
+        `changing ${argv[1]} would be felt by:`,
+        ...a.result.map((r) =>
+          `  ${r.repo.padEnd(22)} ${r.strongest.padEnd(8)} ${r.sites} site(s)  [${r.refs.join(", ")}]`),
+      ]
+      // A header with nothing under it reads as "nothing depends on this", which is a
+      // different claim from "nothing indexed mentions it" — and only one of them is true.
+      : [`Nothing indexed touches ${argv[1]}. That is not the same as nothing using it: ` +
+         `it may live in a repo or a branch this index does not cover.`], json);
     return 0;
   }
 
