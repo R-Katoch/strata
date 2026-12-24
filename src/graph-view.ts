@@ -71,13 +71,22 @@ export const nodeId = {
   symbol: (id: string, ref: string) => `sym:${ref}:${id}`,
   table: (table: string) => `table:${table}`,
   column: (table: string, column: string) => `column:${table}.${column}`,
-  endpoint: (method: string, path: string) => `endpoint:${method} ${path}`,
+  /**
+   * Scoped by service, because a route is not unique on its own.
+   *
+   * Two services exposing `GET /health` are two routes. Keyed on method and path alone they
+   * became ONE node: the second service's file and line were discarded, the node showed as
+   * handled by two unrelated functions in two repositories, and an outbound call to any
+   * common path could be wired to the wrong service's handler.
+   */
+  endpoint: (repo: string, method: string, path: string) => `endpoint:${repo}:${method} ${path}`,
   topic: (topic: string) => `topic:${topic}`,
 };
 
 const READ_KINDS = new Set(["FILTERS", "PROJECTS", "JOINS", "STAR"]);
 
 export function projectGraph(ix: Index, g: SymbolGraph | null): GraphView {
+  const unclassified = new Set<string>();
   const nodes = new Map<string, GraphNode>();
   const out = new Map<string, GraphEdge[]>();
   const inc = new Map<string, GraphEdge[]>();
@@ -126,6 +135,7 @@ export function projectGraph(ix: Index, g: SymbolGraph | null): GraphView {
   }
 
   // ── tables, columns, and the functions that touch them ─────────────────────────────
+  const held = new Set<string>();
   for (const u of ix.usages) {
     const t = addNode({ id: nodeId.table(u.table), kind: "table", label: u.table });
     const svc = nodeId.service(u.repo);
@@ -137,11 +147,20 @@ export function projectGraph(ix: Index, g: SymbolGraph | null): GraphView {
 
     const c = addNode({ id: nodeId.column(u.table, u.column), kind: "column",
       label: `${u.table}.${u.column}` });
-    addEdge({ from: t, to: c, kind: "contains" });
+    // Once per column, not once per fact. Node creation already deduplicates; this edge did
+    // not, so a column read from forty call sites was listed as contained forty times.
+    if (!held.has(c)) { held.add(c); addEdge({ from: t, to: c, kind: "contains" }); }
 
     const where = `${u.repo}/${u.evidence.path}:${u.evidence.line}`;
+    // Both arms of a "reads : reads" ternary meant READ_KINDS was inert, so a usage kind
+    // added later would have become a read with nothing left to notice it.
     const kind: EdgeKind = u.kind === "DEFINES" ? "defines"
-      : u.kind === "WRITES" ? "writes" : READ_KINDS.has(u.kind) ? "reads" : "reads";
+      : u.kind === "WRITES" ? "writes"
+      : READ_KINDS.has(u.kind) ? "reads"
+      : "reads";
+    if (!READ_KINDS.has(u.kind) && u.kind !== "DEFINES" && u.kind !== "WRITES") {
+      unclassified.add(u.kind);
+    }
 
     // Attributed to the FUNCTION when one was identified, and to the service otherwise. The
     // service-level edge is the honest fallback: the fact is real, only its owner is unknown.
@@ -153,7 +172,7 @@ export function projectGraph(ix: Index, g: SymbolGraph | null): GraphView {
   // ── endpoints, their handlers, and who calls them ──────────────────────────────────
   if (g) {
     for (const e of g.endpoints) {
-      const id = addNode({ id: nodeId.endpoint(e.method, e.path), kind: "endpoint",
+      const id = addNode({ id: nodeId.endpoint(e.repo, e.method, e.path), kind: "endpoint",
         label: `${e.method} ${e.path}`, repo: e.repo, ref: e.ref, file: e.file, line: e.line });
       addEdge({ from: nodeId.service(e.repo), to: id, kind: "serves", ref: e.ref,
         where: `${e.repo}/${e.file}:${e.line}` });
@@ -164,7 +183,7 @@ export function projectGraph(ix: Index, g: SymbolGraph | null): GraphView {
     }
 
     for (const l of g.links) {
-      const to = nodeId.endpoint(l.to.method, l.to.path);
+      const to = nodeId.endpoint(l.to.repo, l.to.method, l.to.path);
       if (!nodes.has(to)) continue;
       const from = l.from.caller && nodes.has(nodeId.symbol(l.from.caller, l.from.ref))
         ? nodeId.symbol(l.from.caller, l.from.ref) : nodeId.service(l.from.repo);
@@ -174,7 +193,13 @@ export function projectGraph(ix: Index, g: SymbolGraph | null): GraphView {
 
     for (const t of g.topics) {
       const id = addNode({ id: nodeId.topic(t.topic), kind: "topic", label: t.topic });
-      addEdge({ from: nodeId.service(t.repo), to: id,
+      // Attributed to the producing or consuming FUNCTION when one encloses the call, and to
+      // the service otherwise — the same rule as a data fact. Without it every asynchronous
+      // hop lands on the service, which is a hub, and a queue stops being something a path
+      // can cross.
+      const owner = t.symbol && nodes.has(nodeId.symbol(t.symbol, t.ref))
+        ? nodeId.symbol(t.symbol, t.ref) : nodeId.service(t.repo);
+      addEdge({ from: owner, to: id,
         kind: t.role === "produces" ? "produces" : "consumes", ref: t.ref,
         where: `${t.repo}/${t.file}:${t.line}` });
       if (t.source?.table) {
@@ -184,6 +209,11 @@ export function projectGraph(ix: Index, g: SymbolGraph | null): GraphView {
     }
   }
 
+  if (unclassified.size) {
+    // Loud rather than silent: a kind nobody mapped is being shown to readers as a read.
+    console.error(`[strata: usage kind(s) ${[...unclassified].join(", ")} are not classified ` +
+      `as read, write or define — they are being drawn as reads]`);
+  }
   return { nodes, out, in: inc };
 }
 

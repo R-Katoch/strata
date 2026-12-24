@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { assertReadOnly, LIMITS, columnOwners } from "../src/catalog.js";
+import { assertReadOnly, LIMITS, columnOwners , looksProduction } from "../src/catalog.js";
 
 /**
  * The catalog reader connects to live databases, so these are the tests that matter most.
@@ -94,4 +94,17 @@ test("columnOwners maps a column to every table that has it", () => {
   });
   assert.deepEqual([...(owners.get("rider_id") ?? [])], ["riders"]);
   assert.equal((owners.get("id") ?? new Set()).size, 2, "a shared column must stay ambiguous");
+});
+
+test("the production gate matches how environments are really named", () => {
+  // It was an exact match on three words, so a real production datastore labelled prod-eu or
+  // production-replica was read with no gate and no warning.
+  for (const env of ["prod", "production", "PROD", "prod-eu", "production-replica", "prd",
+                     "Live-01", "live", "eu-prod", "prod_1"]) {
+    assert.equal(looksProduction(env), true, `${env} was not treated as production`);
+  }
+  // Eager, but not indiscriminate — these are not production and must not need a flag.
+  for (const env of ["dev", "development", "staging", "stg", "test", "preprod", "sandbox"]) {
+    assert.equal(looksProduction(env), false, `${env} was wrongly treated as production`);
+  }
 });

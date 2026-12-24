@@ -88,11 +88,116 @@ function known(t: string): boolean {
  * at the newline rather than allowed to swallow the file — and it is the reason `'` and `"`
  * literals are not permitted to span lines.
  */
+/** After these, a `/` begins a regular expression rather than a division. */
+const REGEX_MAY_FOLLOW = new Set(
+  ["", "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "~", "^", "<", ">"],
+);
+
 function stringLiterals(src: string): Array<{ text: string; line: number }> {
   const out: Array<{ text: string; line: number }> = [];
   let line = 1;
   const n = src.length;
   let i = 0;
+
+  /**
+   * Walk a template body from `from`, returning the index of its closing backtick.
+   *
+   * The interpolations inside it are REAL CODE, not text: they contain braces, quotes and
+   * further templates. Counting only `${` as an opener and treating every `}` as a closer —
+   * which is what this did — meant the brace ending an ordinary arrow-function body closed
+   * the interpolation early. The scanner then read the next backtick as the end of the outer
+   * template, truncating that fragment and inverting backtick parity for everything after it,
+   * so a later real query in the same file could be swallowed or never seen.
+   */
+  function scanTemplate(from: number): number {
+    let k = from;
+    while (k < n) {
+      const ch = src[k];
+      if (ch === "\\") { k += 2; continue; }
+      if (ch === "\n") { line++; k++; continue; }
+      if (ch === "`") return k;
+      if (ch === "$" && src[k + 1] === "{") { k = scanInterpolation(k + 2); continue; }
+      k++;
+    }
+    return k;
+  }
+
+  /**
+   * Walk the code inside `${ … }`, returning the index just past its closing brace.
+   *
+   * This is a small JavaScript scanner, and it has to be: an interpolation holds comments,
+   * regular expressions and strings, and every one of them can contain a brace or a quote
+   * that means nothing. Getting a regex wrong is not a small error — `${k.replace(/'/g, "''")}`
+   * read naively starts a string at the quote inside the regex and does not find its partner
+   * for 207,000 characters, swallowing the rest of the file as one SQL fragment.
+   */
+  function scanInterpolation(from: number): number {
+    let k = from, braces = 0;
+    // Whether a `/` starts a regex or divides depends on what came before it.
+    let prev = "";
+    while (k < n) {
+      const ch = src[k]!;
+      if (ch === "\n") { line++; k++; continue; }
+      if (ch === " " || ch === "\t" || ch === "\r") { k++; continue; }
+      if (ch === "\\") { k += 2; continue; }
+      if (ch === "/" && src[k + 1] === "/") {
+        while (k < n && src[k] !== "\n") k++;
+        continue;
+      }
+      if (ch === "/" && src[k + 1] === "*") {
+        k += 2;
+        while (k < n && !(src[k] === "*" && src[k + 1] === "/")) { if (src[k] === "\n") line++; k++; }
+        k += 2; prev = "/"; continue;
+      }
+      if (ch === "/" && REGEX_MAY_FOLLOW.has(prev)) { k = scanRegex(k); prev = "/"; continue; }
+      if (ch === "`") { k = scanTemplate(k + 1) + 1; prev = "`"; continue; }
+      if (ch === "'" || ch === '"') { k = scanQuoted(k); prev = ch; continue; }
+      if (ch === "{") { braces++; k++; prev = ch; continue; }
+      if (ch === "}") { if (braces === 0) return k + 1; braces--; k++; prev = ch; continue; }
+      prev = ch; k++;
+    }
+    return k;
+  }
+
+  /** Step over a regular expression literal, character class and all. */
+  function scanRegex(from: number): number {
+    let k = from + 1, inClass = false;
+    while (k < n) {
+      const ch = src[k];
+      if (ch === "\\") { k += 2; continue; }
+      // A regex cannot span a line. If it did, this was division after all — step over the
+      // slash alone rather than guessing further.
+      if (ch === "\n") return from + 1;
+      if (ch === "[") inClass = true;
+      else if (ch === "]") inClass = false;
+      else if (ch === "/" && !inClass) {
+        k++;
+        while (k < n && /[a-z]/i.test(src[k]!)) k++;   // flags
+        return k;
+      }
+      k++;
+    }
+    return from + 1;
+  }
+
+  /**
+   * Step over a quoted string inside interpolated code.
+   *
+   * Unterminated on its line means it was never a string — an apostrophe in a comment, or a
+   * quote inside something this scanner misread. Stepping over the one character mirrors what
+   * the top-level scanner does and keeps the damage to that character.
+   */
+  function scanQuoted(from: number): number {
+    const q = src[from];
+    let k = from + 1;
+    while (k < n) {
+      if (src[k] === "\\") { k += 2; continue; }
+      if (src[k] === "\n") return from + 1;
+      if (src[k] === q) return k + 1;
+      k++;
+    }
+    return from + 1;
+  }
 
   while (i < n) {
     const c = src[i];
@@ -127,39 +232,10 @@ function stringLiterals(src: string): Array<{ text: string; line: number }> {
 
     if (c === "`") {
       const startLine = line;
-      const start = ++i;
-      // `depth` tracks `${ ... }` nesting so an inner template's backticks are consumed by the
-      // recursion rather than ending the outer literal.
-      let depth = 0;
-      while (i < n) {
-        const ch = src[i];
-        if (ch === "\\") { i += 2; continue; }
-        if (ch === "\n") { line++; i++; continue; }
-        if (ch === "$" && src[i + 1] === "{") { depth++; i += 2; continue; }
-        if (depth > 0) {
-          if (ch === "}") depth--;
-          else if (ch === "`") {
-            // A nested template inside the interpolation: consume it whole.
-            let k = i + 1, d2 = 0;
-            while (k < n) {
-              if (src[k] === "\\") { k += 2; continue; }
-              if (src[k] === "\n") line++;
-              if (src[k] === "$" && src[k + 1] === "{") { d2++; k += 2; continue; }
-              if (d2 > 0 && src[k] === "}") d2--;
-              else if (d2 === 0 && src[k] === "`") break;
-              k++;
-            }
-            i = k + 1;
-            continue;
-          }
-          i++;
-          continue;
-        }
-        if (ch === "`") break;
-        i++;
-      }
-      out.push({ text: src.slice(start, i), line: startLine });
-      i++;
+      const start = i + 1;
+      const end = scanTemplate(start);
+      out.push({ text: src.slice(start, end), line: startLine });
+      i = end + 1;
       continue;
     }
 
@@ -475,53 +551,59 @@ const MAX_HITS_PER_STATEMENT = 400;
  */
 export const MAX_SOURCE_BYTES = 1_000_000;
 
-export function extractSql(src: string): Extraction {
-  const hits: Hit[] = [];
-  const unsure: Extraction["unsure"] = [];
-
-  // Every CTE named anywhere in this file, so a `FROM <cte>` in another fragment is not
-  // mistaken for a table.
-  const fileCtes = new Set<string>();
-  for (const frag of sqlFragments(src)) {
-    for (const n of cteNames(frag.text)) fileCtes.add(n);
-    for (const n of derivedAliases(frag.text)) fileCtes.add(n);
-  }
-
-  for (const frag of sqlFragments(src)) {
+/**
+ * Strip from a SQL fragment everything that is not schema, without moving anything.
+ *
+ * Offsets into the cleaned text have to keep pointing at the same character of the original,
+ * because the LINE of each fact is computed from them. Substituting a different number of
+ * characters shifts everything after it, and every column in a sixty-line query ends up
+ * reported at the line the template opened on.
+ */
+function cleanSql(text: string): string {
+  // Filled with `?`, not spaces. A space would let `FROM ${TT.flatTrips} ft` read as
+  // `FROM            ft`, capturing the ALIAS as the table name — a table called `ft` that
+  // exists nowhere. `?` is not an identifier character, so the clause correctly resolves to
+  // no table at all, which is the truth: the table name is chosen at runtime.
+  const blank = (m: string): string => m.replace(/[^\n]/g, "?");
+  return text
     // `${...}` holds JAVASCRIPT, not SQL. Left in, its contents are scanned as column names
     // and every `const`, `await` and `new` in an interpolated expression becomes an
     // unresolvable "column" — 80k false gaps on this estate, which buries the real ones.
     // Replaced rather than deleted, so `WHERE x = ${v}` still reads as a comparison.
-    //
-    // A template whose TABLE name is interpolated is a genuine blind spot and is reported
-    // separately below; this only stops the interpolated expression from being mistaken for
-    // schema.
-    /**
-     * Blank a span without changing its length or its newlines.
-     *
-     * Offsets into the cleaned text have to keep pointing at the same character of the
-     * original, because the LINE of each fact is computed from them. Substituting a different
-     * number of characters shifts everything after it, and every column in a sixty-line query
-     * ends up reported at the line the template opened on.
-     */
-    // Filled with `?`, not spaces. A space would let `FROM ${TT.flatTrips} ft` read as
-     // `FROM            ft`, capturing the ALIAS as the table name — a table called `ft` that
-     // exists nowhere. `?` is not an identifier character, so the clause correctly resolves to
-     // no table at all, which is the truth: the table name is chosen at runtime.
-    const blank = (m: string): string => m.replace(/[^\n]/g, "?");
+    .replace(/\$\{[^}]*\}/g, blank)
+    // A quoted literal INSIDE the SQL is a value, not schema. Without this the format string
+    // in `to_char(t, 'YYYY-MM-DD HH24')` is read as the columns `yyyy`, `mm`, `dd`, `hh24`.
+    .replace(/'(?:[^']|'')*'/g, blank)
+    // `AT TIME ZONE` is an operator spelled as three bare identifiers. Stripped as a PHRASE
+    // rather than by blacklisting the words: `zone` and `time` are perfectly good column
+    // names in a logistics schema, and blacklisting them loses real columns.
+    .replace(/\bat\s+time\s+zone\b/gi, blank)
+    // Bind parameters are not columns either. `:riderId`, `$1`, `@name` are placeholders the
+    // driver fills — reporting them as columns invents fields no table has.
+    .replace(/[:@][A-Za-z_][A-Za-z0-9_]*|\$\d+/g, blank);
+}
 
-    const sql = frag.text
-      .replace(/\$\{[^}]*\}/g, blank)
-      // A quoted literal INSIDE the SQL is a value, not schema. Without this the format string
-      // in `to_char(t, 'YYYY-MM-DD HH24')` is read as the columns `yyyy`, `mm`, `dd`, `hh24`.
-      .replace(/'(?:[^']|'')*'/g, blank)
-      // `AT TIME ZONE` is an operator spelled as three bare identifiers. Stripped as a PHRASE
-      // rather than by blacklisting the words: `zone` and `time` are perfectly good column
-      // names in a logistics schema, and blacklisting them loses real columns.
-      .replace(/\bat\s+time\s+zone\b/gi, blank)
-      // Bind parameters are not columns either. `:riderId`, `$1`, `@name` are placeholders the
-      // driver fills — reporting them as columns invents fields no table has.
-      .replace(/[:@][A-Za-z_][A-Za-z0-9_]*|\$\d+/g, blank);
+export function extractSql(src: string): Extraction {
+  const hits: Hit[] = [];
+  const unsure: Extraction["unsure"] = [];
+
+  // Cleaned ONCE, up front, and reused. The CTE pre-pass below used to read the raw fragment
+  // text, so an ordinary quoted VALUE that happened to read like a CTE — `note = 'label as
+  // (nested value)'` — registered `label` as a common table expression for the whole file,
+  // and every real `FROM label` in it was then dropped with no gap recorded. Reading the
+  // cleaned text means a string literal cannot name a CTE, because it is no longer there.
+  const frags = sqlFragments(src).map((frag) => ({ ...frag, sql: cleanSql(frag.text) }));
+
+  // Every CTE named anywhere in this file, so a `FROM <cte>` in another fragment is not
+  // mistaken for a table.
+  const fileCtes = new Set<string>();
+  for (const frag of frags) {
+    for (const n of cteNames(frag.sql)) fileCtes.add(n);
+    for (const n of derivedAliases(frag.sql)) fileCtes.add(n);
+  }
+
+  for (const frag of frags) {
+    const sql = frag.sql;
     const tables = tablesIn(sql, fileCtes);
     // SQL this extractor cannot be trusted on. Said plainly rather than half-read.
     //

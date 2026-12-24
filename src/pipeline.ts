@@ -41,6 +41,14 @@ export interface Topic {
    */
   transport: "kafka" | "sqs";
   role: StreamRole;
+  /**
+   * The function the produce or consume sits inside, when one encloses it.
+   *
+   * Filled in by the build, not here: this module reads one file at a time and the symbol
+   * layer is what knows where declarations begin and end. Absent for a module-level call,
+   * which is the honest answer rather than a guess at the nearest name.
+   */
+  symbol?: string;
   file: string;
   line: number;
   /** The enclosing function, when one was identified. */

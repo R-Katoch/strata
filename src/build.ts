@@ -314,7 +314,7 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
     const r = resolveEdges(nodes, edges);
     edges = r.edges;
     calls = { resolved: r.resolved, ambiguous: r.ambiguous, external: r.external, crossRepo: r.crossRepo };
-    linkUsages(ix, nodes);
+    linkUsages(ix, nodes, topics);
   }
 
   const { links, unlinked } = wantSymbols
@@ -380,23 +380,38 @@ function resolveWithCatalog(ix: Index, cat: Catalog | null): number {
  * declaration starts and ends, and a SQL fact already knows its line. The innermost enclosing
  * symbol wins, so a query inside a method is attributed to the method and not to its class.
  */
-function linkUsages(ix: Index, nodes: SymbolNode[]): void {
+function enclosing(nodes: SymbolNode[]): (repo: string, ref: string, path: string, line: number) => string | undefined {
   const byFile = new Map<string, SymbolNode[]>();
   for (const n of nodes) {
     const k = `${n.repo}|${n.ref}|${n.path}`;
     const list = byFile.get(k);
     if (list) list.push(n); else byFile.set(k, [n]);
   }
-  for (const u of ix.usages) {
-    const here = byFile.get(`${u.repo}|${u.ref}|${u.evidence.path}`);
-    if (!here) continue;
+  return (repo, ref, path, line) => {
+    const here = byFile.get(`${repo}|${ref}|${path}`);
+    if (!here) return undefined;
     let best: SymbolNode | undefined;
     for (const n of here) {
-      if (u.evidence.line < n.line || u.evidence.line > n.endLine) continue;
+      if (line < n.line || line > n.endLine) continue;
       // Innermost: the shortest range that still contains the line.
       if (!best || (n.endLine - n.line) < (best.endLine - best.line)) best = n;
     }
-    if (best) u.symbol = best.id;
+    return best?.id;
+  };
+}
+
+function linkUsages(ix: Index, nodes: SymbolNode[], topics: Topic[]): void {
+  const owner = enclosing(nodes);
+  for (const u of ix.usages) {
+    const id = owner(u.repo, u.ref, u.evidence.path, u.evidence.line);
+    if (id) u.symbol = id;
+  }
+  // Topics get the same treatment. Without it a queue is something a REPOSITORY produces,
+  // so an asynchronous flow can only ever be traced service-to-service — the producing and
+  // consuming functions are there in the index and were simply not joined up.
+  for (const t of topics) {
+    const id = owner(t.repo, t.ref, t.file, t.line);
+    if (id) t.symbol = id;
   }
 }
 

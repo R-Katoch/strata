@@ -41,6 +41,8 @@ export interface Catalog {
     tables: TableShape[];
     /** Set when the datastore could not be read, with the reason. */
     error?: string;
+    /** Set when the read was cut short but still produced something usable. */
+    partial?: string;
   }>;
 }
 
@@ -97,6 +99,14 @@ export const LIMITS = {
   betweenMs: 250,
   /** Mongo is the one engine that reads documents; this caps how many, hard. */
   mongoSampleMax: 100,
+  /**
+   * How many collections one Mongo datastore may be asked about.
+   *
+   * Without it, a database with hundreds of collections is hundreds of sequential round
+   * trips, each with its own statement timeout — far longer than the whole-datastore ceiling
+   * is meant to allow.
+   */
+  mongoCollectionMax: 400,
 } as const;
 
 /**
@@ -236,7 +246,9 @@ async function readClickHouse(url: string, sql: string, cred?: { user: string; p
  * and discarded. This is the one adapter that touches documents at all, which is why it is
  * limited to a sample and why a production connection should never be configured for it.
  */
-async function readMongo(url: string, sample: number): Promise<TableShape[]> {
+async function readMongo(
+  url: string, sample: number, ctx: ReadContext,
+): Promise<TableShape[]> {
   const { MongoClient } = await optionalDriver("mongodb", () => import("mongodb" as string)) as {
     MongoClient: new (u: string, o?: unknown) => {
       connect(): Promise<void>; close(): Promise<void>;
@@ -257,7 +269,22 @@ async function readMongo(url: string, sample: number): Promise<TableShape[]> {
   try {
     const capped = Math.min(Math.max(1, sample), LIMITS.mongoSampleMax);
     const out: TableShape[] = [];
-    for (const coll of await client.db().collections()) {
+    const all = await client.db().collections();
+    // Hard ceiling, disclosed by the caller. Hundreds of collections is hundreds of sequential
+    // round trips, each with its own statement timeout.
+    const take = all.slice(0, LIMITS.mongoCollectionMax);
+    if (all.length > take.length) {
+      ctx.notes.push(`read ${take.length} of ${all.length} collections (ceiling: ` +
+        `${LIMITS.mongoCollectionMax}); the rest were not inspected`);
+    }
+    for (const coll of take) {
+      // The whole-datastore ceiling used to be a Promise.race, which rejects but cannot stop
+      // what it raced. This loop kept querying the server for as long as it took, after the
+      // build had already declared the datastore timed out and moved to the next one.
+      if (ctx.signal?.aborted) {
+        throw new Error(`timed out after ${LIMITS.totalMs / 1000}s ` +
+          `(stopped after ${out.length} of ${take.length} collections)`);
+      }
       // `maxTimeMS` is the server's own ceiling; a collection that cannot answer in time is
       // skipped rather than allowed to hold the read open.
       const docs = await coll.find({}, {
@@ -303,6 +330,19 @@ export interface CatalogOptions {
   onProgress?: (line: string) => void;
 }
 
+/**
+ * Does this environment label mean production?
+ *
+ * The gate was an exact match on three words, so `prod-eu`, `production-replica`, `prd` and
+ * `live-01` — all ordinary names for a real production datastore — walked straight past it
+ * with no warning. `env` is a free-form string in graph.yml, so nothing upstream constrains
+ * it either. Matched on word parts now, and deliberately eager: a false positive costs one
+ * flag, a false negative points the reader at production without saying so.
+ */
+export function looksProduction(env: string): boolean {
+  return /(^|[^a-z])(prod|production|prd|live|prd?n)([^a-z]|$)/i.test(env.trim());
+}
+
 export async function readCatalog(cfg: GraphConfig, opts: CatalogOptions): Promise<Catalog> {
   const say = opts.onProgress ?? (() => {});
   const cat: Catalog = { version: 1, readAt: new Date().toISOString(), stores: {} };
@@ -311,7 +351,7 @@ export async function readCatalog(cfg: GraphConfig, opts: CatalogOptions): Promi
   for (const ds of cfg.datastores) {
     if (opts.only?.length && !opts.only.includes(ds.name)) continue;
 
-    if (/^(prod|production|live)$/i.test(ds.env) && !opts.allowProd) {
+    if (looksProduction(ds.env) && !opts.allowProd) {
       cat.stores[ds.name] = {
         engine: ds.engine, env: ds.env, tables: [],
         error: "skipped: a production datastore needs --allow-prod. A schema barely differs " +
@@ -337,12 +377,27 @@ export async function readCatalog(cfg: GraphConfig, opts: CatalogOptions): Promi
     try {
       // A ceiling on the whole datastore, in case a server accepts the connection and then
       // never answers — a statement timeout does not cover that.
-      const tables = await Promise.race([
-        readOne(ds, url, opts.env),
-        new Promise<never>((_, rej) =>
-          setTimeout(() => rej(new Error(`timed out after ${LIMITS.totalMs / 1000}s`)), LIMITS.totalMs)),
-      ]);
-      cat.stores[ds.name] = { engine: ds.engine, env: ds.env, tables };
+      const ac = new AbortController();
+      const ctx: ReadContext = { signal: ac.signal, notes: [] };
+      const bell = setTimeout(() => ac.abort(), LIMITS.totalMs);
+      let tables: TableShape[];
+      try {
+        tables = await Promise.race([
+          readOne(ds, url, opts.env, ctx),
+          new Promise<never>((_, rej) =>
+            setTimeout(() => rej(new Error(`timed out after ${LIMITS.totalMs / 1000}s`)), LIMITS.totalMs)),
+        ]);
+      } finally {
+        // Abort either way. Losing the race used to leave the read running against the
+        // server for as long as it liked, with the build already moved on.
+        clearTimeout(bell);
+        ac.abort();
+      }
+      cat.stores[ds.name] = {
+        engine: ds.engine, env: ds.env, tables,
+        ...(ctx.notes.length ? { partial: ctx.notes.join("; ") } : {}),
+      };
+      for (const n of ctx.notes) say(`  ${ds.name}: ${n}`);
       const cols = tables.reduce((n, t) => n + t.columns.length, 0);
       say(`  ${ds.name}: ${tables.length} table(s), ${cols} column(s)`);
     } catch (e) {
@@ -354,15 +409,23 @@ export async function readCatalog(cfg: GraphConfig, opts: CatalogOptions): Promi
   return cat;
 }
 
+/** What a single datastore read is allowed to do, and where it reports what it could not. */
+interface ReadContext {
+  /** Aborted when the whole-datastore ceiling expires, so a loop can actually stop. */
+  signal?: AbortSignal;
+  /** Anything the read had to leave out, surfaced on the store rather than swallowed. */
+  notes: string[];
+}
+
 async function readOne(
-  ds: DatastoreConfig, url: string, env: Record<string, string>,
+  ds: DatastoreConfig, url: string, env: Record<string, string>, ctx: ReadContext,
 ): Promise<TableShape[]> {
   const engine = ds.engine.toLowerCase();
   const cred = ds.userEnv || ds.passwordEnv
     ? { user: (ds.userEnv && env[ds.userEnv]) || "", pass: (ds.passwordEnv && env[ds.passwordEnv]) || "" }
     : undefined;
 
-  if (engine === "mongodb" || engine === "mongo") return readMongo(url, ds.sample ?? 50);
+  if (engine === "mongodb" || engine === "mongo") return readMongo(url, ds.sample ?? 50, ctx);
 
   const sql = CATALOG_SQL[engine];
   if (!sql) throw new Error(`no catalog adapter for engine "${ds.engine}"`);

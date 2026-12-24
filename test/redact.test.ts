@@ -74,3 +74,25 @@ test("redaction is idempotent", () => {
   const once = redact(`postgres://u:topsecret@h/db`);
   assert.equal(redact(once), once);
 });
+
+test("a password-only connection URL is redacted", () => {
+  // Redis, AMQP and Memcached write these as scheme://:password@host. Requiring a non-empty
+  // username let every one of them through in plaintext.
+  for (const url of [
+    "redis://:S3cretPassw0rd@cache.internal:6379/0",
+    "amqp://:guestpass@rabbit:5672",
+    "memcached://:hunter2@mc:11211",
+  ]) {
+    const out = redact(url);
+    assert.ok(!/S3cretPassw0rd|guestpass|hunter2/.test(out), `secret survived: ${out}`);
+    assert.ok(out.includes("«redacted»"));
+    assert.ok(findsSecret(url).length > 0, "the secret was not reported either");
+  }
+});
+
+test("a credential in a URL query string is redacted", () => {
+  const out = redact("https://api.example.com/v1?user=bob&api_key=AKIAnotarealkey99&x=1");
+  assert.ok(!out.includes("AKIAnotarealkey99"), out);
+  // The non-secret parts stay, so the line is still readable as evidence.
+  assert.ok(out.includes("user=bob") && out.includes("x=1"));
+});

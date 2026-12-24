@@ -50,7 +50,7 @@ test("every kind of entity becomes a node", () => {
   for (const id of [
     nodeId.service("api"), nodeId.service("worker"),
     nodeId.table("orders"), nodeId.column("orders", "status"),
-    nodeId.endpoint("GET", "/orders"),
+    nodeId.endpoint("api", "GET", "/orders"),
     nodeId.symbol("api:h.ts:getOrders", "main"),
   ]) {
     assert.ok(v.nodes.has(id), `missing node: ${id}`);
@@ -102,7 +102,7 @@ test("an unresolved call never becomes an edge to nowhere", () => {
 test("a path crosses services and says which way each hop goes", () => {
   const { ix, g } = fixture();
   const v = projectGraph(ix, g);
-  const chain = path(v, nodeId.endpoint("GET", "/orders"), nodeId.symbol("worker:j.ts:markShipped", "main"));
+  const chain = path(v, nodeId.endpoint("api", "GET", "/orders"), nodeId.symbol("worker:j.ts:markShipped", "main"));
   assert.ok(chain, "no path between an endpoint and the worker that writes what it reads");
   assert.ok(chain.some((e) => e.kind === "handles"), "the handler hop is missing");
   assert.ok(chain.some((e) => e.kind === "writes" || e.kind === "reads"), "the data hop is missing");
@@ -122,6 +122,83 @@ test("a path never travels through a hub", () => {
       if (n.kind === "service" && !isDestination) assert.fail(`path routed through the service hub`);
     }
   }
+});
+
+test("a queue hop belongs to the function, so an async flow can be walked", () => {
+  // Attributed to the service, a topic is something a REPOSITORY produces — and a service is
+  // a hub a path may not cross, so the producing and consuming functions stay unconnected
+  // even though the index knows both.
+  const { ix, g } = fixture();
+  // Two functions whose ONLY connection is the queue, so the assertion cannot be satisfied
+  // by some other route the fixture happens to contain.
+  g.nodes.push(
+    { id: "api:p.ts:emit", repo: "api", ref: "main", path: "p.ts", name: "emit", kind: "function", line: 1, endLine: 5, exported: true },
+    { id: "worker:c.ts:onEvent", repo: "worker", ref: "main", path: "c.ts", name: "onEvent", kind: "function", line: 1, endLine: 5, exported: true },
+  );
+  g.topics.push(
+    { repo: "api", ref: "main", topic: "orders.placed", transport: "kafka", role: "produces",
+      file: "p.ts", line: 2, symbol: "api:p.ts:emit" },
+    { repo: "worker", ref: "main", topic: "orders.placed", transport: "kafka", role: "consumes",
+      file: "c.ts", line: 3, symbol: "worker:c.ts:onEvent" },
+  );
+  const v = projectGraph(ix, g);
+  const topic = nodeId.topic("orders.placed");
+  const from = neighbours(v, topic).incoming.map((e) => e.from);
+  assert.ok(from.includes(nodeId.symbol("api:p.ts:emit", "main")),
+    "the producing function was not credited");
+  assert.ok(!from.includes(nodeId.service("api")),
+    "the hop was left on the service as well, duplicating it");
+
+  const chain = path(v, nodeId.symbol("api:p.ts:emit", "main"),
+                        nodeId.symbol("worker:c.ts:onEvent", "main"));
+  assert.ok(chain, "no path across the queue between the two functions");
+  assert.ok(chain.some((e) => e.kind === "produces" || e.kind === "consumes"),
+    "the path avoided the queue it was supposed to cross");
+});
+
+test("a module-level queue call stays on the service rather than guessing a function", () => {
+  const { ix, g } = fixture();
+  g.topics.push({ repo: "worker", ref: "main", topic: "orders.placed", transport: "kafka",
+    role: "consumes", file: "j.ts", line: 1 });
+  const v = projectGraph(ix, g);
+  const from = neighbours(v, nodeId.topic("orders.placed")).incoming.map((e) => e.from);
+  assert.deepEqual(from, [nodeId.service("worker")]);
+});
+
+test("the same route in two services is two nodes", () => {
+  // Keyed on method and path alone they merged: the second service's file and line were
+  // discarded and one node showed as handled by two unrelated functions in two repositories.
+  const { ix, g } = fixture();
+  g.nodes.push({ id: "worker:j.ts:health", repo: "worker", ref: "main", path: "j.ts", name: "health", kind: "function", line: 20, endLine: 24, exported: true });
+  g.endpoints.push(
+    { repo: "api", ref: "main", method: "GET", path: "/health", framework: "hapi", file: "h.ts", line: 30, handler: "api:h.ts:getOrders" },
+    { repo: "worker", ref: "main", method: "GET", path: "/health", framework: "hapi", file: "j.ts", line: 20, handler: "worker:j.ts:health" },
+  );
+  const v = projectGraph(ix, g);
+  const a = nodeId.endpoint("api", "GET", "/health");
+  const b = nodeId.endpoint("worker", "GET", "/health");
+  assert.ok(v.nodes.has(a) && v.nodes.has(b), "the two routes collapsed into one node");
+  assert.equal(v.nodes.get(a)!.file, "h.ts");
+  assert.equal(v.nodes.get(b)!.file, "j.ts");
+  for (const [id, want] of [[a, "getOrders"], [b, "health"]] as const) {
+    const handled = neighbours(v, id).outgoing.filter((e) => e.kind === "handles");
+    assert.equal(handled.length, 1, `${id} is handled by more than its own function`);
+    assert.ok(handled[0]!.to.includes(want));
+  }
+});
+
+test("a table contains each column once, however many facts touch it", () => {
+  const { ix, g } = fixture();
+  for (let i = 0; i < 3; i++) {
+    ix.usages.push({
+      repo: "api", ref: "main", table: "orders", column: "status", kind: "PROJECTS",
+      evidence: { repo: "api", path: "h.ts", line: 40 + i, text: "" },
+    });
+  }
+  const v = projectGraph(ix, g);
+  const held = neighbours(v, nodeId.table("orders")).outgoing.filter((e) => e.kind === "contains");
+  assert.equal(held.length, new Set(held.map((e) => e.to)).size,
+    "a column is listed as contained once per fact instead of once");
 });
 
 test("nodes are findable by the name a person would type", () => {

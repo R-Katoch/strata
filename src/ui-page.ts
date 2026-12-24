@@ -469,7 +469,10 @@ function boot(P) {
     const k = kindOf(i);
     if (k === "service") { svcOf.set(P.L[i], i); continue; }
     const r = repoOf(i);
-    if (r) { let a = byRepo.get(r); if (!a) byRepo.set(r, a = []); a.push(i); }
+    // Endpoints carry a repo but are SERVED, not contained, and that edge survives in the
+    // pack. Bucketing them here too invented a second relationship and listed every route
+    // twice under one service.
+    if (r && k !== "endpoint") { let a = byRepo.get(r); if (!a) byRepo.set(r, a = []); a.push(i); }
     if (k === "column") {
       // Split on the LAST dot: a column name cannot contain one, a schema-qualified table
       // name can. Splitting on the first would file pidge_dwh.trips.id under "pidge_dwh".
@@ -543,7 +546,7 @@ function boot(P) {
       for (const j of own) push(o, j, "contains", "", "out");
     } else if (k === "table") {
       for (const j of (colsOf.get(P.L[i]) || [])) push(o, j, "contains", "", "out");
-    } else {
+    } else if (k !== "endpoint") {
       const svc = svcOf.get(repoOf(i));
       if (svc !== undefined) push(n2, svc, "contains", "", "in");
       if (k === "column") {
@@ -559,6 +562,11 @@ function boot(P) {
   // the arrows point. It refuses to travel THROUGH a hub: a service touches everything in its
   // repository and a table touches all its columns, so allowing a walk to cross one makes any
   // two things two hops apart — true, and useless. A hub may still be an endpoint.
+  //
+  // This MUST stay identical to path() in graph-view.ts. It previously also skipped every
+  // containment edge, which looks like the same rule and is not: it made "how does this service
+  // relate to this function" — a one-hop containment — report NO CONNECTION in the page while
+  // the command line answered it. Two answers to one question is worse than either.
   const HUB = { service: 1, table: 1 };
   function findPath(a, b, maxHops) {
     if (a === b) return [];
@@ -567,7 +575,6 @@ function boot(P) {
       const next = [];
       for (const cur of frontier) {
         for (const e of links(cur)) {
-          if (e.kind === "contains") continue;
           if (seen.has(e.j)) continue;
           if (e.j !== b && HUB[kindOf(e.j)]) continue;
           seen.add(e.j); prev.set(e.j, { from: cur, e: e });

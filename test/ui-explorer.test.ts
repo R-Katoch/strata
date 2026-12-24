@@ -187,6 +187,36 @@ test("a schema-qualified table keeps its columns", async () => {
     "the table lost its column to a first-dot split");
 });
 
+test("the page answers a path question the same way the command line does", async () => {
+  // The page carries its own copy of the traversal. When the copy was stricter, asking how a
+  // service relates to a function it contains gave NO CONNECTION in the page and a one-hop
+  // answer on the command line — two answers to one question.
+  const { ix, g } = fixture();
+  const html = renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g));
+  const dom = stubDom(html);
+  await dom.run();
+
+  const q = dom.ids.get("gq")!;
+  const main = dom.ids.get("expMain")!;
+  const focusOn = async (name: string, kind?: string): Promise<void> => {
+    q.value = name; q.oninput();
+    await new Promise((r) => setTimeout(r, 150));
+    const b = dom.ids.get("hits")!.find((x: any) =>
+      x.tag === "button" && x.textContent.includes(name) && (!kind || x.textContent.includes(kind)))[0];
+    assert.ok(b, `search could not find ${name}`);
+    b.onclick();
+  };
+
+  await focusOn("api", "service");
+  main.find((x: any) => x.tag === "button" && x.textContent.includes("path start"))[0].onclick();
+  await focusOn("getOrders");
+  // Assert on the rendered chain, not on prose: the stub concatenates text without spaces.
+  const steps = main.find((x: any) => x.tag === "ol")[0];
+  assert.ok(steps && steps.children.length >= 1,
+    "the page found no path from a service to a function it contains");
+  assert.ok(steps.textContent.includes("contains"), "the containment hop was not named");
+});
+
 test("a path across services is found and reads as a sentence", async () => {
   const { ix, g } = fixture();
   const html = renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g));

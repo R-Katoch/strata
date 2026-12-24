@@ -168,3 +168,35 @@ test("an ordinary query is nowhere near the cap", () => {
   assert.ok(out.hits.length > 0 && out.hits.length < 400);
   assert.ok(!out.unsure.some((u) => u.why.includes("generated")), "a normal query hit the cap");
 });
+
+test("a brace inside an interpolation does not end the template", () => {
+  // Counting only `${` as an opener and every `}` as a closer meant the brace ending an
+  // arrow-function body closed the interpolation early. The next backtick was then read as
+  // the end of the outer template, inverting backtick parity for the rest of the file — so a
+  // later, perfectly ordinary query could be swallowed or never seen.
+  const src =
+    "const sql = `SELECT * FROM orders WHERE id IN (${ids.map(i => { return i; }).join(',') + `X`})`;\n" +
+    "const other = `SELECT * FROM riders WHERE status = 'active'`;\n";
+  const tables = new Set(extractSql(src).hits.map((h) => h.table));
+  assert.ok(tables.has("orders"), "the interpolated query was lost");
+  assert.ok(tables.has("riders"), "the query AFTER the interpolated one was lost");
+});
+
+test("a quoted value cannot register as a common table expression", () => {
+  // The CTE pre-pass read raw fragment text, so a string that merely looked like `x as (` put
+  // that name on the file-wide CTE list and every real query against that table was dropped —
+  // silently, with no gap recorded.
+  const src =
+    "const sql1 = `SELECT * FROM orders WHERE note = 'label as (nested value)'`;\n" +
+    "const sql2 = `SELECT * FROM label`;\n";
+  const tables = new Set(extractSql(src).hits.map((h) => h.table));
+  assert.ok(tables.has("label"), "a real table was dropped by the CTE heuristic");
+  assert.ok(tables.has("orders"));
+});
+
+test("a real common table expression is still not counted as a table", () => {
+  const src = "const q = `WITH recent AS (SELECT id FROM orders) SELECT id FROM recent`;";
+  const tables = new Set(extractSql(src).hits.map((h) => h.table));
+  assert.ok(tables.has("orders"));
+  assert.ok(!tables.has("recent"), "the CTE was reported as a table");
+});

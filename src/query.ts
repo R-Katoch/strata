@@ -22,8 +22,15 @@ export interface Answer<T> {
   freshness: string[];
   /** Places the index knows it is blind, relevant to this question. */
   blindSpots: string[];
-  /** Set when a cap was applied — a truncated list that does not say so reads as complete. */
-  truncated?: { shown: number; total: number };
+  /**
+   * Set when a cap was applied — a truncated list that does not say so reads as complete.
+   *
+   * `total` is present only when the real total is KNOWN. A traversal that stopped at its cap
+   * never finished counting, and claiming `total === shown` there made the answer print
+   * "0 further sites not shown" directly under a warning that there were more. `more` names
+   * the flag that would raise the cap, because the two commands use different ones.
+   */
+  truncated?: { shown: number; total?: number; more?: string };
 }
 
 /** Where a table or column lives: which repos and refs touch it at all. */
@@ -73,6 +80,21 @@ export interface UseSite {
  * `created_at` has hundreds of sites and an answer nobody can read is not an answer — but the
  * count of what was dropped always comes with it.
  */
+/**
+ * "No site on that branch" and "that branch was never indexed" are different answers, and
+ * only one of them is about the code.
+ *
+ * Filtering by a ref that is not in the index leaves nothing to derive currency or gaps from,
+ * so the answer came back bare — reading as proof the branch does not touch the column, when
+ * the truth is that nobody ever looked. `refDiff` already names this; these two did not.
+ */
+function unindexedRef(ix: Index, ref?: string): string[] {
+  if (!ref) return [];
+  const known = ix.refs.some((r) => r.ref === ref);
+  return known ? [] : [`no branch named "${ref}" is in this index — nothing was searched. ` +
+    `Indexed branches: ${[...new Set(ix.refs.map((r) => r.ref))].sort().join(", ") || "none"}`];
+}
+
 export function whereUsed(
   ix: Index, table: string, column?: string, opts: { ref?: string; limit?: number } = {},
 ): Answer<UseSite[]> {
@@ -89,9 +111,11 @@ export function whereUsed(
   const ans: Answer<UseSite[]> = {
     result,
     freshness: repos.flatMap((r) => refsOf(ix, r).map((ref) => staleness(ix, r, ref))),
-    blindSpots: gapsFor(ix, repos),
+    blindSpots: [...unindexedRef(ix, opts.ref), ...gapsFor(ix, repos)],
   };
-  if (all.length > result.length) ans.truncated = { shown: result.length, total: all.length };
+  if (all.length > result.length) {
+    ans.truncated = { shown: result.length, total: all.length, more: "--limit" };
+  }
   return ans;
 }
 
@@ -127,7 +151,7 @@ export function blastRadius(
   return {
     result,
     freshness: result.flatMap((r) => refsOf(ix, r.repo).map((ref) => staleness(ix, r.repo, ref))),
-    blindSpots: gapsFor(ix, result.map((r) => r.repo)),
+    blindSpots: [...unindexedRef(ix, opts.ref), ...gapsFor(ix, result.map((r) => r.repo))],
   };
 }
 
@@ -305,7 +329,8 @@ export function callers(
     result, freshness: [`symbol layer built ${g.builtAt}`], blindSpots,
   };
   if (hitCap) {
-    answer.truncated = { shown: result.length, total: result.length };
+    // No `total`: the traversal stopped early, so the real number was never counted.
+    answer.truncated = { shown: result.length, more: "--cap" };
     blindSpots.unshift(
       `the search stopped at ${cap} callers before reaching depth ${maxDepth} — there are MORE ` +
       `than this, so treat the list as a sample and narrow the question`);

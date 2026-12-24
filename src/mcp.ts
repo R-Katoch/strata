@@ -222,8 +222,11 @@ const TOOLS = [
 function footer<T>(a: Answer<T>): string {
   const out: string[] = [];
   if (a.truncated) {
-    out.push(`\n[${a.truncated.total - a.truncated.shown} further site(s) not shown, of ${a.truncated.total}. ` +
-      `Raise "limit" to see them.]`);
+    const t = a.truncated;
+    out.push(t.total !== undefined
+      ? `\n[${t.total - t.shown} further site(s) not shown, of ${t.total}. Raise "limit" to see them.]`
+      : `\n[The search stopped at ${t.shown}. How many more there are was never counted, so treat ` +
+        `this as a sample${t.more ? ` — raise "${t.more.replace(/^--/, "")}" to go further` : ""}.]`);
   }
   if (a.blindSpots.length) {
     out.push(`\n[The index could NOT read these, so the answer above may be incomplete:`);

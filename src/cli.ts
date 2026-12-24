@@ -78,14 +78,52 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     --json            machine-readable output
 `;
 
+/**
+ * A flag given without a value takes the NEXT FLAG'S NAME as its value otherwise.
+ *
+ * `strata callers foo --depth --ref dev_v1` read `depth` as the string "--ref", which became
+ * NaN, which disabled the traversal and answered "nothing calls it" — a confident, wrong
+ * answer from a typo. A value that starts with `--` is a missing value, and that is a usage
+ * error rather than something to guess at.
+ */
+class UsageError extends Error {}
+
 function arg(argv: string[], name: string): string | undefined {
   const i = argv.indexOf(`--${name}`);
-  return i >= 0 ? argv[i + 1] : undefined;
+  if (i < 0) return undefined;
+  const v = argv[i + 1];
+  if (v === undefined || v.startsWith("--")) {
+    throw new UsageError(`--${name} needs a value`);
+  }
+  return v;
 }
 function args(argv: string[], name: string): string[] {
   const out: string[] = [];
-  for (let i = 0; i < argv.length; i++) if (argv[i] === `--${name}` && argv[i + 1]) out.push(argv[i + 1]!);
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] !== `--${name}`) continue;
+    const v = argv[i + 1];
+    if (v === undefined || v.startsWith("--")) {
+      throw new UsageError(`--${name} needs a value`);
+    }
+    out.push(v);
+  }
   return out;
+}
+/**
+ * A numeric flag, refused rather than coerced.
+ *
+ * `Number("all")` is NaN, and every comparison against NaN is false — so a NaN depth silently
+ * skipped the whole traversal and a NaN cap silently removed the safety valve. Neither failed
+ * loudly; both produced an empty answer that read as a finding.
+ */
+function num(argv: string[], name: string): number | undefined {
+  const raw = arg(argv, name);
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new UsageError(`--${name} must be a number, not "${raw}"`);
+  }
+  return n;
 }
 function flag(argv: string[], name: string): boolean {
   return argv.includes(`--${name}`);
@@ -142,7 +180,13 @@ function split(spec: string): { table: string; column?: string } {
 function show<T>(a: Answer<T>, lines: string[], json: boolean): void {
   if (json) { console.log(JSON.stringify(a, null, 2)); return; }
   for (const l of lines) console.log(l);
-  if (a.truncated) console.log(`\n  … ${a.truncated.total - a.truncated.shown} more not shown (of ${a.truncated.total})`);
+  if (a.truncated) {
+    const t = a.truncated;
+    console.log(t.total !== undefined
+      ? `\n  … ${t.total - t.shown} more not shown (of ${t.total})`
+      : `\n  … the search stopped at ${t.shown}; how many more there are was never counted` +
+        `${t.more ? ` — raise ${t.more} to go further` : ""}`);
+  }
   if (a.blindSpots.length) {
     console.log(`\n  not visible to the index:`);
     for (const b of a.blindSpots) console.log(`    · ${b}`);
@@ -232,8 +276,8 @@ async function main(): Promise<number> {
       ...(arg(argv, "organisation") ? { organisation: arg(argv, "organisation")! } : {}),
       ...(arg(argv, "base-url") ? { baseUrl: arg(argv, "base-url")! } : {}),
       ...(args(argv, "select").length ? { select: args(argv, "select") } : {}),
-      ...(arg(argv, "since-months") ? { sinceMonths: Number(arg(argv, "since-months")) } : {}),
-      ...(arg(argv, "max-refs") ? { maxRefs: Number(arg(argv, "max-refs")) } : {}),
+      ...(num(argv, "since-months") !== undefined ? { sinceMonths: num(argv, "since-months")! } : {}),
+      ...(num(argv, "max-refs") !== undefined ? { maxRefs: num(argv, "max-refs")! } : {}),
       ...(arg(argv, "production") ? { production: arg(argv, "production")! } : {}),
       ...(arg(argv, "integration") ? { integration: arg(argv, "integration")! } : {}),
       all: flag(argv, "all"),
@@ -398,7 +442,7 @@ async function main(): Promise<number> {
   }
 
   if (cmd === "find" || cmd === "node" || cmd === "path") {
-    const limit = Number(arg(argv, "limit") ?? 20);
+    const limit = num(argv, "limit") ?? 20;
     const ix = loadIndex(cfg);
     const view = projectGraph(ix, loadGraph(cfg));
 
@@ -451,7 +495,7 @@ async function main(): Promise<number> {
     if (!a || !b) { console.error("usage: strata path <from> <to>"); return 2; }
     const fromId = resolveNode(view, a), toId = resolveNode(view, b);
     if (!fromId || !toId) return 2;
-    const chain = graphPath(view, fromId, toId, Number(arg(argv, "hops") ?? 6), flag(argv, "through-services"));
+    const chain = graphPath(view, fromId, toId, num(argv, "hops") ?? 6, flag(argv, "through-services"));
     if (json) { console.log(JSON.stringify(chain, null, 2)); return 0; }
     if (!chain) {
       console.log(`no path of ${arg(argv, "hops") ?? 6} hops or fewer connects them.`);
@@ -613,7 +657,7 @@ async function main(): Promise<number> {
     const shared = rows.filter((r) => r.alsoTouchedBy.length);
     console.log(`\n${rows.length} change(s) to data dependencies, ` +
       `${shared.length} on columns other services already use:\n`);
-    for (const r of rows.slice(0, Number(arg(argv, "limit") ?? 40))) {
+    for (const r of rows.slice(0, num(argv, "limit") ?? 40)) {
       console.log(`  ${r.change === "added" ? "+" : "-"} ${r.kind.padEnd(8)} ${r.table}.${r.column}`);
       console.log(`      ${r.sites.join("  ")}`);
       if (r.alsoTouchedBy.length) {
@@ -642,7 +686,7 @@ async function main(): Promise<number> {
   // --------------------------------------------------------------- questions
   const ix = indexFor(cfg, arg(argv, "ticket"), json);
   const ref = arg(argv, "ref");
-  const limit = Number(arg(argv, "limit") ?? 40);
+  const limit = num(argv, "limit") ?? 40;
 
   if (cmd === "exists-on") {
     const subject = requireArg(argv, "exists-on", "table[.column]");
@@ -717,8 +761,8 @@ async function main(): Promise<number> {
     if (cmd === "callers") {
       if (!requireArg(argv, "callers", "symbol")) return 2;
       const a = callers(g, argv[1]!, {
-        ...(ref ? { ref } : {}), maxDepth: Number(arg(argv, "depth") ?? 2),
-        ...(arg(argv, "cap") ? { cap: Number(arg(argv, "cap")) } : {}),
+        ...(ref ? { ref } : {}), maxDepth: num(argv, "depth") ?? 2,
+        ...(num(argv, "cap") !== undefined ? { cap: num(argv, "cap")! } : {}),
       });
       show(a, a.result.length
         ? [`${a.result.length} caller(s) of ${argv[1]}:`,
@@ -897,6 +941,11 @@ async function main(): Promise<number> {
  */
 function report(err: unknown): void {
   const e = err as Error;
+  // A mistyped flag is the user's to fix in one second; it gets the message and nothing else.
+  if (e instanceof UsageError) {
+    console.error(`${e.message}\n\nRun \`strata\` with no arguments for the full usage.`);
+    return;
+  }
   const programmingError = e instanceof TypeError || e instanceof RangeError ||
     e instanceof ReferenceError || e instanceof SyntaxError || !(err instanceof Error);
 

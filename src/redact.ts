@@ -31,9 +31,21 @@ interface Rule {
 const RULES: Rule[] = [
   {
     // `postgres://user:password@host/db` — the credentials go, the shape stays readable.
+    //
+    // The username is allowed to be EMPTY. Redis, AMQP and Memcached conventionally write a
+    // password-only URL as `redis://:secret@host`, which is exactly the shape this rule
+    // exists to catch; requiring a non-empty username let every one of them through in
+    // plaintext, into an index whose whole point is that it can be shared.
     what: "connection string",
-    re: /\b([a-z][a-z0-9+.-]*):\/\/([^\s/:@"'`]+):([^\s/@"'`]+)@/gi,
+    re: /\b([a-z][a-z0-9+.-]*):\/\/([^\s/:@"'`]*):([^\s/@"'`]+)@/gi,
     replace: (m) => `${m[1]}://${m[2]}:${MASK}@`,
+  },
+  {
+    // `?password=hunter2` / `&api_key=...` — a credential in a query string is still a
+    // credential, and connection URLs carry them routinely (sslpassword, authToken).
+    what: "credential in a URL query",
+    re: /([?&](?:password|passwd|pwd|secret|api_?key|access_?token|auth_?token|token|sslpassword)=)([^&\s"'`]+)/gi,
+    replace: (m) => `${m[1]}${MASK}`,
   },
   {
     // Recognised token formats. Each prefix is issued by one provider and means one thing.
