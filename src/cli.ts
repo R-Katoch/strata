@@ -1286,7 +1286,26 @@ process.on("uncaughtException", (err) => {
   process.exit(1);
 });
 
-main().then((c) => process.exit(c)).catch((err) => {
+/**
+ * Exit only once stdout has actually been written.
+ *
+ * `process.exit` discards whatever is still queued, and a pipe is written asynchronously —
+ * so `strata pipeline --json | jq` was being cut off at exactly 64kB, the pipe buffer, and
+ * the JSON it produced was invalid without a word of warning. Anything consuming strata from
+ * a script hit this and could not have known why.
+ */
+async function exitWhenFlushed(code: number): Promise<never> {
+  for (const stream of [process.stdout, process.stderr]) {
+    if (stream.writableLength === 0) continue;
+    await new Promise<void>((done) => {
+      // `drain` fires when the buffer empties; the write callback covers an already-empty one.
+      stream.write("", () => done());
+    });
+  }
+  process.exit(code);
+}
+
+main().then(exitWhenFlushed).catch((err) => {
   report(err);
-  process.exit(1);
+  void exitWhenFlushed(1);
 });

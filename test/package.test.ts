@@ -169,3 +169,38 @@ test("no MCP answer cuts a list short without saying so", () => {
   assert.deepEqual(undisclosed, [],
     `an MCP list is cut short with no disclosure:\n  ${undisclosed.join("\n  ")}`);
 });
+
+test("the CLI flushes stdout before exiting", async () => {
+  // `process.exit` discards queued stdout, and a pipe is written asynchronously, so every
+  // answer larger than the 64kB pipe buffer arrived as invalid JSON with no warning. This
+  // runs the real binary and pipes it, which is the only way the bug reproduces: writing to
+  // a terminal is synchronous and hides it entirely.
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const { mkdtempSync, writeFileSync, mkdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const run = promisify(execFile);
+
+  const dir = mkdtempSync(join(tmpdir(), "strata-flush-"));
+  mkdirSync(join(dir, ".strata"), { recursive: true });
+  writeFileSync(join(dir, "graph.yml"), `organisation: Flush\nout: .strata\nrefs: [main]\nrepos: []\n`);
+  // One index far larger than a pipe buffer, written directly: the question under test is
+  // whether the CLI can hand it over intact, not whether it can build it.
+  writeFileSync(join(dir, ".strata", "index.json"), JSON.stringify({
+    version: 3, organisation: "Flush", builtAt: new Date(0).toISOString(),
+    refs: [], missing: [], empty: [], gaps: [],
+    usages: Array.from({ length: 4000 }, (_, i) => ({
+      repo: "r", ref: "main", table: "orders", column: `c${i}`, kind: "READS",
+      evidence: { repo: "r", path: `src/file${i}.ts`, line: i + 1, text: `SELECT c${i} FROM orders` },
+    })),
+  }));
+
+  const cli = new URL("../dist/cli.js", import.meta.url).pathname;
+  const { stdout } = await run(process.execPath,
+    [cli, "where-used", "orders", "--json", "--limit", "4000", "--config", join(dir, "graph.yml")],
+    { maxBuffer: 1 << 26 });
+  assert.ok(stdout.length > 70_000, `only ${stdout.length} bytes came back — too small to prove anything`);
+  const parsed: unknown = JSON.parse(stdout);
+  assert.ok(parsed, "the answer did not survive the pipe as valid JSON");
+});

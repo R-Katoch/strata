@@ -200,6 +200,10 @@ function pythonPipeline(
     const t = raw.trim();
     const quoted = /^["']([^"']+)["']$/.exec(t);
     if (quoted?.[1]) return quoted[1];
+    // `os.environ["ORDER_TOPIC"]` and `os.getenv("ORDER_TOPIC")` with no fallback name the
+    // variable and nothing else. That name is what the deployment resolves.
+    const env = /os\.(?:environ\[|getenv\s*\()\s*["']([A-Z][A-Z0-9_]{2,})["']/.exec(t);
+    if (env?.[1]) return env[1];
     return vars.get(t) ?? "";
   };
 
@@ -210,7 +214,7 @@ function pythonPipeline(
     const cons = /\bKafkaConsumer\s*\(\s*([^,)]+)/.exec(line) ?? /\.subscribe\s*\(\s*\[?\s*([^,\])]+)/.exec(line);
     if (cons?.[1]) {
       const topic = resolve(cons[1]);
-      if (topic && !/^[A-Z_]+$/.test(topic)) {
+      if (topic) {
         const decoded = decodeCdcTopic(topic, cdcTemplate);
         topics.push({ repo, ref, topic, transport: "kafka", role: "consumes", file, line: ln, ...(decoded ? { source: decoded } : {}) });
       }
@@ -220,7 +224,7 @@ function pythonPipeline(
     const prod = /\bproducer\.send\s*\(\s*([^,)]+)/i.exec(line);
     if (prod?.[1]) {
       const topic = resolve(prod[1]);
-      if (topic && !/^[A-Z_]+$/.test(topic)) {
+      if (topic) {
         const decoded = decodeCdcTopic(topic, cdcTemplate);
         topics.push({ repo, ref, topic, transport: "kafka", role: "produces", file, line: ln, ...(decoded ? { source: decoded } : {}) });
       }
@@ -294,7 +298,18 @@ function tsPipeline(
     if (!n) return "";
     if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) return n.text;
     if (ts.isIdentifier(n)) return consts.get(n.text) ?? "";
-    if (ts.isPropertyAccessExpression(n)) return consts.get(n.name.text) ?? "";
+    if (ts.isPropertyAccessExpression(n)) {
+      // `process.env.ORDER_TOPIC` is the commonest way a topic is named in this estate, and
+      // returning "" for it dropped the reference entirely. The VARIABLE NAME is a real
+      // identity: the deployment layer resolves it to the topic, per environment.
+      const env = /(?:^|\.)process\.env\.([A-Z][A-Z0-9_]{2,})$/.exec(n.getText(sf));
+      if (env?.[1]) return env[1];
+      return consts.get(n.name.text) ?? "";
+    }
+    if (ts.isElementAccessExpression(n)) {
+      const env = /process\.env\[['"`]([A-Z][A-Z0-9_]{2,})['"`]\]/.exec(n.getText(sf));
+      if (env?.[1]) return env[1];
+    }
     return "";
   };
 
