@@ -1034,7 +1034,17 @@ async function main(): Promise<number> {
     }
 
     if (!requireArg(argv, "endpoint", "path")) return 2;
-    const a = endpointCallers(g, argv[1]!, { ...(arg(argv, "method") ? { method: arg(argv, "method")! } : {}) });
+    /**
+     * `strata endpoint "POST /v1/thing"` is how this tool PRINTS a route, so it has to be a
+     * way to ask about one. Read as a path it became "/POST /v1/thing", which matched
+     * nothing and reported the estate serves no such route — a wrong answer to a reasonable
+     * question.
+     */
+    const subject = argv[1]!;
+    const verb = /^([A-Za-z]+)\s+(\/.*)$/.exec(subject.trim());
+    const path = verb ? verb[2]! : subject;
+    const method = arg(argv, "method") ?? (verb ? verb[1]!.toUpperCase() : undefined);
+    const a = endpointCallers(g, path, { ...(method ? { method } : {}) });
     show(a, [
       ...(a.result.endpoint.length
         ? [`served by:`, ...a.result.endpoint.map((e) =>
