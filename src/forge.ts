@@ -198,11 +198,20 @@ export async function listLocalRepos(dir: string): Promise<RemoteRepo[]> {
     if (!entry.isDirectory()) continue;
     const path = join(root, entry.name);
     if (!existsSync(join(path, ".git"))) continue;
-    const newest = await git(path, [
+    const newestIn = async (where: string): Promise<string> => git(path, [
       "for-each-ref", "--sort=-committerdate", "--count=1",
-      "--format=%(committerdate:iso-strict)%09%(refname:short)", "refs/remotes/origin",
+      "--format=%(committerdate:iso-strict)%09%(refname:short)", where,
     ]);
-    const head = await git(path, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
+    // Remote-tracking refs first, because on a clone they are the truth about the project.
+    // Falling back to local heads matters: a repository created in place has no `origin` at
+    // all, and reading only refs/remotes/origin reported it as having no branches — which is
+    // how a perfectly good local estate came out as "no readable ref — skipped".
+    let newest = await newestIn("refs/remotes/origin");
+    let local = false;
+    if (!newest) { newest = await newestIn("refs/heads"); local = Boolean(newest); }
+    const head = local
+      ? await git(path, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+      : await git(path, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
     out.push({
       name: entry.name,
       updatedAt: newest.split("\t")[0] ?? "",

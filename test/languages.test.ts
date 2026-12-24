@@ -85,7 +85,10 @@ test("every question-shaped command is reachable from a skill", () => {
   const cli = readFileSync(join(dir, "cli.ts"), "utf8");
   const emit = readFileSync(join(dir, "emit.ts"), "utf8");
 
-  const housekeeping = new Set(["init", "build", "mcp", "skills", "check", "catalog", "tickets", "ticket"]);
+  // `demo` is housekeeping by this test's own rule: a person runs it once to satisfy
+  // themselves the install works, and an agent mid-task has no use for a sample estate.
+  const housekeeping = new Set(["init", "build", "mcp", "skills", "check", "catalog",
+    "tickets", "ticket", "demo"]);
   const commands = [...new Set(
     [...cli.matchAll(/^\s+strata ([a-z-]+)/gm)].map((m) => m[1]!),
   )].filter((c) => !housekeeping.has(c));
