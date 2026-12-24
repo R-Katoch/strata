@@ -134,7 +134,9 @@ const BUILTIN_METHODS = new Set([
  */
 export function callbackName(receiver: string, firstArg: string, line: number): string {
   const path = firstArg.replace(/^['"`]|['"`]$/g, "");
-  if (/^\/[^\s]*$/.test(path) && receiver) return `${receiver.toUpperCase()} ${path}`;
+  // " handler" so it is not word-for-word the endpoint's own label: "POST /v1/holds handled
+  // by POST /v1/holds" reads as a bug even when it is right.
+  if (/^\/[^\s]*$/.test(path) && receiver) return `${receiver.toUpperCase()} ${path} handler`;
   return `${receiver || "callback"}@${line}`;
 }
 

@@ -233,7 +233,7 @@ test("an inline route handler is a symbol, and the route points at it", () => {
   const { endpoints } = extractApi("svc", "main", "server.js", src);
   const { nodes, edges } = extractSymbols("svc", "main", "", "server.js", src);
 
-  const handler = nodes.find((n) => n.name === "POST /v1/holds");
+  const handler = nodes.find((n) => n.name === "POST /v1/holds handler");
   assert.ok(handler, `the inline handler was not recorded: ${nodes.map((n) => n.name).join(", ")}`);
   assert.equal(endpoints[0]!.handler, handler.id, "the route does not point at its handler");
   assert.ok(edges.some((e) => e.kind === "calls" && e.from === handler.id && e.raw === "createHold"),
