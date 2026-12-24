@@ -473,23 +473,31 @@ export function linkCalls(
     }
 
     /**
-     * One repository is not yet one answer.
+     * One repository is not yet one answer — but "two places" has to be judged WITHIN a
+     * branch, not across them.
      *
-     * The same repo is indexed on several branches here, so a route declared in two different
-     * PLACES within it — moved between files, or declared twice — left several candidates
-     * with `repos.length === 1`. Nothing checked that, and `pool[0]` then picked whichever
-     * happened to be first: the same index built twice could link to different lines, both
-     * reported with full confidence.
+     * A route declared twice in one branch is real ambiguity: nothing says which, and
+     * `pool[0]` used to pick whichever came first, so the same index built twice could link
+     * to different lines with full confidence either way.
      *
-     * Several candidates at the SAME file and line are one route seen on several branches,
-     * which is not ambiguity. Several PLACES is, and is refused.
+     * The same route on master and dev_v16 is NOT that, even though its line number differs —
+     * a single edit above it shifts the declaration by a line. Comparing file:line across
+     * refs made every such route look doubly declared and refused 25 real links on this
+     * estate, including ones the service map is built from.
      */
-    const places = [...new Set(pool.map((e) => `${e.file}:${e.line}`))].sort();
-    if (places.length > 1) {
+    const perRef = new Map<string, Set<string>>();
+    for (const e of pool) {
+      const at = perRef.get(e.ref) ?? new Set<string>();
+      at.add(`${e.file}:${e.line}`);
+      perRef.set(e.ref, at);
+    }
+    const doubled = [...perRef.entries()].find(([, at]) => at.size > 1);
+    if (doubled) {
+      const [branch, at] = doubled;
       unlinked.push({
         call,
-        why: `${call.method} ${call.path} is declared in ${places.length} places in ` +
-             `${repos[0]} (${places.join(", ")}) and nothing in the call says which — ` +
+        why: `${call.method} ${call.path} is declared in ${at.size} places in ${repos[0]} ` +
+             `on ${branch} (${[...at].sort().join(", ")}) and nothing in the call says which — ` +
              `no link recorded rather than a guess`,
       });
       continue;

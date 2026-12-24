@@ -169,13 +169,12 @@ test("an empty table lookup points at the layer that does have the name", async 
   assert.deepEqual(didYouMean(g, "completely_unrelated_name"), []);
 });
 
-test("a route declared in two places is refused, not picked by array order", () => {
+test("a route declared twice on ONE branch is refused, not picked by array order", () => {
   // The ambiguity check looked only at how many REPOS served the route. Two declarations in
-  // one repo left repos.length === 1, and pool[0] then picked whichever came first — so the
-  // same index built twice could link to different lines, each reported with full confidence.
+  // one repo left repos.length === 1, and pool[0] then picked whichever came first.
   const endpoints: Endpoint[] = [
     { repo: "svc", ref: "master", method: "GET", path: "/v1/thing", framework: "hapi", file: "a.js", line: 10 },
-    { repo: "svc", ref: "dev_v3", method: "GET", path: "/v1/thing", framework: "hapi", file: "b.js", line: 55 },
+    { repo: "svc", ref: "master", method: "GET", path: "/v1/thing", framework: "hapi", file: "b.js", line: 55 },
   ];
   const calls: Outbound[] = [
     { repo: "caller", ref: "master", method: "GET", path: "/v1/thing", file: "c.js", line: 2 },
@@ -185,18 +184,22 @@ test("a route declared in two places is refused, not picked by array order", () 
   assert.match(unlinked[0]!.why, /declared in 2 places/);
 });
 
-test("the same route on two branches is one route, and links deterministically", () => {
+test("the same route on two branches is one route, even at different lines", () => {
+  // Judging "two places" across branches made every route that had shifted by a single line
+  // look doubly declared. That refused 25 real links on the live estate, including ones the
+  // service map is built from.
   const endpoints: Endpoint[] = [
-    { repo: "svc", ref: "dev_v3", method: "GET", path: "/v1/thing", framework: "hapi", file: "a.js", line: 10 },
-    { repo: "svc", ref: "master", method: "GET", path: "/v1/thing", framework: "hapi", file: "a.js", line: 10 },
+    { repo: "svc", ref: "dev_v3", method: "POST", path: "/v1/thing", framework: "hapi", file: "a.js", line: 303 },
+    { repo: "svc", ref: "master", method: "POST", path: "/v1/thing", framework: "hapi", file: "a.js", line: 302 },
   ];
   const calls: Outbound[] = [
-    { repo: "caller", ref: "master", method: "GET", path: "/v1/thing", file: "c.js", line: 2 },
+    { repo: "caller", ref: "master", method: "POST", path: "/v1/thing", file: "c.js", line: 2 },
   ];
   const { links } = linkCalls(endpoints, calls, {});
-  assert.equal(links.length, 1);
+  assert.equal(links.length, 1, "a real link was refused as ambiguous");
   // The caller's own branch wins, so a cross-branch answer is not invented.
   assert.equal(links[0]!.to.ref, "master");
+  assert.equal(links[0]!.to.line, 302);
 });
 
 test("an object that is not an HTTP route is not published as one", () => {
