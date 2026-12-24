@@ -20,6 +20,7 @@ import { projectGraph, neighbours, path as graphPath, findNodes, nodeId } from "
 import { renderPage } from "./ui-page.js";
 import { packExplorer } from "./explorer.js";
 import { writeSampleOrg, removeSampleOrg } from "./demo.js";
+import { languageOf } from "./languages.js";
 import { readDispatch, dispatchFile, loadDispatch, type DispatchEdge as DispatchRow } from "./dispatch.js";
 import { readCatalog, saveCatalog, loadCatalog, envFor, envFile, LIMITS } from "./catalog.js";
 import { endpoints, serviceGraph, endpointCallers, didYouMean, lineage, pipelineSummary, streamGraph, branches } from "./query-api.js";
@@ -395,6 +396,23 @@ async function main(): Promise<number> {
             `${u.symbol ? `  in ${u.symbol.slice(u.symbol.lastIndexOf(":") + 1)}` : ""}`)],
       ["Which service calls which, over HTTP?",
         serviceGraph(g2).result.map((e) => `  ${e.from} → ${e.to}   ${e.routes.length} route(s)`)],
+      ["Which languages did it read, and what did each contribute?",
+        (() => {
+          // Grouped by LANGUAGE, not by extension: .ts and .js are one language, and
+          // listing it twice reads as a bug in the thing that is meant to be authoritative.
+          const by = new Map<string, { files: Set<string>; facts: number }>();
+          for (const u of ix2.usages) {
+            const ext = u.evidence.path.slice(u.evidence.path.lastIndexOf("."));
+            const name = languageOf(`x${ext}`)?.name ?? ext;
+            const e = by.get(name) ?? { files: new Set<string>(), facts: 0 };
+            e.files.add(u.evidence.path); e.facts++;
+            by.set(name, e);
+          }
+          return [...by.entries()]
+            .sort((a, b) => b[1].facts - a[1].facts)
+            .map(([name, e]) =>
+              `  ${name.padEnd(22)} ${String(e.facts).padStart(3)} fact(s) in ${e.files.size} file(s)`);
+        })()],
     ];
     for (const [question, lines] of tour) {
       console.log(question);
@@ -416,6 +434,14 @@ async function main(): Promise<number> {
     if (!ix2.usages.some((u) => u.evidence.path.endsWith(".sql"))) {
       failures.push("the .sql report file contributed nothing");
     }
+    // A second and third language, read without a compiler. An organisation whose code is
+    // not TypeScript needs to see that before it trusts any of this.
+    for (const [lang, table, ext] of [["Java", "payouts", ".java"], ["Go", "ledger_entries", ".go"]]) {
+      const hit = ix2.usages.some((u) => u.table === table && u.evidence.path.endsWith(ext!));
+      if (!hit) failures.push(`${lang} was not read — ${table} should be touched from a ${ext} file`);
+      const named = ix2.usages.some((u) => u.table === table && u.symbol);
+      if (hit && !named) failures.push(`${lang} facts were not attributed to the method that holds them`);
+    }
     if (failures.length) {
       console.log(`This install is NOT working correctly:`);
       for (const f of failures) console.log(`  · ${f}`);
@@ -425,7 +451,8 @@ async function main(): Promise<number> {
     const page = resolve(root, ".strata", "graph.html");
     mkdirSync(dirname(page), { recursive: true });
     writeFileSync(page, renderPage(buildUiData(ix2, g2, strataVersion()), packExplorer(ix2, g2)));
-    console.log(`Every layer answered. SQL, an ORM, a .sql file and a call between services.\n`);
+    console.log(`Every layer answered: SQL, an ORM, a .sql file, a call between services, ` +
+      `and three languages — one of them read without a compiler.\n`);
     console.log(`Open the graph:   ${page}`);
     console.log(`Ask it yourself:  strata blast stock --config ${cfgPath}`);
     console.log(`Point it at YOUR code:\n    cd <your repos> && strata init\n`);

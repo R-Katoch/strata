@@ -182,6 +182,63 @@ module.exports = { publish };
     { path: "package.json", body: `{ "name": "inventory-svc", "version": "1.0.0" }\n` },
   ],
 
+
+  "settlement": [
+    {
+      path: "src/main/java/com/sample/SettlementRepository.java",
+      body: `package com.sample;
+
+import java.util.List;
+
+/** Java, read without a compiler: the declarations, and the data each one touches. */
+@Repository
+public class SettlementRepository {
+    private final JdbcTemplate jdbc;
+
+    public List<Payout> dueToday(int supplierId) {
+        return jdbc.query(
+            "SELECT p.id, p.amount, p.status FROM payouts p WHERE p.supplier_id = ? AND p.status = 1",
+            new PayoutMapper());
+    }
+
+    public void markPaid(long payoutId) {
+        jdbc.update("UPDATE payouts SET status = 2, paid_at = now() WHERE id = ?", payoutId);
+    }
+}
+`,
+    },
+    { path: "pom.xml", body: `<project><artifactId>settlement</artifactId></project>
+` },
+  ],
+
+  "ledger": [
+    {
+      path: "store.go",
+      body: `package ledger
+
+// Go keeps the receiver, so a method is searchable as LedgerStore.Record, not as Record.
+type LedgerStore struct {
+	db *sql.DB
+}
+
+func (s *LedgerStore) EntriesFor(payoutID int64) ([]Entry, error) {
+	return s.db.Query(
+		"SELECT id, payout_id, amount, kind FROM ledger_entries WHERE payout_id = $1", payoutID)
+}
+
+func (s *LedgerStore) Record(payoutID int64, amount int) error {
+	_, err := s.db.Exec(
+		"INSERT INTO ledger_entries (payout_id, amount, kind) VALUES ($1, $2, 3)", payoutID, amount)
+	return err
+}
+`,
+    },
+    { path: "go.mod", body: `module example.com/ledger
+
+go 1.22
+` },
+  ],
+
   "replenishment": [
     {
       path: "src/stock.model.ts",

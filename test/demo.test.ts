@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { writeSampleOrg, removeSampleOrg } from "../src/demo.js";
 import { extractSql } from "../src/extract.js";
 import { extractOrm } from "../src/orm.js";
+import { extractSymbols } from "../src/symbols.js";
 
 /**
  * The sample estate exists so somebody can verify an install without their own repositories.
@@ -18,7 +19,8 @@ test("the sample estate is real git repositories", () => {
   const root = mkdtempSync(join(tmpdir(), "strata-demo-test-"));
   try {
     const made = writeSampleOrg(root);
-    assert.equal(made.length, 3);
+    // Five services, in three languages: the estate has to show that it reads more than one.
+    assert.equal(made.length, 5);
     for (const dir of made) {
       assert.ok(existsSync(join(dir, ".git")), `${dir} is not a git repository`);
       const log = execFileSync("git", ["-C", dir, "log", "--oneline"]).toString();
@@ -59,5 +61,20 @@ test("the sample estate exercises every layer", () => {
     // A call from one service to another, which is what makes it an ESTATE.
     assert.ok(read("checkout-api/src/inventory.client.ts").includes("/v1/holds"));
     assert.ok(read("inventory-svc/src/server.js").includes("/v1/holds"));
+
+    // Java and Go, read without a compiler: declarations, and the data inside them.
+    const java = extractSymbols("settlement", "main", "",
+      "src/main/java/com/sample/SettlementRepository.java",
+      read("settlement/src/main/java/com/sample/SettlementRepository.java"));
+    assert.ok(java.nodes.some((n) => n.name === "SettlementRepository.dueToday"),
+      `Java methods were not found: ${java.nodes.map((n) => n.name).join(", ")}`);
+    assert.ok(extractSql(read("settlement/src/main/java/com/sample/SettlementRepository.java"),
+      "SettlementRepository.java").hits.some((h) => h.table === "payouts"));
+
+    const go = extractSymbols("ledger", "main", "", "store.go", read("ledger/store.go"));
+    assert.ok(go.nodes.some((n) => n.name === "LedgerStore.Record"),
+      `Go receivers were not kept: ${go.nodes.map((n) => n.name).join(", ")}`);
+    assert.ok(extractSql(read("ledger/store.go"), "store.go").hits
+      .some((h) => h.table === "ledger_entries"));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
