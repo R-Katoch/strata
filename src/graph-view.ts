@@ -334,7 +334,17 @@ export function path(
 }
 
 /** Nodes whose label or id matches, so a person can find one without knowing its id. */
-export function findNodes(v: GraphView, query: string, limit = 20): GraphNode[] {
+/**
+ * Nodes whose label or id matches, with the TOTAL that matched.
+ *
+ * It used to stop early and return only the capped list, and the caller printed that length
+ * as the count — so `strata find rider` answered "20 node(s)" for a name that appears on
+ * thousands. A cap reported as a total is worse than a cap: the reader has no reason to look
+ * further.
+ */
+export function findNodes(
+  v: GraphView, query: string, limit = 20,
+): { nodes: GraphNode[]; total: number } {
   const q = query.toLowerCase();
   const exact: GraphNode[] = [];
   const partial: GraphNode[] = [];
@@ -342,7 +352,6 @@ export function findNodes(v: GraphView, query: string, limit = 20): GraphNode[] 
     const label = n.label.toLowerCase();
     if (label === q || n.id.toLowerCase() === q) exact.push(n);
     else if (label.includes(q) || n.id.toLowerCase().includes(q)) partial.push(n);
-    if (exact.length >= limit) break;
   }
-  return [...exact, ...partial].slice(0, limit);
+  return { nodes: [...exact, ...partial].slice(0, limit), total: exact.length + partial.length };
 }

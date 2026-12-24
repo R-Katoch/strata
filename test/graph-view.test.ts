@@ -204,7 +204,22 @@ test("a table contains each column once, however many facts touch it", () => {
 test("nodes are findable by the name a person would type", () => {
   const { ix, g } = fixture();
   const v = projectGraph(ix, g);
-  assert.ok(findNodes(v, "getOrders").some((n) => n.kind === "function"));
-  assert.ok(findNodes(v, "orders.status").some((n) => n.kind === "column"));
-  assert.equal(findNodes(v, "nothing-like-this").length, 0);
+  assert.ok(findNodes(v, "getOrders").nodes.some((n) => n.kind === "function"));
+  assert.ok(findNodes(v, "orders.status").nodes.some((n) => n.kind === "column"));
+  assert.equal(findNodes(v, "nothing-like-this").nodes.length, 0);
+});
+
+test("a search reports how many matched, not how many it showed", () => {
+  // It stopped counting at the cap and the caller printed that as the total, so a name on
+  // thirty-seven thousand nodes answered "20 node(s)" — a cap reported as a total, which
+  // gives the reader no reason to look further.
+  const { ix, g } = fixture();
+  for (let i = 0; i < 30; i++) {
+    g.nodes.push({ id: `api:h.ts:handler${i}`, repo: "api", ref: "main", path: "h.ts",
+      name: `handler${i}`, kind: "function", line: 100 + i, endLine: 100 + i, exported: true });
+  }
+  const v = projectGraph(ix, g);
+  const found = findNodes(v, "handler", 5);
+  assert.equal(found.nodes.length, 5, "the cap was not applied");
+  assert.equal(found.total, 30, `the total was reported as ${found.total}`);
 });

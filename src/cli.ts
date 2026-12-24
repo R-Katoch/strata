@@ -160,13 +160,17 @@ function resolveNode(view: ReturnType<typeof projectGraph>, text: string): strin
   for (const prefix of [nodeId.table(text), nodeId.column(text.split(".")[0] ?? "", text.split(".").slice(1).join(".")), nodeId.topic(text), nodeId.service(text)]) {
     if (view.nodes.has(prefix)) return prefix;
   }
-  const hits = findNodes(view, text, 12);
+  const found = findNodes(view, text, 12);
+  const hits = found.nodes;
   if (!hits.length) { console.error(`nothing in the graph matches "${text}".`); return null; }
   if (hits.length === 1) return hits[0]!.id;
   const exact = hits.filter((h) => h.label.toLowerCase() === text.toLowerCase());
   if (exact.length === 1) return exact[0]!.id;
-  console.error(`"${text}" matches ${hits.length} nodes — name one:`);
+  // The TRUE total, not the capped list: "matches 12 nodes" when it matches four hundred
+  // sends the reader looking for a twelfth that does not distinguish anything.
+  console.error(`"${text}" matches ${found.total} node(s) — name one:`);
   for (const h of hits.slice(0, 8)) console.error(`    ${h.id}   (${h.kind} ${h.label})`);
+  if (found.total > 8) console.error(`    … and ${found.total - 8} more`);
   return null;
 }
 
@@ -576,10 +580,13 @@ async function main(): Promise<number> {
 
     if (cmd === "find") {
       if (!requireArg(argv, "find", "text")) return 2;
-      const hits = findNodes(view, argv[1]!, limit);
-      if (json) { console.log(JSON.stringify(hits, null, 2)); return 0; }
+      const found = findNodes(view, argv[1]!, limit);
+      const hits = found.nodes;
+      if (json) { console.log(JSON.stringify(found, null, 2)); return 0; }
       if (!hits.length) { console.log(`nothing in the graph matches "${argv[1]}".`); return 0; }
-      console.log(`${hits.length} node(s):`);
+      console.log(found.total > hits.length
+        ? `${found.total} node(s) match, showing ${hits.length} — raise --limit or narrow the text:`
+        : `${hits.length} node(s):`);
       for (const n of hits) {
         console.log(`  ${n.kind.padEnd(10)} ${n.label}`);
         console.log(`             ${n.id}${n.file ? `   ${n.repo}/${n.file}:${n.line}` : ""}`);
