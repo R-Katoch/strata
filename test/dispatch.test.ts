@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { routeOf, matchRoute } from "../src/dispatch.js";
+import { routeOf, matchRoute, routeFields } from "../src/dispatch.js";
 import { assertReadOnly, assertReadOnlyStatement } from "../src/catalog.js";
 
 /**
@@ -86,4 +86,27 @@ test("a protocol-relative URL is not read as an internal path", () => {
   assert.equal(routeOf("//evil.example/v1/riders"), "/v1/riders");
   assert.equal(routeOf("https://api.pidge.in/v1/riders#section"), "/v1/riders");
   assert.equal(routeOf("/v1/riders#frag"), "/v1/riders");
+});
+
+test("a route field is found inside an array of actions", () => {
+  // This is the shape the whole Mongo side exists for: an alert configuration holds a LIST
+  // of actions, and the one that calls an API keeps its target two levels inside that list.
+  // Skipping arrays missed it entirely.
+  const doc = {
+    title: "rider idle too long",
+    alias: "titan_timeout_alert",
+    actions: [
+      { type: "notify", options: { template: "x" } },
+      { type: "api", options: { url: "/v1/riders/{id}/logout", method: "POST" } },
+    ],
+  };
+  assert.deepEqual([...routeFields(doc)], ["actions.options.url"]);
+});
+
+test("a nested object field is found, and a non-route string is not", () => {
+  assert.deepEqual([...routeFields({ update_info: { callback_url: "/x" } })],
+    ["update_info.callback_url"]);
+  assert.deepEqual([...routeFields({ title: "/not/a/route/field", count: 3 })], []);
+  // A route-named field holding something other than a string is not a route.
+  assert.deepEqual([...routeFields({ url: { nested: true } })], []);
 });

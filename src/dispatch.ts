@@ -146,6 +146,35 @@ export function matchRoute(
   };
 }
 
+/**
+ * Field paths in a document that look like they hold a route.
+ *
+ * Exported because it is the heart of the Mongo side and the only part that can be tested
+ * without a database. A configuration that dispatches almost always holds a LIST of actions
+ * — `actions: [{ type: "api", options: { url } }]` — so arrays of objects are descended into,
+ * which Mongo addresses by the field name itself, leaving the path unchanged.
+ */
+export function routeFields(doc: Record<string, unknown>, into = new Set<string>()): Set<string> {
+  const walk = (o: Record<string, unknown>, prefix: string, depth: number): void => {
+    if (depth > 3) return;
+    for (const [k, v] of Object.entries(o)) {
+      const path = prefix ? `${prefix}.${k}` : k;
+      if (ROUTE_COLUMN.test(k) && typeof v === "string") { into.add(path); continue; }
+      if (Array.isArray(v)) {
+        for (const el of v.slice(0, 4)) {
+          if (el && typeof el === "object" && !Array.isArray(el)) {
+            walk(el as Record<string, unknown>, path, depth + 1);
+          }
+        }
+        continue;
+      }
+      if (v && typeof v === "object") walk(v as Record<string, unknown>, path, depth + 1);
+    }
+  };
+  walk(doc, "", 0);
+  return into;
+}
+
 export interface DispatchOptions {
   env: Record<string, string>;
   allowProd?: boolean;
@@ -220,17 +249,7 @@ async function readMongoValues(
           .find({}, { limit: 5, maxTimeMS: LIMITS.statementMs, sort: { $natural: -1 } })
           .toArray();
         const found = fields.get(name) ?? fields.set(name, new Set()).get(name)!;
-        const walk = (o: Record<string, unknown>, prefix: string, depth: number): void => {
-          if (depth > 2) return;
-          for (const [k, v] of Object.entries(o)) {
-            const path = prefix ? `${prefix}.${k}` : k;
-            if (ROUTE_COLUMN.test(k) && (typeof v === "string" || v === null)) found.add(path);
-            else if (v && typeof v === "object" && !Array.isArray(v)) {
-              walk(v as Record<string, unknown>, path, depth + 1);
-            }
-          }
-        };
-        for (const d of docs) walk(d, "", 0);
+        for (const d of docs) routeFields(d, found);
         if (!found.size) fields.delete(name);
       }
     } catch (err) {
