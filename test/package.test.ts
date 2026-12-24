@@ -150,3 +150,22 @@ test("the generated-file templates carry no stray backtick", () => {
   assert.deepEqual(suspect, [],
     `a comment inside a template literal carries one unescaped backtick:\n  ${suspect.join("\n  ")}`);
 });
+
+test("no MCP answer cuts a list short without saying so", () => {
+  // A capped list that does not disclose the cap is read as the whole answer. The CLI had
+  // this bug (`strata endpoints` claimed 4021 and printed 40); the MCP server inherited it
+  // from the same code shape. Every `.slice(0, N)` here must sit beside a disclosure — the
+  // `trim()` helper, or a nearby line that states what was left out.
+  const src = readFileSync(new URL("../src/mcp.ts", import.meta.url), "utf8");
+  const lines = src.split("\n");
+  const undisclosed: string[] = [];
+  lines.forEach((line, i) => {
+    if (!/\.slice\(0,\s*\d+\)/.test(line)) return;
+    // The disclosure may precede the cut (a "showing N of M" header) or follow it.
+    const near = lines.slice(Math.max(0, i - 4), i + 5).join("\n");
+    if (/\btrim\(|more\b|not shown|showing/.test(near)) return;
+    undisclosed.push(`${i + 1}: ${line.trim()}`);
+  });
+  assert.deepEqual(undisclosed, [],
+    `an MCP list is cut short with no disclosure:\n  ${undisclosed.join("\n  ")}`);
+});

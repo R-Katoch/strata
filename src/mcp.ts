@@ -237,6 +237,7 @@ function footer<T>(a: Answer<T>): string {
   if (stale.length) {
     out.push(`\n[Currency — an answer is only as current as the branch it came from:`);
     for (const f of stale.slice(0, 10)) out.push(`  - ${f}`);
+    if (stale.length > 10) out.push(`  - [and ${stale.length - 10} more]`);
     out.push(`]`);
   }
   return out.join("\n");
@@ -257,6 +258,20 @@ function acceptedArgs(name: string): string[] {
   const tool = TOOLS.find((t) => t.name === name);
   const props = (tool?.inputSchema as { properties?: Record<string, unknown> } | undefined)?.properties ?? {};
   return Object.keys(props);
+}
+
+/**
+ * One list, cut short, with a line saying so.
+ *
+ * Every list here was sliced under a heading giving the TRUE total — "577 endpoint(s):"
+ * followed by 120 of them. An agent reading that has no reason to ask for more, and will
+ * answer a question about the missing 457 as though they do not exist.
+ */
+function trim(rows: string[], limit: number, what: string): string[] {
+  if (rows.length <= limit) return rows;
+  return [...rows.slice(0, limit),
+    `  [${rows.length - limit} further ${what} not shown, of ${rows.length}. ` +
+    `Narrow the question, or raise "limit" where the tool takes one.]`];
 }
 
 function text(s: string) { return { content: [{ type: "text", text: s }] }; }
@@ -308,10 +323,10 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
     const a = refDiff(ix, repo, A, B);
     const body = [
       `${repo}: only on ${A} (${a.result.onlyOnA.length}):`,
-      ...a.result.onlyOnA.slice(0, 60).map((x) => `  ${x}`),
+      ...trim(a.result.onlyOnA.map((x) => `  ${x}`), 60, "column(s)"),
       ``,
       `${repo}: only on ${B} (${a.result.onlyOnB.length}):`,
-      ...a.result.onlyOnB.slice(0, 60).map((x) => `  ${x}`),
+      ...trim(a.result.onlyOnB.map((x) => `  ${x}`), 60, "column(s)"),
     ].join("\n");
     return text(body + footer(a));
   }
@@ -328,9 +343,10 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
       });
       const body = a.result.length
         ? [`${a.result.length} caller(s) of ${args.symbol}, nearest first:`,
-           ...a.result.slice(0, 60).map((r) =>
+           ...trim(a.result.map((r) =>
              `  ${r.depth === 1 ? "direct" : `${r.depth} hops`}: ${r.symbol.name} ` +
-             `(${r.symbol.kind}) ${r.symbol.repo}/${r.symbol.path}:${r.symbol.line} @${r.symbol.ref}`)].join("\n")
+             `(${r.symbol.kind}) ${r.symbol.repo}/${r.symbol.path}:${r.symbol.line} @${r.symbol.ref}`),
+             60, "caller(s)")].join("\n")
         : `${args.symbol}: nothing in any indexed branch calls it.\n` +
           `This is NOT proof it is dead. Read the blind spots below before removing anything.`;
       return text(body + footer(a));
@@ -339,9 +355,9 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
     const a = symbolsTouching(ix, g, table, column, ref ? { ref } : {});
     const body = a.result.length
       ? [`${label} is touched by ${a.result.length} function(s):`,
-         ...a.result.slice(0, 60).map((r) =>
+         ...trim(a.result.map((r) =>
            `  [${r.kinds.join(",")}] ${r.symbol.name} — ${r.symbol.repo}/${r.symbol.path}:${r.symbol.line} ` +
-           `(${r.sites} site(s)) @${r.symbol.ref}`)].join("\n")
+           `(${r.sites} site(s)) @${r.symbol.ref}`), 60, "function(s)")].join("\n")
       : `${label}: no function found touching it.`;
     return text(body + footer(a));
   }
@@ -356,7 +372,8 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
         ? [`${a.result.length} service-to-service HTTP edge(s), most traffic first:`,
            ...a.result.map((e) =>
              `  ${e.from} -> ${e.to}  (${e.calls} call(s), match: ${e.strongest})\n` +
-             `      ${e.routes.slice(0, 5).join("  ")}`)].join("\n")
+             `      ${e.routes.slice(0, 5).join("  ")}` +
+             `${e.routes.length > 5 ? `  (and ${e.routes.length - 5} more route(s))` : ""}`)].join("\n")
         : `No HTTP edges found between indexed services.`;
       return text(body + footer(a));
     }
@@ -369,8 +386,9 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
       });
       const body = a.result.length
         ? [`${a.result.length} endpoint(s):`,
-           ...a.result.slice(0, 120).map((e) =>
-             `  ${e.method} ${e.path} @${e.ref} — ${e.repo}/${e.file}:${e.line} (${e.framework})`)].join("\n")
+           ...trim(a.result.map((e) =>
+             `  ${e.method} ${e.path} @${e.ref} — ${e.repo}/${e.file}:${e.line} (${e.framework})`),
+             120, "endpoint(s)")].join("\n")
         : `No endpoint matched.`;
       return text(body + footer(a));
     }
@@ -391,6 +409,9 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
     }
     if (a.result.callers.length) {
       lines.push(``, `Called by ${a.result.callers.length} site(s) in other services:`);
+      if (a.result.callers.length > 60) {
+        lines.push(`  [showing 60 of ${a.result.callers.length} caller(s)]`);
+      }
       for (const l of a.result.callers.slice(0, 60)) {
         lines.push(`  ${l.from.repo}@${l.from.ref}/${l.from.file}:${l.from.line} (match: ${l.via})`);
       }
@@ -415,8 +436,9 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
     const a = branches(g, String(args.field ?? ""), args.repo ? { repo: String(args.repo) } : {});
     const body = a.result.length
       ? [`${a.result.length} call(s) guarded by a condition mentioning "${args.field}":`,
-         ...a.result.slice(0, 60).map((r) =>
-           `  when ${r.when}\n      calls ${r.calls}${r.resolved ? "" : " (target unresolved)"} — ${r.repo}@${r.ref}`)].join("\n")
+         ...trim(a.result.map((r) =>
+           `  when ${r.when}\n      calls ${r.calls}${r.resolved ? "" : " (target unresolved)"} — ${r.repo}@${r.ref}`),
+           60, "guarded call(s)")].join("\n")
       : `Nothing is guarded by a condition mentioning "${args.field}".`;
     return text(body + footer(a));
   }
@@ -460,11 +482,15 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
     }
     const shared = rows.filter((r) => r.alsoTouchedBy.length);
     lines.push(``, `${rows.length} change(s), ${shared.length} on columns other services already use:`);
+    if (rows.length > 60) {
+      lines.push(`  [showing the first 60 of ${rows.length} change(s)]`);
+    }
     for (const r of rows.slice(0, 60)) {
       lines.push(`  ${r.change === "added" ? "+" : "-"} ${r.kind} ${r.table}.${r.column}  (${r.sites.join(" ")})`);
       if (r.alsoTouchedBy.length) {
         lines.push(`      also touched by: ${r.alsoTouchedBy.slice(0, 5)
-          .map((o) => `${o.repo} (${o.strongest}, ${o.sites})`).join(", ")}`);
+          .map((o) => `${o.repo} (${o.strongest}, ${o.sites})`).join(", ")}` +
+          `${r.alsoTouchedBy.length > 5 ? `, and ${r.alsoTouchedBy.length - 5} more` : ""}`);
       }
     }
     if (shared.length) {
