@@ -3,6 +3,7 @@ import type { Index } from "./index-model.js";
 import type { SymbolGraph } from "./graph.js";
 import { projectGraph, type GraphView, type NodeKind } from "./graph-view.js";
 import { findRegions, findFlows, type Region, type Flow } from "./regions.js";
+import type { DispatchEdge } from "./dispatch.js";
 
 /**
  * The graph, packed small enough to put in a page.
@@ -192,8 +193,10 @@ function buildMap(ix: Index, g: SymbolGraph | null, slot: Map<string, number>): 
 const nodeIdOf = (repo: string, method: string, path: string): string =>
   `endpoint:${repo}:${method} ${path}`;
 
-export function packExplorer(ix: Index, g: SymbolGraph | null): ExplorerPack {
-  const v: GraphView = projectGraph(ix, g);
+export function packExplorer(
+  ix: Index, g: SymbolGraph | null, dispatch: DispatchEdge[] = [],
+): ExplorerPack {
+  const v: GraphView = projectGraph(ix, g, dispatch);
 
   // Degree over real relationships only — `contains` says nothing about a node being
   // interesting, and counting it would keep every string literal in the estate.

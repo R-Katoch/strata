@@ -117,7 +117,15 @@ export const LIMITS = {
  * config-supplied query, or a mistake in an adapter from turning a read-only tool into one
  * that can write. A guarantee that depends on nobody making a mistake is not a guarantee.
  */
-export function assertReadOnly(sql: string): void {
+/**
+ * Every check except the catalogue-source one.
+ *
+ * Split out because reading a CONFIG VALUE is a different job from reading a schema: it must
+ * touch a business table, and the schema reader must not. Keeping one function and relaxing
+ * its strictest rule would have weakened the schema path to serve the value path — so the
+ * strict rule stays where it belongs and the shared half is shared.
+ */
+export function assertReadOnlyStatement(sql: string): void {
   const q = sql.trim().replace(/\s+/g, " ");
   if (!/^SELECT\s/i.test(q)) throw new Error(`refusing a non-SELECT statement: ${q.slice(0, 60)}`);
   // One statement only. A semicolon is how a second one gets smuggled in.
@@ -135,6 +143,12 @@ export function assertReadOnly(sql: string): void {
   if (/\bINTO\b/i.test(bare)) throw new Error("refusing SELECT … INTO, which writes");
   if (/^\s*SYSTEM\b/i.test(bare)) throw new Error("refusing a SYSTEM statement");
 
+}
+
+/** The schema reader's guard: read-only AND a catalogue source only. */
+export function assertReadOnly(sql: string): void {
+  assertReadOnlyStatement(sql);
+  const bare = sql.replace(/'(?:[^']|'')*'/g, "''").replace(/"[^"]*"/g, '""');
   // Only catalogue sources. A schema read has no business reading a business table.
   if (!/\b(information_schema\.|system\.columns|pg_catalog\.)/i.test(bare)) {
     throw new Error("refusing a statement that does not read a catalog table");

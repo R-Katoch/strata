@@ -37,7 +37,8 @@ export type EdgeKind =
   | "requests"      // function → endpoint (an outbound call that resolved)
   | "produces"      // service → topic
   | "consumes"      // service → topic
-  | "mirrors";      // topic → table (change-data-capture)
+  | "mirrors"       // topic → table (change-data-capture)
+  | "dispatches";   // column → endpoint, from a value in a config row
 
 export interface GraphNode {
   id: string;
@@ -86,7 +87,10 @@ export const nodeId = {
 
 const READ_KINDS = new Set(["FILTERS", "PROJECTS", "JOINS", "STAR"]);
 
-export function projectGraph(ix: Index, g: SymbolGraph | null): GraphView {
+export function projectGraph(
+  ix: Index, g: SymbolGraph | null,
+  dispatch: Array<{ table: string; column: string; value: string; methods?: string[]; path?: string; repo?: string }> = [],
+): GraphView {
   const unclassified = new Set<string>();
   const nodes = new Map<string, GraphNode>();
   const out = new Map<string, GraphEdge[]>();
@@ -230,6 +234,25 @@ export function projectGraph(ix: Index, g: SymbolGraph | null): GraphView {
         const tbl = addNode({ id: nodeId.table(t.source.table), kind: "table", label: t.source.table });
         addEdge({ from: id, to: tbl, kind: "mirrors" });
       }
+    }
+  }
+
+  /**
+   * Config rows that name a route.
+   *
+   * The one edge the code alone cannot produce: a dispatcher calls whatever its configuration
+   * says, so the target is a value in a row rather than a name in a file. With this edge,
+   * "which config calls this endpoint, and what does it write" is a walk like any other.
+   */
+  for (const d of dispatch) {
+    if (!d.path || !d.repo) continue;
+    const bare = d.table.includes(".") ? d.table.slice(d.table.lastIndexOf(".") + 1) : d.table;
+    const col = nodeId.column(bare, d.column);
+    if (!nodes.has(col)) continue;
+    for (const m of d.methods ?? []) {
+      const to = nodeId.endpoint(d.repo, m, d.path);
+      if (!nodes.has(to)) continue;
+      addEdge({ from: col, to, kind: "dispatches", where: `${d.table}.${d.column} = ${d.value.slice(0, 80)}` });
     }
   }
 

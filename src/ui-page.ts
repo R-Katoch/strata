@@ -94,7 +94,10 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 #canvas{width:100%;height:100%;display:block;cursor:grab;touch-action:none}
 #canvas.dragging{cursor:grabbing}
 .canvas-hint{position:absolute;left:12px;bottom:10px;font-size:11.5px;color:var(--muted);
-  pointer-events:none;max-width:60ch;line-height:1.4}
+  pointer-events:none;max-width:52ch;line-height:1.4}
+.canvas-legend{position:absolute;right:12px;top:10px;display:flex;gap:12px;flex-wrap:wrap;
+  justify-content:flex-end;max-width:46ch;pointer-events:none;background:var(--panel);
+  border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-size:11px;color:var(--muted)}
 .exp-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:9px 12px;
   border-bottom:1px solid var(--line);background:var(--panel)}
 .exp-bar .sep{width:1px;height:18px;background:var(--line);margin:0 3px}
@@ -126,6 +129,28 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 .hit .meta{float:right;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
 .flow-end{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:1px}
 .flow-end.data{background:var(--d)} .flow-end.stream{background:var(--warn)} .flow-end.code{background:var(--muted)}
+/* ── the map ─────────────────────────────────────────────────────────────────── */
+.arrow{stroke:none}
+.a-http{fill:var(--http)} .a-read{fill:var(--f)} .a-write{fill:var(--w)}
+.a-col{fill:var(--line)} .a-hot{fill:var(--accent)}
+.ge.m-http{stroke:var(--http);stroke-width:2;opacity:.85}
+.ge.m-read{stroke:var(--f);stroke-width:1.5;opacity:.6}
+.ge.m-write{stroke:var(--w);stroke-width:2;opacity:.8}
+.ge.m-col{stroke:var(--line);stroke-width:1;opacity:.5}
+.ge.hot{stroke:var(--accent);stroke-width:3;opacity:1}
+.gn text{font-size:11px;font-weight:600}
+.gn.sel text{fill:var(--accent)}
+.legend{display:flex;gap:14px;font-size:11.5px;color:var(--muted);flex-wrap:wrap;align-items:center}
+.legend i{display:inline-block;width:18px;height:0;border-top:2px solid;vertical-align:middle;margin-right:5px}
+.filter{width:100%;padding:6px 9px;border:1px solid var(--line);border-radius:7px;
+  background:var(--panel);color:var(--ink);font:inherit;font-size:12.5px;margin:0 0 8px}
+.filter:focus{outline:2px solid var(--accent);outline-offset:1px}
+.side-head{padding:10px 12px 0;display:flex;flex-direction:column;gap:0}
+.side-head .note{margin:0 0 7px;font-size:11.5px;line-height:1.35}
+.more-row{width:100%;background:none;border:1px dashed var(--line);border-radius:7px;
+  padding:7px;margin:6px 0 2px;color:var(--accent);font:inherit;font-size:12px;cursor:pointer}
+.more-row:hover{border-color:var(--accent)}
+
 
 
 .exp{display:grid;grid-template-columns:300px 1fr;gap:0;border:1px solid var(--line);
@@ -224,6 +249,7 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
       <div class="canvas-wrap">
         <svg id="canvas" role="img" aria-label="Graph of the selected nodes and what connects them"></svg>
         <div class="canvas-hint" id="hint"></div>
+        <div class="canvas-legend" id="legend"></div>
       </div>
       <div class="exp-detail" id="expMain"></div>
     </div>
@@ -867,6 +893,7 @@ function boot(P) {
       gNodes.appendChild(g);
     }
     svg.appendChild(gEdges); svg.appendChild(gLabels); svg.appendChild(gNodes);
+    drawLegend();
     hint.textContent = live.size
       ? live.size + " node(s), " + es.length + " edge(s)  -  click to select, double-click to expand, drag to move, scroll to zoom"
       : "";
@@ -998,17 +1025,38 @@ function boot(P) {
     }
   }
 
+  /** Arrow markers, one per edge colour, so direction is visible without hovering. */
+  function defs() {
+    const d = mk("defs", {});
+    for (const kind of ["http", "read", "write", "col", "hot"]) {
+      const m = mk("marker", {
+        id: "ar-" + kind, viewBox: "0 0 10 10", refX: "10", refY: "5",
+        markerWidth: "7", markerHeight: "7", orient: "auto-start-reverse",
+      });
+      m.appendChild(mk("path", { d: "M0 0L10 5L0 10z", class: "arrow a-" + kind }));
+      d.appendChild(m);
+    }
+    return d;
+  }
+
   function drawMap() {
     const v = mapView();
     svg.innerHTML = "";
+    svg.appendChild(defs());
     const gE = mk("g", {}), gL = mk("g", {}), gN = mk("g", {});
     for (const e of v.edges) {
       const A = mapPos.get(e.a), B = mapPos.get(e.b);
       if (!A || !B) continue;
       const hot = mapSel === e.a || mapSel === e.b;
+      // Stop the line short of the target so the arrowhead sits outside the circle rather
+      // than under it — an arrow hidden by the node it points at is not a direction.
+      const dx = B.x - A.x, dy = B.y - A.y;
+      const len = Math.sqrt(dx * dx + dy * dy) || 1;
+      const back = (e.cls === "col" ? 6 : 20) / len;
       gE.appendChild(mk("path", {
-        d: "M" + A.x + " " + A.y + "L" + B.x + " " + B.y,
+        d: "M" + A.x + " " + A.y + "L" + (B.x - dx * back) + " " + (B.y - dy * back),
         class: "ge m-" + e.cls + (hot ? " hot" : "") + (mapSel && !hot ? " faded" : ""),
+        "marker-end": "url(#ar-" + (hot ? "hot" : e.cls) + ")",
       }));
       if (hot || v.level === 0) {
         const t = mk("text", { x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 - 3, "text-anchor": "middle", class: "ge-lab" });
@@ -1054,13 +1102,153 @@ function boot(P) {
       gN.appendChild(g2);
     }
     svg.appendChild(gE); svg.appendChild(gL); svg.appendChild(gN);
+    drawLegend();
     const names = ["services and the calls between them", "services and the tables they share",
                    "services, shared tables and their columns"];
     hint.textContent = v.nodes.length + " node(s)  ·  " + names[v.level]
       + "  ·  scroll to zoom in for more detail, double-click to open one";
   }
 
+
+  const legendEl = document.getElementById("legend");
+  function drawLegend() {
+    if (!legendEl) return;
+    legendEl.innerHTML = "";
+    const items = mode === "map"
+      ? [["var(--http)", "calls over HTTP"], ["var(--w)", "writes"], ["var(--f)", "reads"],
+         ["var(--accent)", "selected"]]
+      : [["var(--accent)", "service"], ["var(--d)", "table / column"],
+         ["var(--stream)", "route"], ["var(--f)", "function"], ["var(--w)", "class"]];
+    for (const it of items) {
+      const w = el("span", "");
+      const bar = el("i", "");
+      bar.style.borderTopColor = it[0];
+      if (mode !== "map") {
+        bar.style.cssText = "width:9px;height:9px;border-radius:50%;border:2px solid " + it[0]
+          + ";display:inline-block;margin-right:5px;vertical-align:0";
+      }
+      w.appendChild(bar);
+      w.appendChild(document.createTextNode(it[1]));
+      legendEl.appendChild(w);
+    }
+  }
+
   let mapSel = null, mapDrag = null;
+
+  /**
+   * What a map node actually contains.
+   *
+   * Clicking a service used to change its outline and nothing else — the panel below still
+   * showed whatever the detailed graph had last selected, which reads as "clicking does
+   * nothing". A service here is a real thing with routes, tables and topics, and every one
+   * of them is a link into the graph.
+   */
+  function drawMapDetail(nd) {
+    detail.innerHTML = "";
+    if (!nd) {
+      detail.appendChild(el("p", "empty",
+        "Click a service to see the tables it touches and the routes it serves. "
+        + "Scroll to zoom in: shared tables appear, then their columns."));
+      return;
+    }
+    const head = el("div", "exp-head");
+    const left = el("div", "");
+    const h = el("h3", "");
+    const isSv = nd.k === "sv", isCol = nd.k === "cl";
+    h.appendChild(el("span", "kind n-" + (isSv ? "service" : isCol ? "column" : "table"),
+      isSv ? "service" : isCol ? "column" : "table"));
+    h.appendChild(document.createTextNode(
+      isSv ? MAP.sv[nd.i].n : isCol ? P.L[nd.i] : MAP.tb[nd.i].n));
+    left.appendChild(h);
+    head.appendChild(left);
+    const open = el("button", "btn", "Open in the graph");
+    open.type = "button";
+    open.onclick = function () { enterGraph(nd); };
+    const acts = el("div", "exp-acts");
+    acts.appendChild(open);
+    head.appendChild(acts);
+    detail.appendChild(head);
+
+    const group = function (title, count) {
+      const g2 = el("div", "relgrp");
+      const hd = el("h4", "");
+      hd.appendChild(document.createTextNode(title));
+      hd.appendChild(el("b", "", String(count)));
+      g2.appendChild(hd);
+      return g2;
+    };
+    const row = function (text, sub, onClick) {
+      const b = el("button", "rel");
+      b.type = "button";
+      b.appendChild(el("span", "", text));
+      if (sub) b.appendChild(el("span", "ev", sub));
+      if (onClick) b.onclick = onClick; else b.disabled = true;
+      return b;
+    };
+
+    if (isCol) {
+      detail.appendChild(el("p", "ev",
+        "Open it in the graph to see every function that reads or writes it."));
+      return;
+    }
+    if (isSv) {
+      const svc = MAP.sv[nd.i];
+      const tables = MAP.tc.filter(function (t) { return t[0] === nd.i; })
+        .sort(function (a, b) { return b[3] - a[3]; });
+      const streams = MAP.tp.filter(function (t) { return t[0] === nd.i; });
+      const calls = MAP.ca.filter(function (c) { return c[0] === nd.i; });
+      const called = MAP.ca.filter(function (c) { return c[1] === nd.i; });
+
+      const facts = el("p", "ev", svc.f.toLocaleString() + " data fact(s) · " + svc.e + " route(s)");
+      detail.appendChild(facts);
+
+      if (calls.length) {
+        const g2 = group("calls", calls.length);
+        for (const c of calls) {
+          g2.appendChild(row(MAP.sv[c[1]].n, c[2] + " route(s)",
+            function () { selectMap(mapKey("sv", c[1]), { k: "sv", i: c[1] }); }));
+        }
+        detail.appendChild(g2);
+      }
+      if (called.length) {
+        const g2 = group("is called by", called.length);
+        for (const c of called) {
+          g2.appendChild(row(MAP.sv[c[0]].n, c[2] + " route(s)",
+            function () { selectMap(mapKey("sv", c[0]), { k: "sv", i: c[0] }); }));
+        }
+        detail.appendChild(g2);
+      }
+      if (tables.length) {
+        const g2 = group("tables it touches", tables.length);
+        for (const t of tables.slice(0, 20)) {
+          g2.appendChild(row(MAP.tb[t[1]].n, t[2].toLowerCase() + " · " + t[3] + " site(s)",
+            function () { selectMap(mapKey("tb", t[1]), { k: "tb", i: t[1] }); }));
+        }
+        if (tables.length > 20) {
+          g2.appendChild(el("p", "ev", "and " + (tables.length - 20) + " more"));
+        }
+        detail.appendChild(g2);
+      }
+      if (streams.length) {
+        const g2 = group("topics", streams.length);
+        for (const t of streams.slice(0, 12)) g2.appendChild(row(t[1], t[2]));
+        detail.appendChild(g2);
+      }
+      return;
+    }
+
+    const tb = MAP.tb[nd.i];
+    const svc = MAP.tc.filter(function (x) { return x[1] === nd.i; })
+      .sort(function (a, b) { return b[3] - a[3]; });
+    detail.appendChild(el("p", "ev", tb.c + " column(s) the index knows"));
+    const g2 = group("touched by", svc.length);
+    for (const x of svc) {
+      g2.appendChild(row(MAP.sv[x[0]].n, x[2].toLowerCase() + " · " + x[3] + " site(s)",
+        function () { selectMap(mapKey("sv", x[0]), { k: "sv", i: x[0] }); }));
+    }
+    detail.appendChild(g2);
+  }
+
 
   function startMapDrag(ev, id) {
     ev.stopPropagation(); ev.preventDefault();
@@ -1072,6 +1260,7 @@ function boot(P) {
   function selectMap(id, nd) {
     mapSel = id;
     drawMap();
+    drawMapDetail(nd);
     const isSv = nd.k === "sv";
     if (nd.k === "cl") {
       say(P.L[nd.i] + " — double-click to see every function that reads or writes it.");
@@ -1114,8 +1303,14 @@ function boot(P) {
   function settleMap(steps) {
     if (anim) { cancelAnimationFrame(anim); anim = null; }
     let i = 0;
-    const total = steps || (reduceMotion ? 1 : 70);
-    if (reduceMotion) { for (let k = 0; k < 140; k++) tickMap(); fitMap(); drawMap(); return; }
+    const total = steps || (reduceMotion ? 1 : 34);
+    // Settle MOST of the way synchronously and paint once, so the map is on screen
+    // immediately. Animating from a random scatter meant staring at a cloud resolving for
+    // several seconds before the picture existed.
+    for (let k = 0; k < 90; k++) tickMap();
+    fitMap();
+    drawMap();
+    if (reduceMotion) return;
     const step = function () {
       for (let k = 0; k < 3; k++) tickMap();
       i++;
@@ -1197,7 +1392,7 @@ function boot(P) {
   svg.onpointerup = function () { drag = null; mapDrag = null; pan = null; svg.classList.remove("dragging"); };
   svg.onpointercancel = svg.onpointerup;
   svg.onclick = function () {
-    if (mode === "map") { mapSel = null; drawMap(); return; }
+    if (mode === "map") { mapSel = null; drawMap(); drawMapDetail(null); return; }
     if (!pan || !drag) select(null);
   };
   svg.onwheel = function (ev) {
@@ -1572,7 +1767,7 @@ function boot(P) {
       if (d[2] === 0 && d[0] !== "search") continue;
       const b = el("button", tab === d[0] ? "on" : "", d[1] + (d[2] ? " " + d[2] : ""));
       b.type = "button";
-      b.onclick = function () { tab = d[0]; drawTabs(); drawList(); };
+      b.onclick = function () { tab = d[0]; listShown = PAGE; drawTabs(); drawList(); };
       tabsEl.appendChild(b);
     }
     q.style.display = tab === "search" ? "" : "none";
@@ -1605,26 +1800,61 @@ function boot(P) {
     say(names.join("  →  "));
   }
 
+  /**
+   * The list, kept short on purpose.
+   *
+   * 240 regions and 400 flows in one scroll is not a menu, it is a wall — finding anything
+   * meant dragging a scrollbar past hundreds of rows. A filter and a page of 40 turn it back
+   * into something you read, and the count is always on screen so nothing looks complete
+   * when it is not.
+   */
+  const PAGE = 40;
+  let listFilter = "", listShown = PAGE;
+  const filterEl = el("input", "filter");
+  filterEl.type = "search";
+  filterEl.setAttribute("autocomplete", "off");
+
+  function matches(row) {
+    if (!listFilter) return true;
+    const f = listFilter.toLowerCase();
+    return (row.l || "").toLowerCase().indexOf(f) >= 0
+      || (row.r || "").toLowerCase().indexOf(f) >= 0;
+  }
+
   function drawList() {
     if (tab === "search") { drawHits(search(q.value)); return; }
     hits.innerHTML = "";
-    const rows = tab === "regions" ? REGIONS : FLOWS;
-    if (!rows.length) {
+    const all = tab === "regions" ? REGIONS : FLOWS;
+    if (!all.length) {
       hits.appendChild(el("p", "empty", "Nothing here — this page was built without the symbol layer."));
       return;
     }
-    hits.appendChild(el("p", "ev", tab === "regions"
-      ? "Parts of the system that call themselves more than anything else. Click one to draw it."
-      : "A request followed through the code until it reaches data. Click one to draw the chain."));
-    for (const r of rows) {
+    const head = el("div", "side-head");
+    head.appendChild(el("p", "note", tab === "regions"
+      ? "Parts of the system that call themselves more than anything else."
+      : "A request followed through the code until it reaches data."));
+    filterEl.placeholder = tab === "regions" ? "Filter regions or services…" : "Filter routes…";
+    filterEl.value = listFilter;
+    filterEl.oninput = function () {
+      listFilter = filterEl.value;
+      listShown = PAGE;
+      drawList();
+      filterEl.focus();
+    };
+    head.appendChild(filterEl);
+    hits.appendChild(head);
+
+    const rows = all.filter(matches);
+    if (!rows.length) {
+      hits.appendChild(el("p", "empty", "Nothing matches that."));
+      return;
+    }
+    for (const r of rows.slice(0, listShown)) {
       const b = el("button", "hit");
       b.type = "button";
       const nm = el("span", "nm");
-      if (tab === "flows") {
-        const dot = el("span", "flow-end " + r.e);
-        nm.appendChild(dot);
-      }
-      nm.appendChild(document.createTextNode(tab === "regions" ? r.l : r.l));
+      if (tab === "flows") nm.appendChild(el("span", "flow-end " + r.e));
+      nm.appendChild(document.createTextNode(r.l));
       b.appendChild(nm);
       b.appendChild(el("span", "sub", tab === "regions"
         ? r.r + "  ·  " + r.m.length + " functions  ·  " + Math.round(r.c * 100) + "% internal"
@@ -1633,6 +1863,14 @@ function boot(P) {
         ? function () { showRegion(r); }
         : function () { showFlow(r); };
       hits.appendChild(b);
+    }
+    if (rows.length > listShown) {
+      const more = el("button", "more-row",
+        "show " + Math.min(PAGE, rows.length - listShown) + " more  ·  "
+        + (rows.length - listShown) + " of " + rows.length + " not shown");
+      more.type = "button";
+      more.onclick = function () { listShown += PAGE; drawList(); };
+      hits.appendChild(more);
     }
   }
 

@@ -20,6 +20,7 @@ import { projectGraph, neighbours, path as graphPath, findNodes, nodeId } from "
 import { renderPage } from "./ui-page.js";
 import { packExplorer } from "./explorer.js";
 import { writeSampleOrg, removeSampleOrg } from "./demo.js";
+import { readDispatch, dispatchFile, loadDispatch, type DispatchEdge as DispatchRow } from "./dispatch.js";
 import { readCatalog, saveCatalog, loadCatalog, envFor, envFile, LIMITS } from "./catalog.js";
 import { endpoints, serviceGraph, endpointCallers, didYouMean, lineage, pipelineSummary, streamGraph, branches } from "./query-api.js";
 
@@ -41,6 +42,7 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     strata build [--fetch]          index the repos in graph.yml
     strata status                   what is indexed, and how far behind each branch is
     strata check                    re-run the golden queries in graph.yml
+    strata dispatch [--allow-prod]  read config VALUES that name a route, so a row becomes an edge
 
   Asking
     strata blast <table[.col]>      which services would feel a change
@@ -543,7 +545,7 @@ async function main(): Promise<number> {
   if (cmd === "find" || cmd === "node" || cmd === "path") {
     const limit = num(argv, "limit") ?? 20;
     const ix = loadIndex(cfg);
-    const view = projectGraph(ix, loadGraph(cfg));
+    const view = projectGraph(ix, loadGraph(cfg), loadDispatch(cfg));
 
     if (cmd === "find") {
       if (!requireArg(argv, "find", "text")) return 2;
@@ -627,7 +629,8 @@ async function main(): Promise<number> {
       } catch { return "unknown"; }
     })();
     const out = resolve(arg(argv, "out") ?? join(resolve(cfg.root, cfg.out), "graph.html"));
-    const pack = g ? packExplorer(ix, g) : null;
+    // Dispatch edges when they have been read; the page is the same without them.
+    const pack = g ? packExplorer(ix, g, loadDispatch(cfg)) : null;
     const html = renderPage(buildUiData(ix, g, version), pack);
     mkdirSync(dirname(out), { recursive: true });
     writeFileSync(out, html);
@@ -645,6 +648,65 @@ async function main(): Promise<number> {
     }
     console.log(`\nOne file, no server and no network — open it, send it, or put it behind a link.`);
     if (!g) console.log(`No symbol layer in this index, so the service map is empty. Run \`strata build\`.`);
+    return 0;
+  }
+
+  if (cmd === "dispatch") {
+    /**
+     * The one link the code alone cannot make.
+     *
+     * A dispatcher calls whatever its configuration says — `axios.request({ url: options.url })`
+     * — so the target is a value in a row, not a name in a file. Reading those values turns
+     * each row into a real edge, and "which config calls this endpoint" becomes answerable.
+     */
+    const cfgD = loadConfig(configPath);
+    const cat = loadCatalog(cfgD);
+    if (!cat) {
+      console.error(`no catalog yet — run \`strata catalog\` first, which reads the schema.`);
+      return 1;
+    }
+    const gD = loadGraph(cfgD);
+    if (!gD) { console.error(`no symbol layer — run \`strata build\` first.`); return 1; }
+
+    const res = await readDispatch(cfgD, cat, gD, {
+      // The same places the schema reader looks, in the same order — a command that cannot
+      // find the credentials its sibling just used is a confusing kind of broken.
+      env: {
+        ...envFor(configPath),
+        ...(arg(argv, "env") ? envFile(resolve(arg(argv, "env")!)) : {}),
+        ...process.env,
+      } as Record<string, string>,
+      allowProd: flag(argv, "allow-prod"),
+      ...(args(argv, "store").length ? { only: args(argv, "store") } : {}),
+      onProgress: (l) => console.log(l),
+    });
+    writeFileSync(dispatchFile(cfgD), JSON.stringify(res, null, 2));
+
+    const byEndpoint = new Map<string, DispatchRow[]>();
+    for (const e of res.edges) {
+      const k = `${(e.methods ?? []).join("/")} ${e.path}  [${e.repo}]`;
+      (byEndpoint.get(k) ?? byEndpoint.set(k, []).get(k)!).push(e);
+    }
+    console.log();
+    if (!byEndpoint.size) {
+      console.log(`No configuration value named a route this index serves.`);
+    } else {
+      console.log(`${res.edges.length} configuration value(s) name a route this index serves:\n`);
+      for (const [route, rows] of byEndpoint) {
+        console.log(`  ${route}`);
+        for (const r of rows.slice(0, 4)) {
+          console.log(`      called from ${r.table}.${r.column} = ${JSON.stringify(r.value).slice(0, 70)}`);
+        }
+        if (rows.length > 4) console.log(`      and ${rows.length - 4} more row(s)`);
+      }
+    }
+    // What was LOOKED at matters as much as what was found: an empty answer from a column
+    // nobody asked about is a different thing from one that was read and held nothing.
+    const asked = res.looked.length, withValues = res.looked.filter((l) => l.values > 0).length;
+    console.log(`\n  ${asked} column(s) asked, ${withValues} held values, ` +
+      `${res.looked.filter((l) => l.error).length} could not be read`);
+    for (const s2 of res.skipped) console.log(`  · ${s2}`);
+    console.log(`\n  ${dispatchFile(cfgD)}`);
     return 0;
   }
 
