@@ -39,7 +39,7 @@ export interface Topic {
    * invisible — in this estate the first hop of the alert pipeline is SQS, so the chain simply
    * started in the middle.
    */
-  transport: "kafka" | "sqs";
+  transport: "kafka" | "sqs" | "amqp";
   role: StreamRole;
   /**
    * The function the produce or consume sits inside, when one encloses it.
@@ -316,7 +316,55 @@ function tsPipeline(
    */
   const queueName = (): string => queueVars[0] ?? `sqs:unnamed(${repo}/${file})`;
 
+  /**
+   * The queue named by a config object, when one of its properties names it.
+   *
+   * `new SqsTransport({ sqsUrl: process.env.ALERT_QUEUE_URL })` is how a service SUBSCRIBES.
+   * It is not a receive call, so nothing recorded it, and the consumer of the alert queue was
+   * only ever seen in the transport's own implementation file — where the URL is
+   * `this.options.sqsUrl` and cannot be read. The producer said `ALERT_QUEUE_URL` and the
+   * consumer said "unnamed", so the two never met and the alert pipeline had no first hop.
+   */
+  const queueFromConfig = (node: ts.Node): { name: string; transport: "sqs" | "amqp" } | null => {
+    if (!ts.isObjectLiteralExpression(node)) return null;
+    let name = "", transport: "sqs" | "amqp" | "" = "";
+    const read = (o: ts.ObjectLiteralExpression, depth: number): void => {
+      if (depth > 2) return;
+      for (const p2 of o.properties) {
+        if (!ts.isPropertyAssignment(p2) || !p2.name) continue;
+        const key = p2.name.getText(sf).replace(/['"]/g, "");
+        const text = p2.initializer.getText(sf);
+        if (/^(sqsUrl|queueUrl|QueueUrl)$/.test(key)) transport = "sqs";
+        if (/^(queue|queueName|queueUrl|QueueUrl|sqsUrl)$/.test(key)) {
+          const env = /(?:process\.env\.|process\.env\[['"`])([A-Z][A-Z0-9_]{2,})/.exec(text);
+          if (env?.[1] && !name) name = env[1];
+          else if (!name && (ts.isStringLiteral(p2.initializer)
+            || ts.isNoSubstitutionTemplateLiteral(p2.initializer))) {
+            name = p2.initializer.text;
+          }
+        }
+        if (/^(transport)$/.test(key) && /RMQ|RABBIT/i.test(text)) transport = "amqp";
+        if (ts.isObjectLiteralExpression(p2.initializer)) read(p2.initializer, depth + 1);
+      }
+    };
+    read(node, 0);
+    if (!name) return null;
+    return { name, transport: transport || "sqs" };
+  };
+
   const walk = (n: ts.Node): void => {
+    // A microservice transport being CONSTRUCTED or CONNECTED is a subscription.
+    if ((ts.isNewExpression(n) && ts.isIdentifier(n.expression) && /Transport$/.test(n.expression.text))
+        || (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)
+            && n.expression.name.text === "connectMicroservice")) {
+      for (const a of n.arguments ?? []) {
+        const q = queueFromConfig(a);
+        if (!q) continue;
+        topics.push({ repo, ref, topic: q.name, transport: q.transport, role: "consumes",
+          file, line: lineOf(n.getStart(sf)) });
+      }
+    }
+
     // ── SQS ─────────────────────────────────────────────────────────────────────────────
     // `new SendMessageCommand({...})` and `new ReceiveMessageCommand({...})` are the AWS SDK
     // v3 shapes; `@SqsMessageHandler` is the Nest decorator. All three say which DIRECTION the
