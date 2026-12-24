@@ -134,3 +134,19 @@ test("the index records which strata built it", async () => {
   assert.deepEqual(ix.generator, { tool: "strata", version: "1.2.3" });
   assert.equal(emptyIndex("Acme").generator, undefined, "a stamp was invented when none was given");
 });
+
+test("the generated-file templates carry no stray backtick", () => {
+  // src/emit.ts writes CI workflows and docs from template literals, exactly like
+  // src/ui-page.ts. A bare backtick inside one is a build error that only shows up on the
+  // next compile — it has now happened in both files.
+  const src = readFileSync(new URL("../src/emit.ts", import.meta.url), "utf8");
+  // Lines inside a template literal that contain an UNESCAPED backtick in prose. The
+  // template delimiters themselves are at the start or end of an expression, so a line with
+  // exactly one backtick that also contains English words is the shape that breaks.
+  const suspect = src.split("\n").filter((l) => {
+    const ticks = (l.match(/(?<!\\)`/g) ?? []).length;
+    return ticks === 1 && /^\s*(#|\/\/|\*)/.test(l.trim());
+  });
+  assert.deepEqual(suspect, [],
+    `a comment inside a template literal carries one unescaped backtick:\n  ${suspect.join("\n  ")}`);
+});
