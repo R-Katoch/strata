@@ -934,12 +934,18 @@ function boot(P) {
   // away, so bigger numbers are coarser.
   const ZOOM_TABLES = 2600;
   const ZOOM_COLUMNS = 900;
+  const ZOOM_FUNCTIONS = 420;
 
   function mapLevel() {
     if (view.w > ZOOM_TABLES) return 0;
     if (view.w > ZOOM_COLUMNS) return 1;
-    return 2;
+    if (view.w > ZOOM_FUNCTIONS) return 2;
+    return 3;
   }
+
+  /** How many functions one column may bring in. A hot column has four hundred readers. */
+  const FUNCTIONS_PER_COLUMN = 4;
+  const FUNCTIONS_TOTAL = 90;
 
   /** Tables worth drawing: the ones more than one service touches. */
   const sharedTables = (function () {
@@ -1020,10 +1026,11 @@ function boot(P) {
   const mapNodeEls = new Map();
   let mapEdgeEls = [];
 
-  let columnsFor = 0;
+  let columnsFor = 0, functionsHidden = 0;
   function mapView() {
     const level = mapLevel();
     columnsFor = 0;
+    functionsHidden = 0;
     const nodes = [];
     const edges = [];
     // A repository with no data facts, no routes and no calls has nothing to do with how data
@@ -1051,10 +1058,51 @@ function boot(P) {
         // forty-four tables is four hundred dots and no information — so the hint below says
         // how many tables actually got them, rather than promising columns for all of them.
         columnsFor = Math.min(12, shown.size);
+        const drawnColumns = [];
         for (const t of sharedTables.slice(0, 12)) {
           for (const node of MAP.tb[t].cn) {
             nodes.push({ k: "cl", i: node, label: P.L[node], table: t });
             edges.push({ a: mapKey("tb", t), b: mapKey("cl", node), kind: "", cls: "col" });
+            drawnColumns.push(node);
+          }
+        }
+
+        /**
+         * The last level: the FUNCTIONS that do the reading and writing.
+         *
+         * A service touching a table is an aggregate — true, and one step short of useful.
+         * The thing that actually reads the column is a function, and until it appeared here
+         * the map could never finish the sentence it started: this service, through THIS
+         * function, reads that column.
+         *
+         * Only the functions of columns already on screen, best-connected first, capped and
+         * disclosed: a column like trips.id has several hundred readers.
+         */
+        if (level >= 3) {
+          const seenFn = new Set();
+          for (const col of drawnColumns) {
+            if (seenFn.size >= FUNCTIONS_TOTAL) break;
+            const touching = links(col)
+              .filter(function (e) {
+                return (e.kind === "reads" || e.kind === "writes") && e.dir === "in"
+                  && (kindOf(e.j) === "function" || kindOf(e.j) === "method");
+              })
+              .sort(function (a, b) { return degree(b.j) - degree(a.j); })
+              .slice(0, FUNCTIONS_PER_COLUMN);
+            functionsHidden += Math.max(0, links(col).filter(function (e) {
+              return (e.kind === "reads" || e.kind === "writes") && e.dir === "in";
+            }).length - touching.length);
+            for (const e of touching) {
+              if (!seenFn.has(e.j)) {
+                if (seenFn.size >= FUNCTIONS_TOTAL) break;
+                seenFn.add(e.j);
+                nodes.push({ k: "fn", i: e.j, label: P.L[e.j] });
+              }
+              edges.push({
+                a: mapKey("fn", e.j), b: mapKey("cl", col),
+                kind: e.kind, cls: e.kind === "writes" ? "write" : "read",
+              });
+            }
           }
         }
       }
@@ -1146,23 +1194,28 @@ function boot(P) {
       const id = mapKey(nd.k, nd.i);
       const p = mapPos.get(id);
       if (!p) continue;
-      const isSv = nd.k === "sv", isCol = nd.k === "cl";
-      const meta = isSv ? MAP.sv[nd.i] : isCol ? null : MAP.tb[nd.i];
+      const isSv = nd.k === "sv", isCol = nd.k === "cl", isFn = nd.k === "fn";
+      const meta = isSv ? MAP.sv[nd.i] : (isCol || isFn) ? null : MAP.tb[nd.i];
       const r = isSv ? 14 + Math.min(16, Math.round(Math.log2(1 + meta.f) * 2.2))
                      : isCol ? 4
+                     : isFn ? 6
                      : 7 + Math.min(10, Math.round(Math.log2(1 + meta.c) * 1.6));
       const g2 = mk("g", { class: "gn" + (mapSel === id ? " sel" : "") });
       const circle = mk("circle", {
         cx: p.x, cy: p.y, r: r,
-        stroke: isSv ? "var(--accent)" : isCol ? "var(--muted)" : "var(--d)",
+        stroke: isSv ? "var(--accent)" : isFn ? "var(--f)" : isCol ? "var(--muted)" : "var(--d)",
         fill: mapSel === id ? "var(--accent-soft)" : "var(--panel)",
       });
       g2.appendChild(circle);
       const t = mk("text", { x: p.x, y: p.y - r - 6, "text-anchor": "middle" });
       // A column's label is table.column; on a map that already shows the table, the column
       // alone is what the reader needs.
-      t.textContent = isCol ? nd.label.slice(nd.label.lastIndexOf(".") + 1) : nd.label;
-      if (isCol) t.setAttribute("class", "ge-lab");
+      // A column's label is table.column; on a map already showing the table, the column
+      // alone is what the reader needs. A method's label is Class.method, and there the
+      // class IS the useful half, so it is kept.
+      t.textContent = isCol ? nd.label.slice(nd.label.lastIndexOf(".") + 1)
+        : nd.label.length > 28 ? nd.label.slice(0, 27) + "…" : nd.label;
+      if (isCol || isFn) t.setAttribute("class", "ge-lab");
       g2.appendChild(t);
       let sub = null;
       if (isSv && v.level >= 1) {
@@ -1175,11 +1228,12 @@ function boot(P) {
       title.textContent = isSv
         ? meta.n + " — " + meta.f.toLocaleString() + " data facts, " + meta.e + " routes"
         : isCol ? nd.label
+        : isFn ? kindOf(nd.i) + "  " + nd.label + "  ·  " + where(nd.i)
         : meta.n + " — " + meta.c + " column(s) the index knows";
       g2.appendChild(title);
       g2.onclick = function (ev) { ev.stopPropagation(); selectMap(id, nd); };
       g2.ondblclick = function (ev) { ev.stopPropagation(); enterGraph(nd); };
-      makeFocusable(g2, (isSv ? "service " : isCol ? "column " : "table ") + nd.label,
+      makeFocusable(g2, (isSv ? "service " : isFn ? "function " : isCol ? "column " : "table ") + nd.label,
         function () { selectMap(id, nd); }, function () { enterGraph(nd); }, id);
       g2.onpointerdown = function (ev) { startMapDrag(ev, id); };
       gN.appendChild(g2);
@@ -1187,8 +1241,11 @@ function boot(P) {
     svg.appendChild(gE); svg.appendChild(gL); svg.appendChild(gN);
     drawLegend();
     const names = ["services and the calls between them", "services and the tables they share",
-                   "services, shared tables, and the columns of the " + columnsFor + " most shared"];
+                   "services, shared tables, and the columns of the " + columnsFor + " most shared",
+                   "down to the functions that read and write those columns"];
     hint.textContent = v.nodes.length + " node(s)  ·  " + names[v.level]
+      + (v.level >= 3 && functionsHidden
+          ? "  ·  " + functionsHidden.toLocaleString() + " further function(s) not drawn" : "")
       + (quietServices ? "  ·  " + quietServices + " repo(s) with nothing indexed are not drawn" : "")
       + "  ·  scroll to zoom, double-click to open";
   }
@@ -1252,10 +1309,11 @@ function boot(P) {
     const left = el("div", "");
     const h = el("h3", "");
     const isSv = nd.k === "sv", isCol = nd.k === "cl";
-    h.appendChild(el("span", "kind n-" + (isSv ? "service" : isCol ? "column" : "table"),
-      isSv ? "service" : isCol ? "column" : "table"));
+    const isFn2 = nd.k === "fn";
+    const what = isSv ? "service" : isFn2 ? kindOf(nd.i) : isCol ? "column" : "table";
+    h.appendChild(el("span", "kind n-" + what, what));
     h.appendChild(document.createTextNode(
-      isSv ? MAP.sv[nd.i].n : isCol ? P.L[nd.i] : MAP.tb[nd.i].n));
+      isSv ? MAP.sv[nd.i].n : (isCol || isFn2) ? P.L[nd.i] : MAP.tb[nd.i].n));
     left.appendChild(h);
     head.appendChild(left);
     const open = el("button", "btn", "Open in the graph");
@@ -1283,6 +1341,19 @@ function boot(P) {
       return b;
     };
 
+    if (isFn2) {
+      detail.appendChild(el("p", "ev", where(nd.i)));
+      const touches = links(nd.i).filter(function (e) {
+        return e.kind === "reads" || e.kind === "writes" || e.kind === "defines";
+      });
+      const g3 = group("columns it touches", touches.length);
+      for (const e of touches.slice(0, 20)) {
+        g3.appendChild(row(P.L[e.j], e.kind + (e.where ? "  ·  " + e.where : "")));
+      }
+      if (touches.length > 20) g3.appendChild(el("p", "ev", "and " + (touches.length - 20) + " more"));
+      detail.appendChild(g3);
+      return;
+    }
     if (isCol) {
       detail.appendChild(el("p", "ev",
         "Open it in the graph to see every function that reads or writes it."));
@@ -1364,6 +1435,14 @@ function boot(P) {
       say(P.L[nd.i] + " — double-click to see every function that reads or writes it.");
       return;
     }
+    if (nd.k === "fn") {
+      const touches = links(nd.i).filter(function (e) {
+        return e.kind === "reads" || e.kind === "writes";
+      });
+      say(P.L[nd.i] + "  ·  " + where(nd.i) + "  ·  touches " + touches.length
+        + " column(s). Double-click to open it in the graph.");
+      return;
+    }
     if (isSv) {
       const s = MAP.sv[nd.i];
       const tables = MAP.tc.filter(function (t) { return t[0] === nd.i; })
@@ -1385,7 +1464,8 @@ function boot(P) {
 
   /** Leave the map for the detailed graph, centred on what was double-clicked. */
   function enterGraph(nd) {
-    const node = nd.k === "sv" ? MAP.sv[nd.i].node : nd.k === "cl" ? nd.i : MAP.tb[nd.i].node;
+    const node = nd.k === "sv" ? MAP.sv[nd.i].node
+      : (nd.k === "cl" || nd.k === "fn") ? nd.i : MAP.tb[nd.i].node;
     if (node === undefined || node < 0) { say("That is not in the detailed graph."); return; }
     mode = "graph";
     clear();

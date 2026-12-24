@@ -301,6 +301,30 @@ test("a half-started path does not survive clearing the canvas", async () => {
   assert.ok(!/Path start/.test(bar), `a stale path start survived Clear: ${bar}`);
 });
 
+test("the deepest zoom reaches the functions that touch the columns", async () => {
+  // A service touching a table is an aggregate — true, and one step short of useful. The
+  // thing that actually reads a column is a function, and without it the map could never
+  // finish the sentence it starts: this service, through THIS function, reads that column.
+  const { ix, g } = fixture();
+  const dom = stubDom(renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g)));
+  await dom.run();
+  const svg = dom.ids.get("canvas")!;
+  const titles = () => svg.find((x: any) => x.tag === "title").map((t: any) => t.textContent);
+
+  for (let i = 0; i < 26; i++) {
+    svg.onwheel({ deltaY: -1, clientX: 400, clientY: 250, preventDefault() {} });
+  }
+  await new Promise((r) => setTimeout(r, 300));
+
+  assert.match(dom.ids.get("hint")!.textContent, /functions that read and write/);
+  assert.ok(titles().some((t: string) => /^(function|method)\s/.test(t)),
+    `no function was drawn: ${titles().slice(0, 4).join(" | ")}`);
+
+  // And one of them is the function the fixture says reads the column.
+  assert.ok(titles().some((t: string) => /getOrders|markShipped/.test(t)),
+    "the functions drawn are not the ones that touch the column");
+});
+
 test("zooming the map changes what it shows, not just its size", async () => {
   // The map IS the levels of detail: services, then the tables they share, then the columns
   // of those tables. If zooming only scaled the same picture it would be a diagram, not a map.

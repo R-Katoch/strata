@@ -19,6 +19,10 @@ opens as a **map of the estate** and zoom is the level of detail:
 | out  | services, and the calls between them |
 | in   | and the tables more than one service touches |
 | in further | and the columns of the most-shared tables |
+| in fully | and the functions that read and write those columns |
+
+The last level is the one that finishes the sentence. A service touching a table is an
+aggregate; the thing that actually reads a column is a function, with a file and a line.
 
 Click a service to see its routes, tables and topics; double-click to drop into the detailed
 graph of its functions and columns. Edges are directed and coloured — teal for an HTTP call,
