@@ -2345,25 +2345,11 @@ function boot(P) {
   // The graph opens on these rather than on an empty canvas and a search box. Both were
   // computed when the page was built, over the same edges everything else here uses.
   const REGIONS = P.rg || [], FLOWS = P.fl || [];
-  const tabsEl = document.getElementById("tabs");
-  let tab = REGIONS.length ? "regions" : "search";
-
-  function drawTabs() {
-    tabsEl.innerHTML = "";
-    const tabDefs = [
-      ["regions", "Regions", REGIONS.length],
-      ["flows", "Flows", FLOWS.length],
-      ["search", "Search", 0],
-    ];
-    for (const d of tabDefs) {
-      if (d[2] === 0 && d[0] !== "search") continue;
-      const b = el("button", tab === d[0] ? "on" : "", d[1] + (d[2] ? " " + d[2] : ""));
-      b.type = "button";
-      b.onclick = function () { tab = d[0]; listShown = PAGE; drawTabs(); drawList(); };
-      tabsEl.appendChild(b);
-    }
-    q.style.display = tab === "search" ? "" : "none";
-  }
+  // The page has one search box and one answer. The tab strip that used to switch a sidebar
+  // between Regions, Flows and Search went with the sidebar; the variable survives only
+  // because the region and flow views still read it to know they are showing.
+  let tab = "search";
+  function drawTabs() { /* no tab strip: there is one way in */ }
 
   /** Draw a region: its best-connected members and the calls between them. */
   function showRegion(r) {
@@ -2515,7 +2501,6 @@ function boot(P) {
     draw();
   }
   drawBar();
-  drawTabs();
   drawList();
   if (mode === "map") drawMapDetail(null); else drawDetail();
   // The diagram is built and ready; it is simply not what the page opens on.

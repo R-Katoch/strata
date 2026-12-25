@@ -115,14 +115,11 @@ function stubDom(html: string): { ids: Map<string, any>; run: () => Promise<void
     createElementNS: (_ns: string, t: string) => make(t),
     createTextNode: (t: string) => ({ tag: "#text", children: [], textContent: String(t), find: () => [] }),
   };
-  for (const id of ["stats", "map", "shared", "lineage", "gaps", "repos", "fresh", "q", "exp",
-                    "hits", "expMain", "gq", "canvas", "bar", "hint", "sharedCap", "tabs",
-                    // The answer-first chrome. A missing id makes getElementById return null
-                    // and the whole script throw at boot, which looks like twelve unrelated
-                    // failures rather than one.
-                    "ask", "answer", "egs", "more", "legend"]) {
-    ids.set(id, make("div"));
-  }
+  // Only the ids the PAGE actually declares. A hand-written list invents elements the real
+  // document does not have, and the script then boots in the test and throws in a browser —
+  // which is exactly what happened: `tabs` was deleted from the markup, the stub kept
+  // supplying one, and every test passed while the page died on open.
+  for (const m of html.matchAll(/\bid="([^"]+)"/g)) ids.set(m[1]!, make("div"));
   const grab = (id: string): string => {
     const m = new RegExp(`<script id="${id}"[^>]*>([\\s\\S]*?)</script>`).exec(html);
     return m?.[1] ?? "";
@@ -372,11 +369,11 @@ test("zooming the map changes what it shows, not just its size", async () => {
   assert.match(hint(), /tables/);
 });
 
-test("the graph opens on named regions rather than an empty canvas", async () => {
-  // An explorer that opens on a search box asks the reader to already know the name of the
-  // thing they are looking for. Regions and flows are what give it somewhere to start.
+test("the page gives somewhere to start without knowing a name", async () => {
+  // A search box on its own asks the reader to already know what they are looking for.
+  // Regions used to answer that from a sidebar tab; the examples answer it now, and the
+  // regions still exist for the diagram to open on.
   const { ix, g } = fixture();
-  // Enough call edges for a region to exist at all.
   for (let i = 0; i < 8; i++) {
     g.nodes.push({ id: `api:pay/p${i}.ts:step${i}`, repo: "api", ref: "main", path: `pay/p${i}.ts`, name: `step${i}`, kind: "function", line: 1, endLine: 5, exported: true });
   }
@@ -388,17 +385,10 @@ test("the graph opens on named regions rather than an empty canvas", async () =>
 
   const dom = stubDom(renderPage(buildUiData(ix, g, "test"), pack));
   await dom.run();
-  const tabs = dom.ids.get("tabs")!.textContent;
-  assert.ok(/Regions/.test(tabs), `the sidebar offers no regions: ${tabs}`);
-  // The list is shown without anybody typing.
-  const listed = dom.ids.get("hits")!.find((x: any) => x.tag === "button");
-  assert.ok(listed.length > 0, "the regions list rendered nothing");
-
-  // Clicking one draws it.
-  listed[0].onclick();
-  await new Promise((r) => setTimeout(r, 200));
-  const drawn = dom.ids.get("canvas")!.find((x: any) => x.tag === "circle").length;
-  assert.ok(drawn > 1, `clicking a region drew ${drawn} node(s)`);
+  const egs = dom.ids.get("egs")!.find((x: any) => x.tag === "button");
+  assert.ok(egs.length >= 2, `only ${egs.length} starting point(s) offered`);
+  // They are real things from this estate, not placeholder text.
+  assert.ok(egs.every((b: any) => b.textContent.length > 1));
 });
 
 test("the page opens on a question, with real things to try", async () => {
@@ -618,4 +608,19 @@ test("a diagram is offered, never forced", async () => {
   await diagram();
   assert.equal(dom.ids.get("exp")!.hidden, false);
   assert.ok(canvas().nodes > 1, `the diagram drew ${canvas().nodes} node(s)`);
+});
+
+test("every element the script reaches for exists in the page", () => {
+  // `document.getElementById` returns null for an element that is not there, and the next
+  // line sets a property on it — so the whole script dies at boot and the page shows
+  // nothing. It is invisible to a test whose DOM invents whatever is asked for, which is how
+  // a dead `tabs` reference shipped.
+  const { ix, g } = fixture();
+  const html = renderPage(buildUiData(ix, g, "test"), packExplorer(ix, g));
+  const script = /<script>([\s\S]*)<\/script>/.exec(html)?.[1] ?? "";
+  const wanted = [...new Set([...script.matchAll(/getElementById\("([^"]+)"\)/g)].map((m) => m[1]!))];
+  const present = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]!));
+  assert.ok(wanted.length > 5, "no element lookups found — this check has stopped working");
+  assert.deepEqual(wanted.filter((id) => !present.has(id)), [],
+    "the script reaches for an element the page does not declare");
 });
