@@ -254,10 +254,20 @@ export function callers(
      n.name.toLowerCase().endsWith(`.${wanted}`)));
 
   const inbound = new Map<string, string[]>();
+  /**
+   * Edges that reached this target by matching a BARE method name.
+   *
+   * `log.info()` resolves to the only `info` in the repository when nothing identified what
+   * `log` is. That is an inference, and usually a good one — but it is a different kind of
+   * claim from `AlertClient.raise`, where the receiver's type named the class, and an answer
+   * that mixes them without saying so overstates what it knows.
+   */
+  const inferredInto = new Set<string>();
   for (const e of g.edges) {
     if (e.kind !== "calls" || !e.to) continue;
     if (opts.ref && e.ref !== opts.ref) continue;
     const k = key(e.ref, e.to);
+    if (e.unknownReceiver) inferredInto.add(k);
     const list = inbound.get(k);
     if (list) list.push(key(e.ref, e.from)); else inbound.set(k, [key(e.ref, e.from)]);
   }
@@ -316,6 +326,12 @@ export function callers(
     // reader to grep. Naming the close matches turns a dead end into the next query.
     const near = nearestNames(g.nodes.map((n) => n.name), target);
     if (near.length) blindSpots.push(`did you mean: ${near.join(", ")}`);
+  }
+  const inferredSeeds = seeds.filter((x) => inferredInto.has(key(x.ref, x.id))).length;
+  if (inferredSeeds) {
+    blindSpots.push(`some of these reached ${target} by matching a bare method name on an ` +
+      `object whose type nothing identified — a reasonable inference, not a call site that ` +
+      `names this function`);
   }
   if (g.calls.ambiguous) {
     blindSpots.push(`${g.calls.ambiguous} call site(s) name a function defined in more than one ` +

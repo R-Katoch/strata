@@ -685,11 +685,21 @@ export function resolveEdges(
     if (list) list.push(entry); else qualified.set(n.name, [entry]);
   }
 
+  /** What each symbol IS, so a call is never resolved to something that cannot be called. */
+  const kindOf = new Map(nodes.map((n) => [n.id, n.kind]));
+
   let resolved = 0, ambiguous = 0, external = 0, crossRepo = 0, unknownReceiver = 0;
   const out = edges.map((e) => {
     if (e.to || !e.raw) return e;
 
-    const hits = byScope.get(`${e.repo}|${e.ref}`)?.get(e.raw);
+    let hits = byScope.get(`${e.repo}|${e.ref}`)?.get(e.raw);
+    // A `const` holds a value, not a body. When several definitions compete, the ones that
+    // cannot be called are not candidates — `t` is a local `const` in 34 files, and every
+    // `t(...)` in the estate was being reported as ambiguous between all of them.
+    if (hits && hits.length > 1) {
+      const callable = hits.filter((id) => kindOf.get(id) !== "const");
+      if (callable.length) hits = callable;
+    }
     if (hits?.length === 1) { resolved++; return { ...e, to: hits[0]! }; }
 
     // Same-scope lookup failed or was ambiguous. A qualified name gets a second chance across

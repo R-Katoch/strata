@@ -472,3 +472,27 @@ test("a method on an unidentified receiver is counted apart from a real ambiguit
   assert.equal(r.unknownReceiver, 1);
   assert.equal(r.ambiguous, 0);
 });
+
+test("a call never resolves to a const — a const holds a value, not a body", () => {
+  // `t` is a local `const` in 34 files of this estate, and every `t(...)` anywhere was being
+  // reported as ambiguous between all of them. A const is not a candidate for a call.
+  const a = extractSymbols("svc", "main", "", "a.js", `const t = 5;\nfunction go() { return t(); }`);
+  const b = extractSymbols("svc", "main", "", "b.js", `const t = 6;`);
+  const c = extractSymbols("svc", "main", "", "c.js", `function t() { return 1; }`);
+  const r = resolveEdges([...a.nodes, ...b.nodes, ...c.nodes],
+    [...a.edges, ...b.edges, ...c.edges]);
+  assert.equal(r.ambiguous, 0);
+  assert.equal(r.resolved, 1, "the one callable definition is the answer");
+  const edge = r.edges.find((e) => e.raw === "t" && e.kind === "calls");
+  assert.ok(edge?.to?.includes("c.js"), `resolved to ${edge?.to} instead of the function`);
+});
+
+test("competing callables are still ambiguous once the consts are set aside", () => {
+  const a = extractSymbols("svc", "main", "", "a.js", `const t = 5;\nfunction go() { return t(); }`);
+  const b = extractSymbols("svc", "main", "", "b.js", `function t() {}`);
+  const c = extractSymbols("svc", "main", "", "c.js", `function t() {}`);
+  const r = resolveEdges([...a.nodes, ...b.nodes, ...c.nodes],
+    [...a.edges, ...b.edges, ...c.edges]);
+  assert.equal(r.ambiguous, 1);
+  assert.equal(r.resolved, 0);
+});
