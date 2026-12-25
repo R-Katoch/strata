@@ -72,7 +72,7 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     strata pipeline                   every Kafka topic and warehouse sink found
 
   Deployment — what each service actually runs with
-    strata environments               every environment, and how many apps each runs
+    strata environments [--all-branches]  every environment, and how many apps each runs
     strata deploy <app> [--env E]     one app's variables, side by side across environments
     strata env <VAR_NAME>             what a variable is set to, wherever it is set
     strata env-diff <envA> <envB>     which apps are on in one environment and not the other
@@ -1206,11 +1206,10 @@ async function main(): Promise<number> {
 
   if (cmd === "deploy" || cmd === "env" || cmd === "environments" || cmd === "env-diff") {
     if (cmd === "environments") {
-      const a = environments(ix);
-      const label = environmentLabel(ix);
+      const a = environments(ix, flag(argv, "all-branches") ? { allBranches: true } : {});
       show(a, a.result.length
         ? [`${a.result.length} environment(s):`, ``,
-           ...a.result.map((e) => `  ${label(e.name, e.ref).padEnd(26)} runs as ${e.runsAs.padEnd(12)}` +
+           ...a.result.map((e) => `  ${e.name.padEnd(18)} runs as ${e.runsAs.padEnd(12)}` +
              `${e.cluster ? ` on ${e.cluster.padEnd(16)}` : ""}` +
              `${e.apps} app(s) on, ${e.disabled} off` +
              `${e.enabled ? "" : "   [this overlay is itself switched OFF]"}`)]
@@ -1239,10 +1238,14 @@ async function main(): Promise<number> {
     if (cmd === "env") {
       if (!requireArg(argv, "env", "variable")) return 2;
       const a = envValue(ix, argv[1]!);
-      const label = environmentLabel(ix);
+      const seen = new Map<string, number>();
+      for (const r of a.result) seen.set(r.environment, (seen.get(r.environment) ?? 0) + 1);
+      // The branch only where it earns its place: where two of them disagree about a value.
+      const label = (r: { environment: string; ref: string }): string =>
+        (seen.get(r.environment) ?? 1) > 1 ? `${r.environment}@${r.ref}` : r.environment;
       show(a, a.result.length
         ? [`${argv[1]} is set in ${a.result.length} place(s):`, ``,
-           ...cut(a.result.map((r) => `  ${label(r.environment, r.ref).padEnd(26)} ${r.app.padEnd(28)} ` +
+           ...cut(a.result.map((r) => `  ${label(r).padEnd(26)} ${r.app.padEnd(28)} ` +
              `${r.value !== undefined ? `= ${r.value}` : `-- ${r.unresolved}`}` +
              `${r.conditional ? `   [only when ${r.conditional}]` : ""}`), limit, "setting(s)")]
         : [`${argv[1]} is not set by any indexed deployment.`], json);

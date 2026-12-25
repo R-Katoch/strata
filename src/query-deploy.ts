@@ -150,8 +150,27 @@ export function envValue(
   }
   const wanted = name.toUpperCase();
   const rows = d.resolved.filter((r) => r.name.toUpperCase() === wanted);
-  const result = rows.map(toRow).sort((a, b) =>
-    a.app.localeCompare(b.app) || a.environment.localeCompare(b.environment));
+
+  // Two branches of a deploy repository describe the same environment, so the same setting
+  // arrives twice. When they AGREE that is one fact and should be one row; when they differ
+  // the branch is the point, and both rows stay.
+  const byValue = new Map<string, DeployRow[]>();
+  for (const r of rows.map(toRow)) {
+    const k = `${r.environment}|${r.app}|${r.name}`;
+    const list = byValue.get(k) ?? [];
+    list.push(r);
+    byValue.set(k, list);
+  }
+  const result: DeployRow[] = [];
+  let collapsed = 0;
+  for (const list of byValue.values()) {
+    const distinct = new Map(list.map((r) => [`${r.value ?? ""}|${r.unresolved ?? ""}`, r]));
+    if (distinct.size === 1) { result.push(list[0]!); collapsed += list.length - 1; }
+    else result.push(...distinct.values());
+  }
+  result.sort((a, b) =>
+    a.app.localeCompare(b.app) || a.environment.localeCompare(b.environment)
+    || a.ref.localeCompare(b.ref));
 
   const blindSpots: string[] = [];
   if (!result.length) {
@@ -161,6 +180,11 @@ export function envValue(
       ? `no variable is named exactly "${name}". Close: ${near.join(", ")}`
       : `"${name}" is not set by any indexed deployment — it may come from a mounted secret, ` +
         `which names the variable but never its value`);
+  }
+  if (collapsed) {
+    blindSpots.push(`${collapsed} row(s) hidden: more than one branch of the deploy ` +
+      `repository describes the same environment and they agree, so each setting is listed ` +
+      `once. Where they disagree, both are shown with the branch.`);
   }
   blindSpots.push(...syncWarnings(ix, [...new Set(result.map((r) => r.environment))]));
   const values = new Set(result.map((r) => r.value).filter((v) => v !== undefined));
@@ -182,8 +206,12 @@ function toRow(r: ResolvedEnvVar): DeployRow {
 }
 
 /** Every environment the deploy repo describes, and what it runs. */
-export function environments(ix: Index): Answer<Array<{
-  repo: string; ref: string;
+export function environments(ix: Index, opts: { allBranches?: boolean } = {}): Answer<Array<{
+  repo: string;
+  /** The branch this description was read from. */
+  ref: string;
+  /** Other branches that describe the same environment, when there are any. */
+  alsoOn: string[];
   name: string; cluster?: string; runsAs: string; enabled: boolean; apps: number; disabled: number;
 }>> {
   const d = ix.deploy;
@@ -193,16 +221,68 @@ export function environments(ix: Index): Answer<Array<{
       blindSpots: ["no deployment repo is indexed — add it to graph.yml and run `strata build`"],
     };
   }
-  const result = d.environments.map((e) => ({
-    repo: e.repo, ref: e.ref,
-    name: e.name,
-    ...(e.cluster ? { cluster: e.cluster } : {}),
-    runsAs: e.runsAs,
-    enabled: e.enabled,
-    apps: e.apps.filter((a) => a.enabled).length,
-    disabled: e.apps.filter((a) => !a.enabled).length,
-  })).sort((a, b) => a.name.localeCompare(b.name) || a.ref.localeCompare(b.ref));
-  return { result, freshness: [], blindSpots: syncWarnings(ix) };
+
+  /**
+   * ONE row per environment, not one per branch of the deploy repository.
+   *
+   * A deploy repo keeps every environment's description on every branch, so indexing two
+   * branches produced two rows for each environment and a label — `gcp-dev@argo-master` —
+   * that a reader had to decode: it meant "gcp-dev, as the argo-master branch describes
+   * it", which is a sentence, not a name. Where the branches disagree that is a FINDING,
+   * reported in words below, and not a suffix on every row.
+   */
+  const byName = new Map<string, typeof d.environments>();
+  for (const e of d.environments) {
+    const list = byName.get(e.name) ?? [];
+    list.push(e);
+    byName.set(e.name, list);
+  }
+
+  const disagree: string[] = [];
+  const result: Array<{
+    repo: string; ref: string; alsoOn: string[]; name: string; cluster?: string;
+    runsAs: string; enabled: boolean; apps: number; disabled: number;
+  }> = [];
+
+  for (const [name, all] of byName) {
+    const enabledOn = (e: typeof all[number]): string[] =>
+      e.apps.filter((a) => a.enabled).map((a) => a.name).sort();
+    // The branch the index was told about first — the reader's own declared primary.
+    const order = ix.refs.filter((r) => r.repo === all[0]!.repo).map((r) => r.ref);
+    const pick = [...all].sort((a, b) => order.indexOf(a.ref) - order.indexOf(b.ref))[0]!;
+    const shown = opts.allBranches ? all : [pick];
+
+    if (all.length > 1) {
+      const base = new Set(enabledOn(pick));
+      for (const other of all) {
+        if (other.ref === pick.ref) continue;
+        const theirs = new Set(enabledOn(other));
+        const only = [...theirs].filter((x) => !base.has(x));
+        const missing = [...base].filter((x) => !theirs.has(x));
+        if (!only.length && !missing.length) continue;
+        disagree.push(`${name}: the "${pick.ref}" and "${other.ref}" branches of ` +
+          `${pick.repo} describe it differently — ${other.ref} also runs ` +
+          `${only.length} app(s)${only.length ? ` (${only.slice(0, 4).join(", ")})` : ""}` +
+          `${missing.length ? `, and does not run ${missing.length} that ${pick.ref} does` : ""}. ` +
+          `These rows follow "${pick.ref}"; pass --all-branches to see both.`);
+      }
+    }
+
+    for (const e of shown) {
+      result.push({
+        repo: e.repo, ref: e.ref,
+        alsoOn: all.filter((x) => x.ref !== e.ref).map((x) => x.ref),
+        name: e.name,
+        ...(e.cluster ? { cluster: e.cluster } : {}),
+        runsAs: e.runsAs,
+        enabled: e.enabled,
+        apps: e.apps.filter((a) => a.enabled).length,
+        disabled: e.apps.filter((a) => !a.enabled).length,
+      });
+    }
+  }
+  result.sort((a, b) => a.name.localeCompare(b.name) || a.ref.localeCompare(b.ref));
+  return { result, freshness: [], blindSpots: [...disagree, ...syncWarnings(ix)] };
 }
 
 /**

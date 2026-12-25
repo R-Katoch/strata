@@ -4,7 +4,9 @@ import {
   extractDeploy, readTemplate, readValueFileChain, resolveTemplate, mergeValues, fillChain, dig,
   environmentOfPath, expandRanges,
 } from "../src/deploy.js";
-import { attributeWorkloads, clusterService, serviceUrlHints } from "../src/query-deploy.js";
+import {
+  attributeWorkloads, clusterService, serviceUrlHints, environments,
+} from "../src/query-deploy.js";
 
 /**
  * The deployment layer is the only thing that can say what a configured value IS.
@@ -825,4 +827,32 @@ test("a variable pointing at two services in different environments is not a hin
   assert.equal(hints["GOOD_URL"], "demand");
   assert.equal(hints["SPLIT_URL"], undefined);
   assert.ok(rejected.some((r) => r.startsWith("SPLIT_URL")));
+});
+
+test("an environment is one row, however many branches describe it", () => {
+  // A deploy repository keeps every environment's description on every branch, so indexing
+  // two branches produced two rows per environment labelled `gcp-dev@argo-master` — which
+  // is a sentence ("gcp-dev, as the argo-master branch describes it"), not a name, and a
+  // reader should not have to decode a label.
+  const ix = indexWith([], ["orders"]);
+  ix.refs.push({ repo: "gitops", ref: "main", sha: "a", remoteSha: "", remoteChecked: false,
+    behind: 0, files: 1, indexedAt: "" });
+  ix.refs.push({ repo: "gitops", ref: "release", sha: "b", remoteSha: "", remoteChecked: false,
+    behind: 0, files: 1, indexedAt: "" });
+  const env = (ref: string, apps: string[]) => ({
+    repo: "gitops", ref, name: "prod", enabled: true, runsAs: "production",
+    path: "p", config: "prod",
+    apps: apps.map((name) => ({ name, chart: name, enabled: true })),
+  });
+  ix.deploy!.environments = [env("main", ["orders"]), env("release", ["orders", "billing"])] as never;
+
+  const one = environments(ix);
+  assert.deepEqual(one.result.map((e) => e.name), ["prod"], "one environment, one row");
+  assert.equal(one.result[0]?.ref, "main", "it follows the first branch the index was given");
+  // The disagreement is a finding, in words, not a suffix on every row.
+  assert.ok(one.blindSpots.some((b) => /describe it differently/.test(b) && b.includes("billing")),
+    one.blindSpots.join(" | "));
+
+  // And both are still reachable when somebody asks for them.
+  assert.equal(environments(ix, { allBranches: true }).result.length, 2);
 });

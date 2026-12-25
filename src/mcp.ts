@@ -582,10 +582,9 @@ async function call(cfg: GraphConfig, name: string, args: Record<string, unknown
 
     if (name === "strata_environments") {
       const a = environments(ix);
-      const label = environmentLabel(ix);
       return text((a.result.length
         ? [`${a.result.length} environment(s):`,
-           ...a.result.map((e) => `  ${label(e.name, e.ref)} — runs as ${e.runsAs}` +
+           ...a.result.map((e) => `  ${e.name} — runs as ${e.runsAs}` +
              `${e.cluster ? ` on ${e.cluster}` : ""}, ${e.apps} app(s) on, ${e.disabled} off` +
              `${e.enabled ? "" : " [this overlay is itself switched OFF]"}`)]
         : [`No environment is described by any indexed repo.`]).join("\n") + footer(a));

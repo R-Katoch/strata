@@ -1355,8 +1355,12 @@ function boot(P) {
     if (envFilter === null) return "";
     const e = envOf(envFilter);
     if (!e) return "";
+    // Which branch this reading came from, said once, here — rather than on every option.
+    const others = ENVS.filter(function (x) { return x.n === e.n && x.ref !== e.ref; });
     return "  ·  " + e.n + " runs " + e.sv.length + " of the " + MAP.sv.length
-      + " indexed service(s)"
+      + " indexed service(s), as the " + e.ref + " branch describes it"
+      + (others.length ? " (" + others.map(function (x) { return x.ref; }).join(", ")
+          + " describes it differently)" : "")
       + (e.u ? "  ·  " + e.u + " app(s) across all environments come from repositories this "
              + "index does not cover, so they are on no map" : "");
   }
