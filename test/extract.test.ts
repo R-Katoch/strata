@@ -336,3 +336,36 @@ test("the same CTE name with two different bodies resolves only what they agree 
   assert.equal(hits.some((h) => /through the subquery/.test(h.evidence)
     && h.table === "trips" && h.column === "name"), true);
 });
+
+test("a bare column belongs to the query it sits in, not to the whole statement", () => {
+  // A WITH chain is not one query over every table it mentions — it is several, each over
+  // its own. Offering all of them as candidates made an unqualified column ambiguous between
+  // six tables when the SELECT using it joined two, and SQL itself would have rejected the
+  // statement if that were really so.
+  const src = [
+    "const Q = `WITH recent AS (SELECT t.trip_id, t.rider_id FROM trips t WHERE t.live = 1),",
+    "  priced AS (SELECT r.trip_id, p.fare FROM recent r JOIN prices p ON p.trip_id = r.trip_id)",
+    "  SELECT fare, name FROM priced JOIN riders rd ON rd.id = priced.trip_id`;",
+  ].join("\n");
+  const { hits, unsure } = extractSql(src, "report.ts");
+  // `name` is only in riders at the outer level; `prices` and `trips` are not candidates.
+  assert.equal(hits.find((h) => h.column === "name")?.table, "riders");
+  assert.equal(unsure.some((u) => /`name` is not qualified/.test(u.why)), false,
+    `name was left ambiguous: ${unsure.map((u) => u.why).join("; ")}`);
+  // And the inner levels still resolve against their own tables.
+  assert.equal(hits.find((h) => h.column === "live")?.table, "trips");
+  assert.equal(hits.find((h) => h.column === "fare" && h.table === "prices")?.table, "prices");
+});
+
+test("a bind parameter and a no-argument function are never columns", () => {
+  // `WHERE a.type = $owner_type` names a placeholder the driver fills in; `current_date`
+  // takes no parentheses to recognise it by. Both were reported as unqualified columns of
+  // whichever tables the statement happened to name.
+  const src = "const q = `SELECT o.id FROM orders o JOIN riders r ON r.id = o.rider_id "
+    + "WHERE o.type = $owner_type AND o.at > current_date AND o.x = :limit`;";
+  const { unsure } = extractSql(src, "a.ts");
+  for (const bad of ["owner_type", "current_date", "limit"]) {
+    assert.equal(unsure.some((u) => u.why.includes("`" + bad + "`")), false,
+      `${bad} was read as a column: ${unsure.map((u) => u.why).join("; ")}`);
+  }
+});

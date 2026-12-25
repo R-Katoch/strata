@@ -48,6 +48,15 @@ export interface Extraction {
 }
 
 const IDENT = "[A-Za-z_][A-Za-z0-9_]*";
+/**
+ * Words that can follow a table name but are never its alias.
+ *
+ * Without this the optional alias group swallows the next keyword, and the regex then
+ * resumes PAST it — so the table on the other side of a JOIN disappears from the statement.
+ */
+const AFTER_TABLE = "(?:join|inner|left|right|full|cross|outer|natural|lateral|on|using|where"
+  + "|group|order|having|limit|offset|union|intersect|except|set|values|returning|window"
+  + "|for|into|with|select|and|or|not|is|as)\\b";
 const QUOTED = `(?:"[^"]+"|\`[^\`]+\`|\\[[^\\]]+\\]|${IDENT})`;
 
 /** `schema.table` → `table`; strips quoting. Comparison is lowercase everywhere. */
@@ -55,6 +64,19 @@ function bare(name: string): string {
   const last = name.split(".").pop() ?? name;
   return last.replace(/^["`\[]|["`\]]$/g, "").toLowerCase();
 }
+
+/**
+ * Functions and keywords that look exactly like a bare column.
+ *
+ * `current_date` takes no arguments, so the positional "followed by a parenthesis" test that
+ * catches every other function cannot see it, and it was reported as a column of whichever
+ * tables the statement happened to name.
+ */
+const NO_ARG_FUNCTIONS: ReadonlySet<string> = new Set([
+  "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp",
+  "current_user", "session_user", "system_user", "current_schema", "current_catalog",
+  "current_role", "user", "excluded", "filter", "default",
+]);
 
 /** A table name that is not really one — SQL keywords caught by a FROM/JOIN pattern. */
 const NOT_A_TABLE = new Set([
@@ -437,8 +459,13 @@ function tablesIn(sql: string, extraCtes?: Set<string>): Array<{ table: string; 
   // across the whole FILE cover that; a CTE name is not reused as a real table in practice.
   if (extraCtes) for (const n of extraCtes) ctes.add(n);
   const out: Array<{ table: string; alias: string }> = [];
+  // The alias must not be a KEYWORD. In `FROM priced JOIN riders rd` the optional alias
+  // group matched the word JOIN, the match consumed it, and `riders` was never seen as a
+  // table at all — so every column of it became unqualified and every use of `rd` became an
+  // undeclared qualifier.
   const re = new RegExp(
-    `\\b(?:from|join|into|update)\\s+(${QUOTED}(?:\\.${QUOTED})?)(?:\\s+(?:as\\s+)?(${IDENT}))?`,
+    `\\b(?:from|join|into|update)\\s+(${QUOTED}(?:\\.${QUOTED})?)` +
+    `(?:\\s+(?:as\\s+)?(?!${AFTER_TABLE})(${IDENT}))?`,
     "gi",
   );
   let m: RegExpExecArray | null;
@@ -506,6 +533,13 @@ function scanClause(
     const col = (m[2] ?? "").toLowerCase();
     const hitLine = lineAt(m.index);
     if (!col || NOT_A_TABLE.has(col) || SQL_WORDS.has(col) || col.length < 2) continue;
+    // A bind parameter is not a column. `WHERE ba.type_of_owner = $owner_type` names a
+    // placeholder the driver fills in — `$x`, `:x` and `@x` across the drivers in this
+    // estate — and reading it as an unqualified column invented a gap every time.
+    const before = clause[m.index - 1];
+    if (before === "$" || before === ":" || before === "@") continue;
+    // A function that takes no arguments and therefore no parentheses to recognise it by.
+    if (NO_ARG_FUNCTIONS.has(col)) continue;
     // `lpad(x, 2)` is a function call, not a column. Checked positionally rather than against
     // a list of function names, because every dialect adds its own and a list is never done.
     if (clause[re.lastIndex] === "(") continue;
@@ -804,6 +838,48 @@ function sqlStatements(src: string): Array<{ text: string; line: number }> {
  * were read correctly by `strata build` and not at all by the ticket overlay — the same bug,
  * fixed in one place and left in the other, with nothing to catch it.
  */
+/**
+ * A statement split into the query levels it is really made of.
+ *
+ * `WITH t1 AS (…), t2 AS (…) SELECT … FROM t4 JOIN riders` is not one query over six tables:
+ * it is five queries, each over its own. Collecting every FROM in the fragment and offering
+ * all of them as candidates for every bare column made `rider_id` ambiguous between six
+ * tables when the SELECT that used it joined two — and SQL would have rejected the statement
+ * if it were truly ambiguous.
+ *
+ * Each level keeps its ORIGINAL offsets: a fact still reports the line it is on, so the
+ * evidence a reader checks is the line they would open.
+ */
+export function queryLevels(sql: string): Array<{ text: string; at: number }> {
+  const bodies: Array<{ from: number; to: number }> = [];
+  for (const m of sql.matchAll(new RegExp(`\\b(?:${IDENT})\\s+as\\s*\\(`, "gi"))) {
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    for (let i = open; i < sql.length; i++) {
+      if (sql[i] === "(") depth++;
+      else if (sql[i] === ")") {
+        depth--;
+        if (depth === 0) { bodies.push({ from: open + 1, to: i }); break; }
+      }
+    }
+  }
+  // Only the OUTERMOST bodies are levels of their own; one nested inside another is reached
+  // when that one is split in turn, and treating it as a sibling would scan it twice.
+  const top = bodies.filter((b) => !bodies.some((o) => o !== b && o.from < b.from && b.to < o.to));
+  if (!top.length) return [{ text: sql, at: 0 }];
+
+  const out: Array<{ text: string; at: number }> = [];
+  for (const b of top) out.push({ text: sql.slice(b.from, b.to), at: b.from });
+  // The main query is whatever is left once the bodies are blanked — blanked, not removed,
+  // so every offset after them still points where it did.
+  let main = sql;
+  for (const b of top) {
+    main = main.slice(0, b.from) + main.slice(b.from, b.to).replace(/[^\n]/g, " ") + main.slice(b.to);
+  }
+  out.push({ text: main, at: 0 });
+  return out;
+}
+
 export function extractSql(src: string, path: string): Extraction {
   const hits: Hit[] = [];
   const unsure: Extraction["unsure"] = [];
@@ -887,9 +963,18 @@ export function extractSql(src: string, path: string): Extraction {
       }
     }
     const before = hits.length;
-    for (const c of clauses(sql)) {
-      scanClause(c.text, c.kind, tables, frag.line, hits, unsure, fileCtes, c.at, sql,
-        fileAliases, cteCols);
+    // Scanned LEVEL BY LEVEL. A bare column belongs to the tables of the query it sits in,
+    // not to every table the statement mentions — a WITH chain of five selects offered all
+    // six of its tables as candidates for each one, and SQL would have refused the statement
+    // if that were really ambiguous.
+    for (const level of queryLevels(sql)) {
+      const here = tablesIn(level.text, fileCtes);
+      // A level with no table of its own selects from a CTE; its columns resolve through the
+      // projection map, and offering the whole statement's tables would be the old bug.
+      for (const c of clauses(level.text)) {
+        scanClause(c.text, c.kind, here, frag.line, hits, unsure, fileCtes,
+          c.at + level.at, sql, fileAliases, cteCols);
+      }
     }
     if (hits.length - before > MAX_HITS_PER_STATEMENT) {
       const dropped = hits.length - before - MAX_HITS_PER_STATEMENT;
