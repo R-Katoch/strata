@@ -361,3 +361,118 @@ test("a SQL statement lands in the method that runs it, not the one before", () 
     .sort((a, b) => (a.endLine - a.line) - (b.endLine - b.line))[0];
   assert.equal(owner?.name, "Repo.markPaid");
 });
+
+/**
+ * Languages an organisation other than this one would bring.
+ *
+ * Each claims declarations only, and each has to attribute SQL to the right function — the
+ * whole reason the layer exists. A language indexed as nothing is indistinguishable from a
+ * repository that contains nothing, which is the failure that looks most like success.
+ */
+const others: Array<{ lang: string; file: string; src: string; want: string[]; tables: string[] }> = [
+  {
+    lang: "C++", file: "OrderStore.cpp",
+    src: `#include <string>
+
+class OrderStore {
+public:
+    int byId(int id) {
+        return db.query("SELECT id, sku FROM orders WHERE id = ?");
+    }
+
+    void markPaid(int id) {
+        db.exec("UPDATE orders SET paid = 1 WHERE id = ?");
+    }
+};`,
+    want: ["class:OrderStore 3-12", "method:OrderStore.byId 5-7", "method:OrderStore.markPaid 9-11"],
+    tables: ["orders"],
+  },
+  {
+    lang: "Swift", file: "OrderStore.swift",
+    src: `final class OrderStore {
+    func byId(_ id: Int) -> Order? {
+        return db.query("SELECT id, sku FROM orders WHERE id = ?")
+    }
+}`,
+    want: ["class:OrderStore 1-5", "method:OrderStore.byId 2-4"],
+    tables: ["orders"],
+  },
+  {
+    lang: "Dart", file: "order_store.dart",
+    src: `class OrderStore {
+  Future<Order> byId(int id) async {
+    return db.query("SELECT id, sku FROM orders WHERE id = ?");
+  }
+}`,
+    want: ["class:OrderStore 1-5", "method:OrderStore.byId 2-4"],
+    tables: ["orders"],
+  },
+  {
+    lang: "Groovy", file: "OrderStore.groovy",
+    src: `class OrderStore {
+    def byId(int id) {
+        sql.rows("SELECT id, sku FROM orders WHERE id = ?")
+    }
+}`,
+    want: ["class:OrderStore 1-5", "method:OrderStore.byId 2-4"],
+    tables: ["orders"],
+  },
+  {
+    lang: "Elixir", file: "order_store.ex",
+    src: `defmodule OrderStore do
+  def by_id(id) do
+    Repo.query("SELECT id, sku FROM orders WHERE id = $1", [id])
+  end
+
+  defp secret do
+    :ok
+  end
+end`,
+    want: ["class:OrderStore 1-9", "method:OrderStore.by_id 2-4", "method:OrderStore.secret 6-8"],
+    tables: ["orders"],
+  },
+  {
+    lang: "Lua", file: "store.lua",
+    src: `local function byId(id)
+  return db:query("SELECT id, sku FROM orders WHERE id = ?")
+end`,
+    want: ["function:byId 1-3"],
+    tables: ["orders"],
+  },
+  {
+    lang: "Perl", file: "Store.pm",
+    src: `package Store;
+
+sub by_id {
+    my ($id) = @_;
+    return $dbh->selectrow_hashref("SELECT id, sku FROM orders WHERE id = ?");
+}
+
+1;`,
+    want: ["class:Store 1-8", "method:Store.by_id 3-6"],
+    tables: ["orders"],
+  },
+  {
+    lang: "Shell", file: "backfill.sh",
+    src: `#!/bin/bash
+
+backfill() {
+  psql "$PG_URL" -c "UPDATE orders SET backfilled = true WHERE id > 0"
+}
+
+backfill`,
+    want: ["function:backfill 3-5"],
+    tables: ["orders"],
+  },
+];
+
+for (const o of others) {
+  test(`${o.lang}: declarations, ranges, and the tables inside them`, () => {
+    const { nodes, calls } = extractSymbols("svc", "main", "", o.file, o.src);
+    assert.deepEqual(nodes.map((n) => `${n.kind}:${n.name} ${n.line}-${n.endLine}`), o.want);
+    // Declarations only: a half-right call graph is worse than an honest absence.
+    assert.equal(calls, false);
+    const tables = [...new Set(extractSql(o.src, o.file).hits.map((h) => h.table))].sort();
+    assert.deepEqual(tables, o.tables);
+  });
+}

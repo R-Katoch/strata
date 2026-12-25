@@ -55,6 +55,23 @@ export interface LanguageShape {
   blockComment?: boolean;
   /** Ruby's `=begin` / `=end` comment block. */
   eqBeginComment?: boolean;
+  /**
+   * What opens a block an `end` closes, when the language is not Ruby.
+   *
+   * Every `end` lowers the depth, so anything that opens one has to raise it — including the
+   * constructs this file does not track. Lua's `function`/`if`/`for` are not Ruby's, and
+   * using Ruby's list there meant nothing ever opened: every declaration was closed by the
+   * `end` that belonged to it and the file indexed as empty.
+   */
+  blockOpens?: RegExp;
+  /**
+   * Does a type declared WITHOUT a block own the rest of the file?
+   *
+   * Perl's `package Store;` does, and so the subs below it are `Store::by_id` rather than
+   * free functions. Treating it as a one-line declaration lost the qualification a reader
+   * searches by.
+   */
+  fileScopedTypes?: boolean;
   /** Multi-line string forms, beyond the ordinary single-line quoted ones. */
   strings?: StringForm[];
   /**
@@ -153,6 +170,74 @@ export const SHAPES: Record<string, LanguageShape> = {
     lineComment: "#",
     blocks: "end",
     eqBeginComment: true,
+  },
+  cpp: {
+    types: [
+      /^\s*(?:template\s*<[^>]*>\s*)?(?:class|struct|union)\s+(?:[A-Z_]+\s+)?(\w+)\s*(?::|\{|$)/,
+      /^\s*namespace\s+(\w+)/,
+    ],
+    functions: [
+      // `int OrderStore::ByID(int id) {` and `void run() {`. A qualified name keeps its
+      // class, which is the thing a reader searches for.
+      /^\s*(?:(?:static|inline|virtual|explicit|constexpr|extern|friend)\s+)*[\w:<>,\s*&]+?\s+([\w:~]+)\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?(?:\{\s*.*\})?\s*\{?\s*$/,
+    ],
+    lineComment: "//",
+    blocks: "braces",
+    blockComment: true,
+    strings: ["rustRaw"],
+  },
+  swift: {
+    types: [/^\s*(?:(?:public|private|internal|fileprivate|open|final)\s+)*(?:class|struct|enum|protocol|actor|extension)\s+(\w+)/],
+    functions: [/^\s*(?:(?:public|private|internal|fileprivate|open|final|static|class|override|mutating|@\w+)\s+)*func\s+(\w+)/],
+    lineComment: "//",
+    blocks: "braces",
+    blockComment: true,
+    strings: ["tripleQuote"],
+  },
+  dart: {
+    types: [/^\s*(?:abstract\s+)?(?:class|mixin|enum|extension)\s+(\w+)/],
+    functions: [/^\s*(?:(?:static|final|const|Future<[^>]*>|void|[\w<>,?\s]+)\s+)?(\w+)\s*\([^;]*\)\s*(?:async\s*)?\{?\s*$/],
+    lineComment: "//",
+    blocks: "braces",
+    blockComment: true,
+    strings: ["tripleQuote"],
+  },
+  groovy: {
+    types: JVM_TYPES,
+    functions: [/^\s*(?:(?:public|private|protected|static|final|def|synchronized)\s+)+[\w<>\[\],.?\s]*?(\w+)\s*\([^;]*\)\s*(?:\{\s*.*\})?\s*\{?\s*$/],
+    lineComment: "//",
+    blocks: "braces",
+    blockComment: true,
+    strings: ["tripleQuote"],
+  },
+  elixir: {
+    types: [/^\s*defmodule\s+([A-Z][\w.]*)/],
+    functions: [/^\s*defp?\s+([a-z_]\w*[?!]?)/],
+    lineComment: "#",
+    blocks: "end",
+  },
+  lua: {
+    types: [],
+    // `function Store.byId(x)` and `local function helper(x)`.
+    functions: [/^\s*(?:local\s+)?function\s+([\w.:]+)/],
+    lineComment: "--",
+    blocks: "end",
+    blockOpens: /^\s*(?:local\s+)?function\b|^\s*(?:if|for|while|repeat)\b|\bdo\s*$|\bthen\s*$/,
+  },
+  perl: {
+    types: [/^\s*package\s+([A-Z][\w:]*)/],
+    functions: [/^\s*sub\s+(\w+)/],
+    lineComment: "#",
+    blocks: "braces",
+    fileScopedTypes: true,
+  },
+  shell: {
+    types: [],
+    // `deploy() {` and `function deploy {` — both forms, since both are written.
+    functions: [/^\s*(?:function\s+)?([\w.-]+)\s*\(\s*\)\s*\{/, /^\s*function\s+([\w.-]+)\s*\{/],
+    lineComment: "#",
+    blocks: "braces",
+    strings: ["heredoc"],
   },
 };
 
@@ -393,7 +478,7 @@ export function extractDeclarations(
       // so an untracked `do |x|` or `if` must still raise the depth, or its `end` closes the
       // enclosing method early and the rest of the method's work is attributed to the class.
       const ends = (code.match(RUBY_END) ?? []).length;
-      const opensBlock = RUBY_OPENS.test(code);
+      const opensBlock = (shape.blockOpens ?? RUBY_OPENS).test(code);
       // `def short; end` opens and closes on one line. The opener is pushed FIRST, then the
       // `end`s are applied, so the declaration gets the one-line range it actually has.
       if (!opensBlock) {
@@ -426,6 +511,18 @@ export function extractDeclarations(
 
     if (name) {
       const opensHere = after.includes("{");
+      if (!opensHere && kind === "class" && shape.fileScopedTypes) {
+        // `package Store;` runs to the next `package` or the end of the file. Closing it on
+        // its own line made every sub below it a free function.
+        while (open.length && open[0]!.depth < 0) {
+          const prior = open.shift()!;
+          if (!prior.reopen) prior.node.endLine = line - 1;
+        }
+        const node = push(name, kind, line);
+        open.pop();
+        if (node) open.unshift({ node, depth: -1 });
+        return;
+      }
       if (!opensHere && isBodyless(code, shape)) {
         // An interface member, an abstract method, or a Kotlin/Scala/C# expression body.
         // None of them opens a brace, so none may sit on the open stack waiting for one.

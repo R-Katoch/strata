@@ -255,7 +255,29 @@ function sqlFragments(src: string): Array<{ text: string; line: number }> {
   return stringLiterals(src).filter(({ text }) =>
     text.length >= 12 &&
     /\b(select|insert|update|delete|from|join|into)\b/i.test(text) &&
-    /\b(from|into|update|join|set)\b/i.test(text));
+    /\b(from|into|update|join|set)\b/i.test(text) &&
+    isSqlShaped(text));
+}
+
+/**
+ * Does this string have SQL's SHAPE, or is it English that happens to contain "from"?
+ *
+ * The keyword test alone passes ordinary prose — an echoed line reading "on THIS mac; from
+ * inside a container use" registered a table called `inside` with a column called `this`.
+ * Adding languages that carry more prose in strings (shell, Groovy, Perl) makes that worse,
+ * not better, so the gate asks for something prose does not have: a statement verb, or a
+ * clause keyword, or the `name AS (` of a common table expression.
+ *
+ * Deliberately NOT "must contain SELECT". Half the queries in this estate are composed from
+ * fragments, and a fragment that is only `FROM trips t JOIN riders r ON …` is real SQL whose
+ * verb lives in another constant.
+ */
+function isSqlShaped(text: string): boolean {
+  if (/\b(select|insert|update|delete|merge|truncate|create|alter|drop)\b/i.test(text)) return true;
+  if (/\b(where|having|values|join|limit|offset|returning|on\s+conflict)\b/i.test(text)) return true;
+  if (/\b(group|order|partition)\s+by\b/i.test(text)) return true;
+  // A CTE or derived-table fragment: `ft AS ( … )`.
+  return /\b\w+\s+as\s*\(/i.test(text);
 }
 
 /**
