@@ -571,3 +571,74 @@ test("a secret is not an app, and is never counted as one that could not be matc
   const { unattributed } = attributeWorkloads(ix, new Map());
   assert.deepEqual(unattributed, []);
 });
+
+/**
+ * Expressions whose SHAPE must be recognised before any value is taken from them.
+ *
+ * Coalescing every `.Values.x` in any expression produced a bare fragment where a rendered
+ * string belonged, and a ternary's true branch whatever the test said. Both read exactly like
+ * a fact from the cluster.
+ */
+test("a printf renders, it does not return its first argument", () => {
+  assert.deepEqual(
+    resolveTemplate('{{ printf "%s-%s" .Values.prefix .Values.name }}',
+      { prefix: "webhook", name: "fast" }),
+    { value: "webhook-fast", from: "prefix" });
+});
+
+test("a ternary is not resolved at all, rather than resolved to its first branch", () => {
+  const r = resolveTemplate("{{ ternary .Values.a .Values.b .Values.useA }}",
+    { a: "A", b: "B", useA: false });
+  assert.equal(r.value, undefined, "a ternary must not be answered from its true branch");
+  assert.equal(r.from, "a");
+});
+
+test("a comparison is not mistaken for the value it compares", () => {
+  const r = resolveTemplate('{{ eq .Values.region "eu" }}', { region: "ap" });
+  assert.equal(r.value, undefined);
+});
+
+test("a pass-through filter does not stop a plain reference resolving", () => {
+  assert.equal(resolveTemplate("{{ .Values.host | quote }}", { host: "db" }).value, "db");
+  assert.equal(resolveTemplate("{{ .Values.port | int }}", { port: 5432 }).value, "5432");
+});
+
+test("`default` is still honoured when another filter follows it", () => {
+  // The old rule only matched `| default` at the very END, so this came back unresolved.
+  assert.equal(resolveTemplate('{{ .Values.missing | default "3000" | quote }}', {}).value, "3000");
+  assert.equal(resolveTemplate("{{ .Values.a | default .Values.b }}", { b: "fallback" }).value,
+    "fallback");
+  assert.equal(resolveTemplate("{{ .Values.a | default .Values.b }}", { a: "first", b: "x" }).value,
+    "first");
+});
+
+test("coalesce takes the first argument that has a value", () => {
+  assert.equal(resolveTemplate("{{ coalesce .Values.a .Values.b .Values.c }}",
+    { b: "second" }).value, "second");
+  assert.equal(resolveTemplate("{{ coalesce .Values.a .Values.b }}", {}).value, undefined);
+});
+
+test("an environment that syncs from another branch says so on every answer", () => {
+  // ArgoCD's `targetRevision` names the branch a cluster actually pulls. Indexing a different
+  // branch of the deploy repo still produces values — they are just somebody else's. Without
+  // this the reader has no way to tell, and the answer looks like the cluster's own truth.
+  const files = estate();
+  files.set("argocdproj/overlays/values.yaml", `overlays:
+- name: prod
+  enabled: true
+  config: prod
+  env: production
+  targetRevision: master
+- name: dev
+  enabled: true
+  config: dev
+  env: development
+  targetRevision: argo-dev`);
+  const f = extractDeploy("gitops", "argo-dev", files);
+
+  const prod = f.environments.find((e) => e.name === "prod");
+  assert.equal(prod?.targetRevision, "master");
+  assert.equal(f.gaps.some((g) => /prod syncs from "master", not "argo-dev"/.test(g.why)), true);
+  // `dev` syncs from the branch that was read, so it has nothing to warn about.
+  assert.equal(f.gaps.some((g) => /^dev syncs/.test(g.why)), false);
+});

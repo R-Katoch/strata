@@ -9,7 +9,7 @@ import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, ty
 import { staleness, type Index } from "./index-model.js";
 import { serve } from "./mcp.js";
 import {
-  deployOf, envValue, environments, envDiff, servicesByEnvironment, appDirsOf,
+  deployOf, envValue, environments, envDiff, servicesByEnvironment, appDirsOf, syncWarnings,
 } from "./query-deploy.js";
 import { runInit, loadState } from "./init.js";
 import {
@@ -816,6 +816,7 @@ async function main(): Promise<number> {
       const covered = servicesByEnvironment(ix, appDirsOf(loadGraph(cfg)),
         cfg.patterns.deployAliases ?? {});
       for (const b of covered.blindSpots) console.log(`    ${b}`);
+      for (const w of syncWarnings(ix)) console.log(`    ${w}`);
     } else {
       console.log(`\n  no deployment layer — nothing indexed describes what a service runs ` +
         `with, so every \`process.env.X\` is a dead end. Add the repo that holds the Helm ` +

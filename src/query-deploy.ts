@@ -22,6 +22,29 @@ export interface DeployRow {
   where: string;
 }
 
+/**
+ * Environments whose values were read from a branch they do not sync from.
+ *
+ * ArgoCD's `targetRevision` names the branch a cluster actually pulls. When the deploy repo
+ * was indexed on a different branch, every value for that environment is the other branch's —
+ * which may be identical and may not. The answer has to say so, every time, because the
+ * reader has no other way to tell.
+ */
+export function syncWarnings(ix: Index, environments?: string[]): string[] {
+  const d = ix.deploy;
+  if (!d) return [];
+  const want = environments?.length ? new Set(environments) : null;
+  const seen = new Map<string, string>();
+  for (const e of d.environments) {
+    if (!e.targetRevision || e.targetRevision === e.ref) continue;
+    if (want && !want.has(e.name)) continue;
+    seen.set(`${e.name}|${e.targetRevision}|${e.ref}`,
+      `${e.name} syncs from "${e.targetRevision}"; these values were read from "${e.ref}". ` +
+      `They match only if those two branches agree — index "${e.targetRevision}" to be sure.`);
+  }
+  return [...seen.values()];
+}
+
 /** Everything one app is given, per environment, with the environments side by side. */
 export function deployOf(
   ix: Index, app: string, opts: { environment?: string; ref?: string } = {},
@@ -91,6 +114,7 @@ export function deployOf(
 
   // A variable that differs between environments is the one that causes the incident, so it
   // is called out rather than left to be spotted in a table.
+  blindSpots.push(...syncWarnings(ix, environments));
   const differs = vars.filter((v) => new Set(Object.values(v.byEnv)).size > 1);
   if (differs.length) {
     blindSpots.push(`${differs.length} variable(s) differ between environments: ` +
@@ -136,6 +160,7 @@ export function envValue(
       : `"${name}" is not set by any indexed deployment — it may come from a mounted secret, ` +
         `which names the variable but never its value`);
   }
+  blindSpots.push(...syncWarnings(ix, [...new Set(result.map((r) => r.environment))]));
   const values = new Set(result.map((r) => r.value).filter((v) => v !== undefined));
   if (values.size > 1) {
     blindSpots.push(`${values.size} different values across environments — the value is not ` +
@@ -174,7 +199,7 @@ export function environments(ix: Index): Answer<Array<{
     apps: e.apps.filter((a) => a.enabled).length,
     disabled: e.apps.filter((a) => !a.enabled).length,
   })).sort((a, b) => a.name.localeCompare(b.name) || a.ref.localeCompare(b.ref));
-  return { result, freshness: [], blindSpots: [] };
+  return { result, freshness: [], blindSpots: syncWarnings(ix) };
 }
 
 /**
@@ -214,6 +239,7 @@ export function envDiff(
 
   const setA = new Set(envA.apps.filter((x) => x.enabled).map((x) => x.name));
   const setB = new Set(envB.apps.filter((x) => x.enabled).map((x) => x.name));
+  blindSpots.push(...syncWarnings(ix, [a, b]));
   return {
     result: {
       onlyOnA: [...setA].filter((x) => !setB.has(x)).sort(),

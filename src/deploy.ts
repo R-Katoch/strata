@@ -97,6 +97,15 @@ export interface DeployEnvironment {
    * app there sees `dev`. Taking the overlay name reported a value no container ever holds.
    */
   runsAs: string;
+  /**
+   * The branch this environment's values are actually synced from.
+   *
+   * ArgoCD's `targetRevision`. It is NOT always the branch the file was read from: an
+   * app-of-apps file on `argo-master` can declare that production syncs from `master`. Where
+   * the two differ, every value resolved for that environment came from a branch the cluster
+   * does not use, and saying so is the difference between a fact and a confident guess.
+   */
+  targetRevision?: string;
   apps: DeployApp[];
   /** The file the overlay was read from. */
   path: string;
@@ -258,19 +267,67 @@ export function mergeValues(...layers: Array<Values | undefined>): Values {
 export function resolveExpression(expr: string, values: Values): { value?: string; from?: string } {
   const refs = [...expr.matchAll(/\.Values\.([\w.]+)/g)].map((m) => m[1]!);
   const from = refs[0];
-  // `coalesce a b c` and `a | default b` both mean "the first one that has a value".
-  for (const ref of refs) {
-    const v = dig(values, ref);
-    if (v !== undefined && v !== null && v !== "") {
-      return { value: String(v), ...(from ? { from } : {}) };
+  const t = expr.trim();
+
+  // The SHAPE has to be recognised before the values are used. Coalescing every `.Values.x`
+  // in any expression returned `.Values.a` for `printf "%s-%s" .Values.a .Values.b` — a bare
+  // fragment presented as the whole rendered string — and the true branch of a `ternary`
+  // whatever the test said. Both are confidently wrong values, which is the one thing this
+  // layer must never produce.
+
+  // Filters that do not change the value for our purposes: `| quote`, `| toString`, `| trim`.
+  const piped = /^(.*?)\s*\|\s*(quote|squote|toString|toYaml|trim|lower|upper|int|int64|b64enc)\s*$/.exec(t);
+  if (piped) return resolveExpression(piped[1]!, values);
+
+  // `a | default b`, and `a | default b | default c`.
+  const def = /^(.*?)\s*\|\s*default\s+(.+)$/.exec(t);
+  if (def) {
+    const first = resolveExpression(def[1]!, values);
+    if (first.value !== undefined && first.value !== "") return first;
+    const fallback = resolveExpression(def[2]!, values);
+    if (fallback.value !== undefined) {
+      return { value: fallback.value, ...(from ? { from } : {}) };
     }
+    const lit = /^("([^"]*)"|'([^']*)'|[\w.-]+)$/.exec(def[2]!.trim());
+    const text = lit?.[2] ?? lit?.[3] ?? lit?.[1];
+    if (text !== undefined && !text.startsWith(".") && !text.startsWith("$")) {
+      return { value: text, ...(from ? { from } : {}) };
+    }
+    return from ? { from } : {};
   }
-  // `| default "literal"` and `| default 3000` — the fallback is written into the template.
-  const lit = /\|\s*default\s+("([^"]*)"|'([^']*)'|[\w.-]+)\s*$/.exec(expr);
-  if (lit) {
-    const text = lit[2] ?? lit[3] ?? lit[1]!;
-    if (!text.startsWith(".")) return { value: text, ...(from ? { from } : {}) };
+
+  // `coalesce a b c` — the first argument that has a value, which IS a coalesce of refs.
+  const co = /^coalesce\s+(.*)$/.exec(t);
+  if (co) {
+    for (const arg of splitArgs(co[1]!)) {
+      const r = resolveExpression(arg, values);
+      if (r.value !== undefined && r.value !== "") return { value: r.value, ...(from ? { from } : {}) };
+    }
+    return from ? { from } : {};
   }
+
+  // `printf "%s-%s" a b`, and anything else evalHelm knows how to finish exactly.
+  if (/^printf\s/.test(t)) {
+    const made = evalHelm(t, values, {});
+    return made === undefined ? (from ? { from } : {}) : { value: made, ...(from ? { from } : {}) };
+  }
+
+  // A plain reference, with nothing else in the expression.
+  const bare = /^\$?\.Values\.([\w.]+)$/.exec(t);
+  if (bare) {
+    const v = dig(values, bare[1]!);
+    if (v !== undefined && v !== null && typeof v !== "object") {
+      return { value: String(v), from: bare[1]! };
+    }
+    return { from: bare[1]! };
+  }
+
+  // A plain literal, which a template writes for a constant.
+  const lit = /^("([^"]*)"|'([^']*)')$/.exec(t);
+  if (lit) return { value: lit[2] ?? lit[3] ?? "" };
+
+  // Anything else — a ternary, a comparison, an include, a function this does not model.
+  // Unresolved WITH the path it wanted, so the gap names something actionable.
   return from ? { from } : {};
 }
 
@@ -826,7 +883,8 @@ export function extractDeploy(repo: string, ref: string, files: Map<string, stri
   // 1. Environments. An overlay file lists the apps; the app-of-apps values file, when there
   //    is one, says which overlays are switched on and what config directory each reads.
   const overlayMeta = new Map<string, {
-    cluster?: string; namespace?: string; config?: string; env?: string; enabled: boolean;
+    cluster?: string; namespace?: string; config?: string; env?: string;
+    targetRevision?: string; enabled: boolean;
   }>();
   for (const p of paths) {
     if (!/values\.ya?ml$/.test(p)) continue;
@@ -843,6 +901,7 @@ export function extractDeploy(repo: string, ref: string, files: Map<string, stri
         ...(typeof r["namespace"] === "string" ? { namespace: r["namespace"] } : {}),
         ...(typeof r["config"] === "string" ? { config: r["config"] } : {}),
         ...(typeof r["env"] === "string" ? { env: r["env"] } : {}),
+        ...(typeof r["targetRevision"] === "string" ? { targetRevision: r["targetRevision"] } : {}),
       });
     }
   }
@@ -860,6 +919,17 @@ export function extractDeploy(repo: string, ref: string, files: Map<string, stri
       ...(meta?.namespace ? { namespace: meta.namespace } : {}),
       config: meta?.config ?? name,
       runsAs: meta?.env ?? name,
+      ...(meta?.targetRevision ? { targetRevision: meta.targetRevision } : {}),
+    });
+  }
+
+  for (const e of facts.environments) {
+    if (!e.targetRevision || e.targetRevision === ref) continue;
+    facts.gaps.push({
+      path: e.path, line: 1,
+      why: `${e.name} syncs from "${e.targetRevision}", not "${ref}" — every value below was ` +
+        `read from ${ref} and is only what ${e.targetRevision} has if the two branches agree. ` +
+        `Add "${e.targetRevision}" to this repo's refs in graph.yml to answer for it directly.`,
     });
   }
 
