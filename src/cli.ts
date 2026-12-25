@@ -816,7 +816,17 @@ async function main(): Promise<number> {
       const covered = servicesByEnvironment(ix, appDirsOf(loadGraph(cfg)),
         cfg.patterns.deployAliases ?? {});
       for (const b of covered.blindSpots) console.log(`    ${b}`);
-      for (const w of syncWarnings(ix)) console.log(`    ${w}`);
+      // One line here, not one per environment: `status` is a summary, and the per-answer
+      // warning is where the detail belongs.
+      const sync = syncWarnings(ix);
+      if (sync.length) {
+        const names = [...new Set(ix.deploy.environments
+          .filter((e) => e.targetRevision && e.targetRevision !== e.ref)
+          .map((e) => `${e.name} -> ${e.targetRevision}`))];
+        console.log(`    ${sync.length} environment(s) sync from a branch this index did not ` +
+          `read, so their values are another branch's: ${names.slice(0, 6).join(", ")}` +
+          `${names.length > 6 ? `, and ${names.length - 6} more` : ""}`);
+      }
     } else {
       console.log(`\n  no deployment layer — nothing indexed describes what a service runs ` +
         `with, so every \`process.env.X\` is a dead end. Add the repo that holds the Helm ` +
