@@ -524,7 +524,15 @@ async function readOne(
   }
 
   const sql = CATALOG_SQL[engine];
-  if (!sql) throw new Error(`no catalog adapter for engine "${ds.engine}"`);
+  if (!sql) {
+    // Naming what IS supported turns a dead end into a decision: the reader either renames a
+    // mislabelled engine, or knows to leave that store out rather than wonder what went wrong.
+    throw new Error(
+      `no catalog adapter for engine "${ds.engine}". Readable today: postgres, mysql, ` +
+      `mariadb, clickhouse, mongodb, sqlite, sqlserver, elasticsearch. Everything else is ` +
+      `left out of the catalog — the code facts for it are still indexed, only the schema ` +
+      `that would settle ambiguous column names is missing.`);
+  }
   if (engine === "clickhouse") return readClickHouse(url, sql, cred);
 
   // Dispatch is explicit, with no default. MySQL shares `information_schema` with Postgres and
