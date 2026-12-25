@@ -126,6 +126,33 @@ const ANY_METHOD = "*";
  * `{param}` first. The NAME is dropped deliberately — `/orders/{id}` and `/orders/{orderId}`
  * are the same route, and treating them as different would hide every real link.
  */
+/**
+ * Does this path identify anything?
+ *
+ * "/" and "/{param}" match any route of that shape, so they cannot pick one service out of
+ * nine. A path has to contain at least one segment that was actually written down.
+ */
+/**
+ * What an absolute URL says outright: its host, and its path when it has one.
+ *
+ * Shared by both readers. The Python reader looked only for a quoted string STARTING with
+ * "/", so `requests.post("https://api.x.com/v1/orders")` — a fully written-down call — was
+ * filed as having no path at all, and every third-party dependency a Python service has was
+ * invisible. There is one answer to "what does this URL say", so there is one function.
+ */
+export function absoluteUrl(text: string): { path?: string; host?: string } | null {
+  const m = /^(https?:\/\/[^/\s'"`$]+)(\/[^\s'"`$]*)?/.exec(text);
+  if (!m?.[1]) return null;
+  try {
+    const u = new URL(m[2] ? m[1] + m[2] : m[1]);
+    return { host: u.host, ...(u.pathname && u.pathname !== "/" ? { path: normalisePath(u.pathname) } : {}) };
+  } catch { return null; }
+}
+
+export function identifying(path: string): boolean {
+  return path.split("/").some((seg) => seg !== "" && seg !== "{param}");
+}
+
 export function normalisePath(p: string): string {
   let out = p.trim();
   if (!out.startsWith("/")) out = `/${out}`;
@@ -195,6 +222,35 @@ function protoRoutes(repo: string, ref: string, file: string, src: string): Endp
   return out;
 }
 
+/**
+ * Does this expression's text name an address?
+ *
+ * A quoted path, an absolute URL, or a dotted upper-case config key. Deliberately a test of
+ * the TEXT, not of the expression's type: the point is to decide what is worth remembering,
+ * and the reading of it happens later and separately.
+ */
+const NAMES_AN_ADDRESS =
+  /['"`]\/|https?:\/\/|\b[A-Z][A-Z0-9_]{2,}(?:\.[A-Z][A-Z0-9_]*)*\.(?:URL|BASE_URL|HOST|ENDPOINT)\b/;
+
+/**
+ * The literal text a `+` chain starts with.
+ *
+ * `'https://maps.googleapis.com/geocode/json?latlng=' + lat + ',' + lng` begins with
+ * everything that identifies the call; what follows is data. Returns "" when the chain does
+ * not start with a literal, because then nothing about it is known.
+ */
+function literalPrefix(node: ts.Expression, sf: ts.SourceFile): string {
+  // The leftmost leaf of a left-associative `+` chain is where the string starts.
+  let cur: ts.Expression = node;
+  while (ts.isBinaryExpression(cur) && cur.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    cur = cur.left;
+  }
+  if (ts.isStringLiteral(cur) || ts.isNoSubstitutionTemplateLiteral(cur)) return cur.text;
+  if (ts.isTemplateExpression(cur)) return cur.head.text;
+  void sf;
+  return "";
+}
+
 export function extractApi(
   repo: string, ref: string, path: string, src: string, root = "",
 ): ApiExtract {
@@ -235,6 +291,9 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
    * so without this most outbound calls recover nothing at all.
    */
   const consts = new Map<string, string>();
+  /** The same assignments as `consts`, kept as expressions so a URL can be read
+   *  structurally rather than by regexing its text. */
+  const constNodes = new Map<string, ts.Expression>();
 
   const decoratorsOf = (n: ts.Node): readonly ts.Decorator[] =>
     (ts.canHaveDecorators(n) ? ts.getDecorators(n) : undefined) ?? [];
@@ -275,14 +334,7 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
      * as "built at runtime", which is the opposite of true: it is the most completely known
      * call in the file. It also hid every third-party dependency the estate has.
      */
-    const absolute = (text: string): { path?: string; host?: string } | null => {
-      const m = /^(https?:\/\/[^/\s'"`$]+)(\/[^\s'"`$]*)?/.exec(text);
-      if (!m?.[1]) return null;
-      try {
-        const u = new URL(m[2] ? m[1] + m[2] : m[1]);
-        return { host: u.host, ...(u.pathname && u.pathname !== "/" ? { path: normalisePath(u.pathname) } : {}) };
-      } catch { return null; }
-    };
+    const absolute = absoluteUrl;
 
     const fromText = (text: string): { envVar?: string; path?: string; host?: string } => {
       const env = /(?:process\.env\.|process\.env\[['"`]|configService\.get(?:<[^>]*>)?\(['"`]|ENV\[['"`])([A-Z][A-Z0-9_]{2,})/.exec(text);
@@ -294,27 +346,190 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
       // A template that begins with a real host: `https://api.x.com/v1/${id}`.
       const lead = /^['"`](https?:\/\/[^\s'"`$]+)/.exec(text);
       if (lead?.[1]) Object.assign(out, absolute(lead[1]) ?? {});
+
+      /**
+       * No scan for a literal ANYWHERE in the text.
+       *
+       * `process.env.X || '…'` and `new URL('/alerts', base)` do state their address away
+       * from position 0, and a general scan does find it — along with every literal that is
+       * merely passing through. `buildUrl(base, { fallback: '/safe-page' })` would be
+       * reported as a call to /safe-page, and `isProd ? prodUrl : devUrl` as a call to
+       * whichever branch came first in the source, stated with full confidence. Both are
+       * guesses, which is the one thing this index may never produce. The shapes that
+       * genuinely hold an address are read structurally by `fromNode` instead, where the
+       * position of each part is known rather than searched for.
+       */
+      /**
+       * `config.ALERT_MS.URL` is this estate's own way of naming a dependency, and it is the
+       * only identification such a call carries. It is not a `process.env` read, so the rule
+       * above never saw it — but it is the same kind of fact, and the deployment names its
+       * variables in exactly this dotted shape.
+       */
+      if (!out.envVar) {
+        const key = /\b([A-Z][A-Z0-9_]{2,}(?:\.[A-Z][A-Z0-9_]*)*\.(?:URL|BASE_URL|HOST|ENDPOINT))\b/
+          .exec(text);
+        if (key?.[1]) out.envVar = key[1];
+      }
       return out;
     };
 
-    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-      const t = node.text;
-      if (t.startsWith("/")) return { path: normalisePath(t), raw };
-      const abs = absolute(t);
-      if (abs) return { ...abs, raw };
-      // `axios.post(base, "v2/quote")` — a relative path is still a path, and rejecting it
-      // for want of a slash filed a perfectly literal route under "built at runtime".
-      if (/^[a-z0-9][\w.-]*(\/[\w.{}$:-]*)+$/i.test(t) && !t.includes(" ")) {
-        return { path: normalisePath("/" + t), raw };
+    /**
+     * Read the expression itself, hole by hole.
+     *
+     * The regexes above take the FIRST literal run they find, which is right for a plain
+     * string and wrong for every template built from a base: in
+     * `${ROUTE_BASE_PATH}/${routeId}/orders` the first run is a lone "/", and a path of "/"
+     * matches nine services at once — a near-guess dressed as an answer. The literal text of
+     * a template is ALL of its chunks, with each interpolation standing in for a parameter,
+     * which is exactly the shape `normalisePath` already gives a declared route.
+     *
+     * Only the leading hole is followed through the file's constants, and only while nothing
+     * literal has been read yet, because that is the one position a base URL can occupy.
+     */
+    type Parts = { path?: string; host?: string; envVar?: string; conflict?: boolean };
+    const fromNode = (node: ts.Node, depth: number): Parts => {
+      if (depth > 4) return {};
+      if (ts.isParenthesizedExpression(node)) return fromNode(node.expression, depth);
+      if (ts.isAsExpression(node) || ts.isNonNullExpression(node)) return fromNode(node.expression, depth);
+
+      if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+        const t = node.text;
+        if (t.startsWith("/")) return { path: normalisePath(t) };
+        const abs = absolute(t);
+        if (abs) return abs;
+        if (/^[a-z0-9][\w.-]*(\/[\w.{}$:-]*)+$/i.test(t) && !t.includes(" ")) {
+          return { path: normalisePath("/" + t) };
+        }
+        return {};
       }
-      return { raw };
-    }
-    if (ts.isTemplateExpression(node)) return { ...fromText(raw), raw };
-    if (ts.isIdentifier(node)) {
-      const seen = consts.get(node.text);
-      return seen ? { ...fromText(seen), raw } : { raw };
-    }
-    return { ...fromText(raw), raw };
+
+      if (ts.isTemplateExpression(node)) {
+        const out: Parts = {};
+        let text = node.head.text;
+        for (const span of node.templateSpans) {
+          if (text === "") {
+            // Nothing literal yet, so this hole is the base. Follow it; take its path if it
+            // has one, and keep its host or variable name either way.
+            const base = fromNode(span.expression, depth + 1);
+            if (base.host && !out.host) out.host = base.host;
+            if (base.envVar && !out.envVar) out.envVar = base.envVar;
+            text = base.path ?? "";
+          } else {
+            text += "{param}";
+          }
+          text += span.literal.text;
+        }
+        if (text.startsWith("/")) {
+          /**
+           * A path of nothing but parameters is not a path.
+           *
+           * `${TRACE.URL}/${id}` reads as "/{param}", which matches any single-segment route
+           * in the estate — the same near-guess as the bare "/" it replaced. Where the base
+           * was never resolved there is no literal segment left to identify anything, and the
+           * honest answer is that the address was not recovered.
+           */
+          out.path = normalisePath(text);
+        }
+        else {
+          const abs = absolute(text);
+          if (abs) Object.assign(out, abs);
+        }
+        return out;
+      }
+
+      if (ts.isIdentifier(node)) {
+        const seen = constNodes.get(node.text);
+        return seen ? fromNode(seen, depth + 1) : {};
+      }
+
+      // `new URL('/alerts', config.ALERT_MS.URL)` — the arguments ARE the two halves of the
+      // address, so read them as such rather than hunting the constructor call for literals.
+      if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)
+          && node.expression.text === "URL") {
+        const args = node.arguments ?? [];
+        const first = args[0] ? fromNode(args[0], depth + 1) : {};
+        const base = args[1] ? fromNode(args[1], depth + 1) : {};
+        /**
+         * The base applies only when the first argument is known to be RELATIVE.
+         *
+         * An absolute first argument makes the base irrelevant — that is what `new URL` does
+         * at runtime — so overwriting its host with the base's produced the wrong host beside
+         * the right path. And when the first argument did not resolve at all (a parameter, a
+         * value from elsewhere), it is not known to be relative either: `new URL(urlOrPath,
+         * DEFAULT_BASE)` reaches DEFAULT_BASE's host only on the calls that passed a path.
+         * The variable name is still kept — that is a name, not a claim about where the call
+         * goes — but the host is not asserted.
+         */
+        const relative = !!first.path && !first.host;
+        return {
+          ...first,
+          ...(relative && base.host ? { host: base.host } : {}),
+          ...(!first.envVar && base.envVar ? { envVar: base.envVar } : {}),
+        };
+      }
+
+      // `process.env.X || 'https://…'` and `x ?? y` — the fallback is the address when the
+      // variable is unset, and the variable is still what the deployment calls it. Both sides
+      // are read and merged; neither is preferred over the other on principle.
+      if (ts.isBinaryExpression(node)
+          && (node.operatorToken.kind === ts.SyntaxKind.BarBarToken
+              || node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)) {
+        const l = fromNode(node.left, depth + 1), r = fromNode(node.right, depth + 1);
+        return { ...r, ...l, ...(r.path && !l.path ? { path: r.path } : {}),
+                 ...(r.host && !l.host ? { host: r.host } : {}) };
+      }
+      if (ts.isBinaryExpression(node)
+          && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+        return fromNode(node.left, depth + 1);
+      }
+
+      /**
+       * `isProd ? 'https://prod…' : 'https://dev…'` names TWO addresses.
+       *
+       * Picking either one is a guess, and picking the one that comes first in the source is
+       * a guess that looks like a reading. Keep only what both arms agree on — which for two
+       * genuinely different environments is nothing, and that is the honest answer.
+       */
+      if (ts.isConditionalExpression(node)) {
+        const a = fromNode(node.whenTrue, depth + 1), b = fromNode(node.whenFalse, depth + 1);
+        /**
+         * A disagreement is not an absence, and the difference matters one level up.
+         *
+         * `c1 ? A : (c2 ? B : C)` — the inner ternary disagrees and so resolves to nothing.
+         * Read as "the false arm carries no information", the outer level then returns A as
+         * the single answer, which is wrong whenever c1 is false. The conflict has to travel,
+         * so it is carried as a flag rather than as an empty object that means something else.
+         */
+        if (a.conflict || b.conflict) return { conflict: true };
+        const agreed: Parts = {};
+        if (a.path && a.path === b.path) agreed.path = a.path;
+        if (a.host && a.host === b.host) agreed.host = a.host;
+        if (a.envVar && a.envVar === b.envVar) agreed.envVar = a.envVar;
+        // One arm resolving and the other saying nothing is not disagreement — a bare
+        // `?? undefined` or an empty string arm leaves the resolved side as the only address.
+        const empty = (x: Parts): boolean => !x.path && !x.host && !x.envVar;
+        if (empty(b)) return a;
+        if (empty(a)) return b;
+        if (empty(agreed)) return { conflict: true };
+        return agreed;
+      }
+
+      return fromText(node.getText(sf));
+    };
+
+    const got = fromNode(node, 0);
+    // A conflict means the expression names more than one address. Nothing is claimed, and
+    // the raw text is still handed over so a person can read it.
+    if (got.conflict) return { raw };
+    const read = got;
+    // The text rules still run, and only fill what the structural read left empty — they
+    // reach shapes the AST walk deliberately does not, and never overwrite what it found.
+    const merged = { ...fromText(raw), ...read };
+    // Whatever produced it, a path with no literal segment identifies nothing: "/" and
+    // "/{param}" match any route of that shape in the estate, so a link through one would be
+    // a guess. Drop it and let the call be reported as unrecovered, which is the truth.
+    if (merged.path && !identifying(merged.path)) delete merged.path;
+    return { ...merged, raw };
   };
 
   const walk = (n: ts.Node): void => {
@@ -458,11 +673,34 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
       }
       if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init) || ts.isTemplateExpression(init)) {
         consts.set(n.name.text, init.getText(sf));
+        constNodes.set(n.name.text, init);
+      } else if (NAMES_AN_ADDRESS.test(init.getText(sf))) {
+        /**
+         * `const url = new URL('/alerts', config.ALERT_MS.URL)` is not a literal and not an
+         * environment read, so neither rule above kept it — and the call two lines later then
+         * had nothing but the name `url` to go on and was filed as built at runtime. It is
+         * not: the path is written right there.
+         *
+         * The test is the honest one — remember the assignment when the text written at it
+         * NAMES AN ADDRESS: a quoted path, an absolute URL, or a dotted config key. Anything
+         * else is still forgotten, and `readUrl` remains free to find nothing in what is
+         * remembered, because it reads the text rather than trusting it.
+         */
+        consts.set(n.name.text, init.getText(sf).slice(0, 200));
+        constNodes.set(n.name.text, init);
+      } else if (ts.isBinaryExpression(init) && init.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+        // `const url = 'https://host/path?x=' + a + '&y=' + b` — the LITERAL PREFIX is
+        // written down and the rest is runtime. The prefix carries the host and usually the
+        // whole path, which is the entire question being asked of an outbound call: does it
+        // leave this estate, and if not, which service does it reach.
+        const prefix = literalPrefix(init, sf);
+        if (prefix) consts.set(n.name.text, JSON.stringify(prefix));
       } else if (/process\.env\.|configService\.get|ENV\[/.test(init.getText(sf))) {
         // `const base_url = process.env.PAYTM_API_URL` is not a literal, but it names the
         // variable that configures the dependency — which is what the deployment calls it,
         // and the only identification such a call will ever have.
         consts.set(n.name.text, init.getText(sf).slice(0, 200));
+        constNodes.set(n.name.text, init);
       }
     }
 
@@ -590,11 +828,18 @@ function pythonCalls(repo: string, ref: string, file: string, src: string): Outb
     if (!m) return;
     const raw = String(m[3]).trim().slice(0, 200);
     const env = /os\.environ(?:\.get)?\s*[[(]\s*["']([A-Z][A-Z0-9_]{2,})["']|os\.getenv\s*\(\s*["']([A-Z][A-Z0-9_]{2,})["']/.exec(line);
+    const abs = /["'](https?:\/\/[^"'\s]+)/.exec(raw);
+    const fromAbs = abs?.[1] ? absoluteUrl(abs[1]) : null;
     const path = /["'](\/[^"'\s{]*)/.exec(raw);
+    // The same rule the TypeScript reader applies: a path with no literal segment identifies
+    // nothing, and `session.get(self.base_url + "/")` would otherwise manufacture a
+    // dependency on whichever service happens to declare a bare "/" route.
+    const norm = fromAbs?.path ?? (path?.[1] ? normalisePath(path[1]) : "");
     out.push({
       repo, ref, method: String(m[2]).toUpperCase(), raw, file, line: i + 1,
       ...(env?.[1] || env?.[2] ? { envVar: (env[1] ?? env[2])! } : {}),
-      ...(path?.[1] ? { path: normalisePath(path[1]) } : {}),
+      ...(fromAbs?.host ? { host: fromAbs.host } : {}),
+      ...(norm && identifying(norm) ? { path: norm } : {}),
     });
   });
   return out;
@@ -714,12 +959,24 @@ export function linkCalls(
        * same bucket as genuine blind spots, and made the index look far less complete than
        * it was.
        */
-      const dep = call.host ?? (call.envVar && !envHints[call.envVar] ? call.envVar : "");
+      /**
+       * A named host is proof the call leaves the estate. A variable name is not.
+       *
+       * `CASH_MGMT_MS.URL` and `TRACE.URL` were both reported as "not one of this
+       * organisation's indexed services" when both name repositories that ARE indexed — the
+       * index simply never found a route matching the path. Saying the stronger thing is a
+       * claim the index cannot support, and it sends a reader looking for a third party that
+       * does not exist. State what is known: nothing here serves this path, and here is the
+       * variable the call goes through.
+       */
+      const through = call.envVar && !envHints[call.envVar] ? call.envVar : "";
       unlinked.push({
         call,
-        why: dep
-          ? `goes to ${dep}, which is not one of this organisation's indexed services`
-          : `no indexed service serves ${call.method} ${call.path}`,
+        why: call.host
+          ? `goes to ${call.host}, which is not one of this organisation's indexed services`
+          : `no indexed service serves ${call.method} ${call.path}`
+            + (through ? ` — the call goes through ${through}, which this index cannot `
+              + `resolve to a service` : ``),
       });
       continue;
     }

@@ -320,3 +320,176 @@ test("a proto endpoint is not deleted by the join that fills it in", () => {
   ]);
   assert.deepEqual(joined.map((e) => e.path), ["p.S/M"]);
 });
+
+test("a URL assigned a few lines above the call is still read", () => {
+  // All three were filed as "built at runtime", which was the opposite of true: each writes
+  // its address down in plain sight, just not at the position the patterns were anchored to.
+  const src = `
+    const config = require('./config')
+    async function a () {
+      const apiUrl = process.env.RAZORPAY_URL || 'https://api.razorpay.com/v2/accounts'
+      await fetch(apiUrl, { method: 'POST' })
+    }
+    async function b () {
+      const url = new URL('/alerts', config.ALERT_MS.URL)
+      await fetch(url, { method: 'POST' })
+    }
+    async function c () {
+      const url = 'https://maps.google.com/maps/api/geocode/json?lat=' + x + '&key=' + k
+      await fetch(url, { method: 'get' })
+    }`;
+  const out = extractApi("r", "main", "src/a.js", src).outbound;
+  assert.deepEqual(out.map((o) => o.path),
+    ["/v2/accounts", "/alerts", "/maps/api/geocode/json"]);
+  assert.deepEqual(out.map((o) => o.host ?? ""),
+    ["api.razorpay.com", "", "maps.google.com"]);
+  // The fallback after `||` is the address when the variable is unset, and the variable is
+  // still the name the deployment knows the dependency by — both are kept.
+  assert.equal(out[0]?.envVar, "RAZORPAY_URL");
+  assert.equal(out[1]?.envVar, "ALERT_MS.URL");
+});
+
+test("a URL that genuinely comes from outside stays a disclosed gap", () => {
+  // The whole point of the rule above is that it reads what is written. Where nothing is
+  // written, nothing may be invented — a parameter and a queue payload are not addresses.
+  const src = `
+    async function send (endpoint, job) {
+      await fetch(endpoint, { method: 'POST' })
+      const apiConfig = { url: job.data }
+      await fetch(apiConfig.url, { method: 'POST' })
+    }`;
+  const out = extractApi("r", "main", "src/b.js", src).outbound;
+  assert.deepEqual(out.map((o) => o.path ?? null), [null, null]);
+  assert.deepEqual(out.map((o) => o.raw), ["endpoint", "apiConfig.url"]);
+});
+
+test("a template path is read whole, not just its first literal run", () => {
+  // `${ROUTE_BASE_PATH}/${routeId}/orders` used to yield a path of "/" — the first literal
+  // run — and a path of "/" matched nine services at once. That is a guess wearing the
+  // clothes of an answer, which is the one thing this index must never produce.
+  const src = `
+    const config = require('./config')
+    const ROUTE_BASE_PATH = '/v2.0-internal/route'
+    async function a (routeId, owner) {
+      await axios.get(\`\${ROUTE_BASE_PATH}/\${routeId}/orders\`)
+      const url = new URL(\`/account/\${owner.type}/\${owner.id}/balance\`, config.CASH_MGMT_MS.URL)
+      await fetch(url, { method: 'GET' })
+    }`;
+  const out = extractApi("r", "main", "src/a.js", src).outbound;
+  assert.deepEqual(out.map((o) => o.path), [
+    "/v2.0-internal/route/{param}/orders",
+    "/account/{param}/{param}/balance",
+  ]);
+  // The interpolations become the same placeholder a declared route gets, so the two sides
+  // can actually meet.
+  assert.equal(normalisePath("/v2.0-internal/route/:routeId/orders"),
+    "/v2.0-internal/route/{param}/orders");
+  assert.equal(out[1]?.envVar, "CASH_MGMT_MS.URL");
+});
+
+test("a path made only of parameters is not treated as a path", () => {
+  // `${TRACE.URL}/${id}` reads as "/{param}" once the base fails to resolve, and that
+  // matches any one-segment route in the estate. No literal segment, no identification.
+  const src = `async function a (id) { await axios.post(\`\${TRACE.URL}/\${id}\`, body) }`;
+  const out = extractApi("r", "main", "src/a.js", src).outbound;
+  assert.equal(out.length, 1);
+  assert.equal(out[0]?.path, undefined);
+  assert.equal(out[0]?.envVar, "TRACE.URL", "the variable is still the only name it has");
+});
+
+test("a call through an unresolved variable is not called third-party", () => {
+  // Only a named host proves a call leaves the estate. CASH_MGMT_MS names a repository that
+  // IS indexed; the index simply found no route matching the path.
+  const ep: Endpoint[] = [];
+  const out: Outbound[] = [{
+    repo: "pidge_backend", ref: "master", file: "a.js", line: 1, method: "POST",
+    path: "/offline-settlement/{param}", envVar: "CASH_MGMT_MS.URL", raw: "url",
+  }];
+  const { unlinked } = linkCalls(ep, out, {});
+  assert.match(unlinked[0]!.why, /no indexed service serves POST \/offline-settlement/);
+  assert.match(unlinked[0]!.why, /cannot resolve to a service/);
+  assert.doesNotMatch(unlinked[0]!.why, /is not one of this organisation/);
+});
+
+test("a URL chosen by a ternary is two addresses, so neither is claimed", () => {
+  // Picking an arm is a guess; picking the one written first is a guess that reads like an
+  // answer. Found by review before this shipped.
+  const src = `
+    async function a (isProd) {
+      const url = isProd ? 'https://prod.api.com/v1/go' : 'https://dev.api.com/v2/stop'
+      await fetch(url, { method: 'POST' })
+    }`;
+  const out = extractApi("r", "main", "src/a.js", src).outbound;
+  assert.equal(out[0]?.path, undefined);
+  assert.equal(out[0]?.host, undefined);
+
+  // Where the arms agree, the address is not in doubt and is kept.
+  const same = `
+    async function a (f) {
+      const url = f ? 'https://api.x.com/v1/go' : 'https://api.x.com/v1/go'
+      await fetch(url, { method: 'POST' })
+    }`;
+  assert.equal(extractApi("r", "main", "src/b.js", same).outbound[0]?.host, "api.x.com");
+});
+
+test("an absolute first argument makes new URL's base irrelevant", () => {
+  // It is what `new URL` does at runtime. Overwriting with the base produced the WRONG host
+  // beside the right path — a confident answer that was simply false.
+  const src = `async function a () {
+    const u = new URL('https://real-target.com/path', 'https://base.com')
+    await fetch(u, { method: 'POST' })
+  }`;
+  const out = extractApi("r", "main", "src/a.js", src).outbound;
+  assert.equal(out[0]?.host, "real-target.com");
+  assert.equal(out[0]?.path, "/path");
+});
+
+test("a literal merely passing through an expression is not the call's path", () => {
+  // `buildUrl(base, { fallback: '/safe-page' })` does not call /safe-page.
+  const src = `async function a (base) {
+    await fetch(buildUrl(base, { fallback: '/safe-page' }), { method: 'POST' })
+  }`;
+  assert.equal(extractApi("r", "main", "src/a.js", src).outbound[0]?.path, undefined);
+});
+
+test("the Python reader applies the same identifying-path rule", () => {
+  // The guard lived only in the TypeScript reader, so a Python call could still manufacture
+  // a dependency on whichever service declares a bare "/" route.
+  const py = `
+import requests
+def a(self):
+    requests.get(self.base_url + "/")
+    requests.post("https://api.x.com/v1/orders", json=b)
+`;
+  const out = extractApi("r", "main", "svc/a.py", py).outbound;
+  assert.equal(out[0]?.path, undefined, "a bare / identifies nothing");
+  assert.equal(out[1]?.path, "/v1/orders");
+});
+
+test("a nested ternary's disagreement is not read as an absence", () => {
+  // The inner ternary disagrees and so resolves to nothing. Read as "this arm says nothing",
+  // the outer level returned the other arm as the one answer — wrong whenever c1 is false.
+  const src = `async function a (c1, c2) {
+    const n = c1 ? 'https://a.com/x' : (c2 ? 'https://b.com/y' : 'https://c.com/z')
+    await fetch(n, { method: 'POST' })
+  }`;
+  const out = extractApi("r", "main", "src/a.js", src).outbound;
+  assert.equal(out[0]?.host, undefined);
+  assert.equal(out[0]?.path, undefined);
+});
+
+test("new URL only takes the base when the first argument is known to be relative", () => {
+  // `new URL(urlOrPath, DEFAULT_BASE)` reaches DEFAULT_BASE only on the calls that passed a
+  // path. The variable name is a name; the host would be a claim.
+  const src = `const config = require('./config')
+  async function a (urlOrPath, owner) {
+    const g = new URL(urlOrPath, config.DEFAULT_MS.URL)
+    await fetch(g, { method: 'POST' })
+    const ok = new URL(\`/account/\${owner.id}/balance\`, config.CASH_MGMT_MS.URL)
+    await fetch(ok, { method: 'GET' })
+  }`;
+  const out = extractApi("r", "main", "src/a.js", src).outbound;
+  assert.equal(out[0]?.host, undefined, "nothing says this call is relative");
+  assert.equal(out[0]?.envVar, "DEFAULT_MS.URL", "the name it goes through is still known");
+  assert.equal(out[1]?.path, "/account/{param}/balance");
+});

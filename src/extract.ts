@@ -342,14 +342,70 @@ export function cteProjections(
   sql: string, extraCtes?: Set<string>,
   /** Filled with, per CTE, where a bare `*` in its select list came from. */
   starsOut: Map<string, string[]> = new Map(),
+  /**
+   * Filled with the names that came from an INLINE derived table rather than a named CTE.
+   *
+   * The two are scoped differently and must not be pooled. A named CTE legitimately spans
+   * fragments — its body and the query using it routinely live in separate constants, which
+   * is why that map is file-wide. A derived table is written inside one statement and cannot
+   * be referred to outside it, and its aliases are short and generic (`u`, `t1`, `rd`), so
+   * pooling them across a file blends unrelated subqueries that merely share a letter.
+   */
+  derivedOut: Set<string> = new Set(),
 ): Map<string, Map<string, { table: string; column: string }>> {
   const out = new Map<string, Map<string, { table: string; column: string }>>();
 
+  /**
+   * Every subquery this statement gives a name to, named or inline.
+   *
+   * `WITH recent AS (SELECT …)` and `FROM (SELECT …) u` are the same construct wearing two
+   * syntaxes: a query body with a name attached. Only the first was being read, so a column
+   * read off an inline derived table — `u.login_time` where `u` is
+   * `(SELECT a.login_time FROM attendances a) u` — stayed a gap even though the statement
+   * says outright where it came from. Short aliases like `u`, `rd` and `t1` are almost all
+   * of this shape, and together they were the largest remaining blind spot in the SQL reader.
+   */
+  const named: Array<{ name: string; body: string }> = [];
   for (const m of sql.matchAll(new RegExp(`\\b(${IDENT})\\s+as\\s*\\(`, "gi"))) {
     const name = (m[1] ?? "").toLowerCase();
     if (!name || SQL_WORDS.has(name)) continue;
     const body = balanced(sql, m.index + m[0].length - 1);
+    if (body) named.push({ name, body });
+  }
+  // `( SELECT … ) [AS] alias` sitting where a table goes. The opening paren must be preceded
+  // by FROM, JOIN or a comma, or an ordinary parenthesised expression in a WHERE clause would
+  // be read as a table.
+  /**
+   * Where this statement's own FROM clause begins, ignoring parenthesised ones.
+   *
+   * A comma only joins tables AFTER it. Before it, a comma separates select-list items, and
+   * `SELECT a.x, (SELECT b.name FROM b) AS owner_name FROM a` was read as a derived table
+   * called `owner_name` — a scalar subquery given a column alias, which nothing will ever
+   * qualify a column against.
+   */
+  let fromAt = -1;
+  for (let i = 0, depth = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (depth === 0 && /from/i.test(sql.slice(i, i + 4))
+             && !/\w/.test(sql[i - 1] ?? " ") && !/\w/.test(sql[i + 4] ?? " ")) { fromAt = i; break; }
+  }
+  for (const m of sql.matchAll(/\b(from|join|,)\s*\(\s*select\b/gi)) {
+    if (m[1] === "," && (fromAt < 0 || m.index < fromAt)) continue;
+    const open = sql.indexOf("(", m.index + (m[1] ?? "").length);
+    if (open < 0) continue;
+    const body = balanced(sql, open);
     if (!body) continue;
+    const close = open + body.length + 1;
+    const after = new RegExp(`^\\s*(?:as\\s+)?(${IDENT})`, "i").exec(sql.slice(close + 1));
+    const name = (after?.[1] ?? "").toLowerCase();
+    if (!name || SQL_WORDS.has(name)) continue;
+    derivedOut.add(name);
+    named.push({ name, body });
+  }
+
+  for (const { name, body } of named) {
 
     // A nested CTE's own body is read on its own pass; this one only needs its outermost
     // SELECT, and `tablesIn` already ignores names that are themselves CTEs.
@@ -836,6 +892,14 @@ function cleanSql(text: string): string {
     // A quoted literal INSIDE the SQL is a value, not schema. Without this the format string
     // in `to_char(t, 'YYYY-MM-DD HH24')` is read as the columns `yyyy`, `mm`, `dd`, `hh24`.
     .replace(/'(?:[^']|'')*'/g, blank)
+    // `EXTRACT(epoch FROM now() - created_at)` — the FROM here is part of the function's
+    // own syntax, not a FROM clause, and reading it as one indexed a table called `now`.
+    // Same for SUBSTRING(x FROM 1 FOR 2), TRIM(BOTH ' ' FROM x), POSITION(a IN b) and
+    // OVERLAY. The keyword alone is blanked, so the arguments are still read as the columns
+    // they are — `created_at` stays a column of whatever the real FROM clause names.
+    .replace(/\b(extract|substring|trim|position|overlay)\s*\(((?:[^()]|\([^()]*\))*)\)/gi,
+      (_m, fn: string, args: string) =>
+        `${fn}(${args.replace(/\b(from|for|in)\b/gi, (k: string) => "?".repeat(k.length))})`)
     // `AT TIME ZONE` is an operator spelled as three bare identifiers. Stripped as a PHRASE
     // rather than by blacklisting the words: `zone` and `time` are perfectly good column
     // names in a logistics schema, and blacklisting them loses real columns.
@@ -1022,8 +1086,25 @@ export function extractSql(src: string, path: string): Extraction {
 
   /** Per CTE, the one place a bare `*` in it came from — see `cteProjections`. */
   const cteStars = new Map<string, string[]>();
-  for (const frag of frags) {
-    for (const [name, cols] of cteProjections(frag.sql, fileCtes, cteStars)) {
+  /**
+   * An inline derived table belongs to ONE statement, so its projections are kept beside
+   * that fragment instead of being pooled into the file-wide map.
+   *
+   * `(SELECT a.foo FROM a) u` in one query and `(SELECT b.bar FROM b) u` in another are two
+   * unrelated subqueries that happen to share a letter. Pooled, they merge into a single `u`
+   * holding both columns, and a read of `u.bar` in the first query resolves confidently to a
+   * table that query never mentions. Named CTEs stay file-wide, because their bodies and the
+   * queries using them genuinely do live in separate constants.
+   */
+  const fragScope = frags.map(() => ({
+    cols: new Map<string, Map<string, { table: string; column: string }>>(),
+    stars: new Map<string, string[]>(),
+  }));
+  frags.forEach((frag, i) => {
+    const stars = new Map<string, string[]>();
+    const derived = new Set<string>();
+    for (const [name, cols] of cteProjections(frag.sql, fileCtes, stars, derived)) {
+      if (derived.has(name)) { fragScope[i]!.cols.set(name, cols); continue; }
       const prior = cteCols.get(name);
       if (!prior) { cteCols.set(name, cols); continue; }
       // The same CTE name defined twice with different bodies says nothing certain.
@@ -1033,10 +1114,23 @@ export function extractSql(src: string, path: string): Extraction {
         else prior.set(k, v);
       }
     }
-  }
+    for (const [name, from] of stars) {
+      if (derived.has(name)) { fragScope[i]!.stars.set(name, from); continue; }
+      const prior = cteStars.get(name);
+      // Two definitions disagreeing about where a star came from say nothing certain either —
+      // the column map already worked this way and the star map did not.
+      if (prior && (prior.length !== from.length || prior.some((t, j) => t !== from[j]))) {
+        cteStars.set(name, []);
+      } else if (!prior) cteStars.set(name, from);
+    }
+  });
 
-  for (const frag of frags) {
+  frags.forEach((frag, fragIndex) => {
     const sql = frag.sql;
+    const scoped = fragScope[fragIndex]!;
+    // File-wide CTEs, plus the derived tables of THIS statement and no other.
+    const hereCols = scoped.cols.size ? new Map([...cteCols, ...scoped.cols]) : cteCols;
+    const hereStars = scoped.stars.size ? new Map([...cteStars, ...scoped.stars]) : cteStars;
     const tables = tablesIn(sql, fileCtes);
     // SQL this extractor cannot be trusted on. Said plainly rather than half-read.
     //
@@ -1048,7 +1142,7 @@ export function extractSql(src: string, path: string): Extraction {
       unsure.push({ line: frag.line, why: "the table name is interpolated at runtime", evidence: frag.text.trim().slice(0, 140) });
     }
 
-    if (!tables.length) continue;
+    if (!tables.length) return;
 
     if (/\bselect\s+(?:distinct\s+)?\*/i.test(sql)) {
       for (const t of tables) {
@@ -1066,7 +1160,7 @@ export function extractSql(src: string, path: string): Extraction {
       // projection map, and offering the whole statement's tables would be the old bug.
       for (const c of clauses(level.text)) {
         scanClause(c.text, c.kind, here, frag.line, hits, unsure, fileCtes,
-          c.at + level.at, sql, fileAliases, cteCols, aliasToCte, cteStars);
+          c.at + level.at, sql, fileAliases, hereCols, aliasToCte, hereStars);
       }
     }
     if (hits.length - before > MAX_HITS_PER_STATEMENT) {
@@ -1079,7 +1173,7 @@ export function extractSql(src: string, path: string): Extraction {
         evidence: frag.text.trim().slice(0, 120),
       });
     }
-  }
+  });
   return { hits: dedupe(hits), unsure };
 }
 

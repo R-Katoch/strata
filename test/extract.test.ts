@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { extractSql } from "../src/extract.js";
+import { extractSql, cteProjections } from "../src/extract.js";
 import { impliedTables } from "../src/build.js";
 
 /**
@@ -408,4 +408,65 @@ test("a star from two places is not followed — that would be a guess about whi
   assert.equal(hits.some((h) => h.column === "whatever"), false);
   assert.equal(unsure.some((u) => /`whatever`/.test(u.why)), true,
     "an unfollowable star must stay a gap, not become an answer");
+});
+
+test("an inline derived table is read like the CTE it is", () => {
+  // `WITH u AS (…)` and `FROM (…) u` are one construct in two syntaxes. Only the first was
+  // read, so short aliases — u, rd, t1 — were the largest remaining blind spot in the reader.
+  const sql = "SELECT u.login_time FROM (SELECT a.login_time FROM attendances a) u";
+  const got = cteProjections(sql).get("u");
+  assert.deepEqual(got?.get("login_time"), { table: "attendances", column: "login_time" });
+
+  // The AS form, and a renaming projection through it.
+  const aliased = cteProjections("SELECT t1.amt FROM (SELECT p.amount AS amt FROM payouts p) AS t1");
+  assert.deepEqual(aliased.get("t1")?.get("amt"), { table: "payouts", column: "amount" });
+});
+
+test("a parenthesised subquery that is not a table is not read as one", () => {
+  // `IN (SELECT …)` and `(a = 1)` sit in a WHERE clause, not where a table goes. Reading
+  // them as derived tables would invent names the statement never declared.
+  const sql = "SELECT x FROM orders WHERE id IN (SELECT order_id FROM items) AND (a = 1)";
+  assert.deepEqual([...cteProjections(sql).keys()], []);
+});
+
+test("a FROM that belongs to a function is not a FROM clause", () => {
+  // `EXTRACT(epoch FROM now() - created_at)` indexed a table called `now`. The keyword is
+  // part of EXTRACT's own syntax; the real table is the one the actual FROM clause names,
+  // and the arguments are still columns of it.
+  const sql = "const q = `SELECT rider_id, extract(epoch from now()-created_at)/3600 AS hrs FROM rider_leaves`";
+  const r = extractSql(sql, "x.js");
+  assert.deepEqual([...new Set(r.hits.map((h) => h.table))], ["rider_leaves"]);
+  assert.ok(r.hits.some((h) => h.column === "created_at"),
+    "the argument is still a column of the real table");
+  assert.ok(!r.hits.some((h) => h.table === "now"));
+
+  // Same for SUBSTRING(x FROM n FOR m).
+  const sub = extractSql("const q = `SELECT substring(name from 1 for 3) AS s FROM riders`", "x.js");
+  assert.deepEqual([...new Set(sub.hits.map((h) => h.table))], ["riders"]);
+});
+
+test("a scalar subquery in a SELECT list is not a derived table", () => {
+  // `(SELECT b.name FROM b) AS owner_name` is a column, not something anyone qualifies a
+  // column against. A comma only joins tables after the statement's own FROM.
+  const scalar = "SELECT atab.x, (SELECT btab.name FROM btab WHERE btab.id = atab.id) AS owner_name FROM atab";
+  assert.deepEqual([...cteProjections(scalar).keys()], []);
+  // A comma-joined derived table, which sits after the FROM, is still read.
+  assert.deepEqual([...cteProjections("SELECT x FROM atab, (SELECT ctab.y FROM ctab) u").keys()], ["u"]);
+});
+
+test("a derived table's alias does not leak into another statement", () => {
+  // `u` in two unrelated queries is two subqueries sharing a letter. Pooled file-wide they
+  // merged, and `u.bar` in the first query resolved to a table it never mentions.
+  const src = `
+    const q1 = \`SELECT u.foo FROM (SELECT atab.foo FROM atab) u WHERE u.bar > 1\`
+    const q2 = \`SELECT u.bar FROM (SELECT btab.bar FROM btab) u\`
+  `;
+  const r = extractSql(src, "x.js");
+  // Each statement resolves through its OWN subquery...
+  assert.deepEqual(r.hits.map((h) => `${h.table}.${h.column}`).sort(),
+    ["atab.foo", "btab.bar"]);
+  // ...and q1's `u.bar`, which its own subquery never selected, stays a disclosed gap
+  // rather than borrowing q2's answer.
+  assert.ok(r.unsure.some((u) => /`u` names a subquery/.test(u.why) && /`bar`/.test(u.why)),
+    "q1's u.bar must be reported as unresolved, not resolved through q2's u");
 });
