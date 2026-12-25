@@ -393,7 +393,20 @@ half-right call graph is worse than none.
   protects and quotes the guard, but whether `!cfg.disabled` means the feature is on depends on
   the data. The condition is shown, never interpreted.
 - **Resolve a call whose receiver has no declared type.** Plain JavaScript and `any` leave
-  nothing to qualify the call with, so those sites stay repo-scoped and often ambiguous.
+  nothing to qualify the call with. Where the receiver was imported, the import names the
+  package and the call is recorded as external; where it was not, the call is matched against
+  the one local function of that name, and the answer SAYS that it reached the target by a
+  bare name rather than by a call site that names it. Those are counted apart from genuine
+  ambiguity, because they are a different fact.
+- **Evaluate a template it cannot be exact about.** The deployment layer reads a values
+  reference, a `default`, a `coalesce`, a `printf` and a `range` block. A `ternary`, a
+  comparison or a function it does not model is reported unresolved with the values path it
+  wanted — never rendered to a plausible string.
+- **Know which branch a cluster really syncs from.** It reads the `targetRevision` the deploy
+  repository declares and warns when that is not the branch the index read. It cannot tell
+  you whether the declaration is current; that is the kind of thing only a person knows.
+- **Resolve an alias declared in another FILE.** One assembled from several fragments of the
+  same file is resolved; one whose `FROM` clause lives in an imported constant is still a gap.
 
 Each is a planned phase, not an oversight. Nothing in the index is invented to cover them.
 
