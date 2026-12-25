@@ -305,6 +305,99 @@ function cteNames(sql: string): Set<string> {
 }
 
 /**
+ * What each common table expression SELECTS, so a column read from it reaches its source.
+ *
+ * `WITH ft AS (SELECT t.trip_id, t.distance AS km FROM trips t) SELECT ft.km FROM ft` —
+ * `ft.km` is `trips.distance`. Without this the column was reported as belonging to "whatever
+ * the subquery selected", which is true and useless: the whole point of the question is which
+ * real table a change would touch, and a CTE is not one.
+ *
+ * Only exact, single-source mappings are recorded. A computed output (`sum(x) AS total`), a
+ * `SELECT *`, or a name the body's own tables cannot settle is left out — a reader is better
+ * served by the original gap than by a column attributed to the wrong table.
+ */
+export function cteProjections(
+  sql: string, extraCtes?: Set<string>,
+): Map<string, Map<string, { table: string; column: string }>> {
+  const out = new Map<string, Map<string, { table: string; column: string }>>();
+
+  for (const m of sql.matchAll(new RegExp(`\\b(${IDENT})\\s+as\\s*\\(`, "gi"))) {
+    const name = (m[1] ?? "").toLowerCase();
+    if (!name || SQL_WORDS.has(name)) continue;
+    const body = balanced(sql, m.index + m[0].length - 1);
+    if (!body) continue;
+
+    // A nested CTE's own body is read on its own pass; this one only needs its outermost
+    // SELECT, and `tablesIn` already ignores names that are themselves CTEs.
+    const tables = tablesIn(body, extraCtes);
+    if (!tables.length) continue;
+
+    const cols = new Map<string, { table: string; column: string }>();
+    for (const item of selectItems(body)) {
+      const mapped = projectedColumn(item, tables);
+      if (mapped) cols.set(mapped.as, { table: mapped.table, column: mapped.column });
+    }
+    if (cols.size) out.set(name, cols);
+  }
+  return out;
+}
+
+/** The text inside the parentheses that start at `open`, or "" when they never close. */
+function balanced(sql: string, open: number): string {
+  if (sql[open] !== "(") return "";
+  let depth = 0;
+  for (let i = open; i < sql.length; i++) {
+    if (sql[i] === "(") depth++;
+    else if (sql[i] === ")") {
+      depth--;
+      if (depth === 0) return sql.slice(open + 1, i);
+    }
+  }
+  return "";
+}
+
+/** The comma-separated items of the outermost SELECT list, with nesting respected. */
+function selectItems(body: string): string[] {
+  const m = /\bselect\b([\s\S]*?)\bfrom\b/i.exec(body);
+  if (!m?.[1]) return [];
+  const items: string[] = [];
+  let depth = 0, cur = "";
+  for (const c of m[1]) {
+    if (c === "(") depth++;
+    else if (c === ")") depth--;
+    if (c === "," && depth === 0) { items.push(cur); cur = ""; continue; }
+    cur += c;
+  }
+  if (cur.trim()) items.push(cur);
+  return items;
+}
+
+/**
+ * One SELECT item as `output name -> source column`, when it is a plain column reference.
+ *
+ * Anything computed is skipped on purpose: `sum(d.km) AS total` produces a value no table
+ * holds, and recording `total` against `d` would invent a column.
+ */
+function projectedColumn(
+  item: string, tables: Array<{ table: string; alias: string }>,
+): { as: string; table: string; column: string } | undefined {
+  const t = item.trim();
+  const aliased = new RegExp(`^(${IDENT}(?:\\.${IDENT})?)\\s+as\\s+(${IDENT})$`, "i").exec(t)
+    ?? new RegExp(`^(${IDENT}(?:\\.${IDENT})?)\\s+(${IDENT})$`, "i").exec(t);
+  const ref = aliased ? aliased[1]! : t;
+  const as = aliased ? aliased[2]!.toLowerCase() : "";
+
+  const parts = new RegExp(`^(?:(${IDENT})\\.)?(${IDENT})$`, "i").exec(ref.trim());
+  if (!parts) return undefined;
+  const column = parts[2]!.toLowerCase();
+  if (SQL_WORDS.has(column)) return undefined;
+
+  const o = owner(parts[1] ?? "", tables);
+  if (!o.sure || !o.table) return undefined;
+  return { as: as || column, table: o.table, column };
+}
+
+/**
  * Aliases given to a DERIVED TABLE — `FROM ( SELECT … ) ro`.
  *
  * `tablesIn` looks for an identifier after FROM/JOIN, so a parenthesised subquery registers no
@@ -396,6 +489,8 @@ function scanClause(
   clauseAt = 0, fragText = "",
   /** Aliases declared anywhere in this file — see `owner`. */
   fileAliases?: Map<string, string>,
+  /** What each CTE in this file selects — see `cteProjections`. */
+  cteCols?: Map<string, Map<string, { table: string; column: string }>>,
 ): void {
   // Newlines before an offset, counted once per call rather than per match.
   const lineAt = (offsetInClause: number): number => {
@@ -435,6 +530,18 @@ function scanClause(
     // An unresolved qualifier is a gap, and a gap is a first-class fact here.
     if (!o.sure) {
       const q = (m[1] ?? "").toLowerCase();
+      // A column read from a CTE belongs to whatever the CTE selected — and the CTE says so,
+      // in its own body. `ft.km` where `ft` is `SELECT t.distance AS km FROM trips t` is
+      // `trips.distance`, which is the table a change would actually touch.
+      const through = cteCols?.get(q)?.get(col);
+      if (through) {
+        hits.push({
+          table: through.table, column: through.column, kind, line: hitLine,
+          evidence: `${clause.trim().slice(0, 100)}  [${q}.${col} is ` +
+            `${through.table}.${through.column}, through the subquery]`,
+        });
+        continue;
+      }
       unsure.push({
         line: hitLine,
         why: ctes?.has(q)
@@ -728,6 +835,26 @@ export function extractSql(src: string, path: string): Extraction {
   }
   for (const a of contested) fileAliases.delete(a);
 
+  /**
+   * What each CTE in this file selects, so a read from one reaches the real table.
+   *
+   * File-wide for the same reason the alias map is: a CTE body and the query that consumes it
+   * routinely live in different constants.
+   */
+  const cteCols = new Map<string, Map<string, { table: string; column: string }>>();
+  for (const frag of frags) {
+    for (const [name, cols] of cteProjections(frag.sql, fileCtes)) {
+      const prior = cteCols.get(name);
+      if (!prior) { cteCols.set(name, cols); continue; }
+      // The same CTE name defined twice with different bodies says nothing certain.
+      for (const [k, v] of cols) {
+        const had = prior.get(k);
+        if (had && (had.table !== v.table || had.column !== v.column)) prior.delete(k);
+        else prior.set(k, v);
+      }
+    }
+  }
+
   for (const frag of frags) {
     const sql = frag.sql;
     const tables = tablesIn(sql, fileCtes);
@@ -750,7 +877,8 @@ export function extractSql(src: string, path: string): Extraction {
     }
     const before = hits.length;
     for (const c of clauses(sql)) {
-      scanClause(c.text, c.kind, tables, frag.line, hits, unsure, fileCtes, c.at, sql, fileAliases);
+      scanClause(c.text, c.kind, tables, frag.line, hits, unsure, fileCtes, c.at, sql,
+        fileAliases, cteCols);
     }
     if (hits.length - before > MAX_HITS_PER_STATEMENT) {
       const dropped = hits.length - before - MAX_HITS_PER_STATEMENT;

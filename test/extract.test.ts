@@ -287,3 +287,52 @@ test("a Sequelize model with no tableName gets the conventional name, if the cat
   assert.deepEqual(impliedTables("Delivery"), ["deliveries", "delivery"]);
   assert.deepEqual(impliedTables("HTTPProxy"), ["http_proxies", "http_proxy", "httpproxy"]);
 });
+
+test("a column read from a CTE is attributed to the table the CTE selected it from", () => {
+  // `ft.km` where `ft` is `SELECT t.distance AS km FROM trips t` is `trips.distance` — which
+  // is the table a change would actually touch. "Belongs to whatever the subquery selected"
+  // is true and useless: the question is which real table is affected.
+  const src = `const Q = \`
+    WITH ft AS (SELECT t.trip_id, t.distance AS km FROM trips t)
+    SELECT ft.km, ft.trip_id FROM ft WHERE ft.km > 10
+  \`;`;
+  const { hits, unsure } = extractSql(src, "report.ts");
+  const on = (c: string): string | undefined =>
+    hits.find((h) => h.column === c && h.table !== "ft")?.table;
+  assert.equal(on("distance"), "trips");
+  assert.equal(on("trip_id"), "trips");
+  assert.equal(unsure.some((u) => /names a subquery/.test(u.why)), false,
+    `still unresolved: ${unsure.map((u) => u.why).join("; ")}`);
+  // And never as a table called `ft`, which no schema has and no search finds.
+  assert.equal(hits.some((h) => h.table === "ft"), false);
+});
+
+test("a computed CTE output is not attributed to any table", () => {
+  // `sum(d.km) AS total` produces a value no table holds. Recording `total` against `trips`
+  // would invent a column, which is worse than leaving the gap.
+  const src = `const Q = \`
+    WITH agg AS (SELECT d.rider_id, sum(d.km) AS total FROM deliveries d GROUP BY d.rider_id)
+    SELECT agg.total, agg.rider_id FROM agg
+  \`;`;
+  const { hits, unsure } = extractSql(src, "agg.ts");
+  assert.equal(hits.some((h) => h.column === "total"), false);
+  assert.equal(hits.some((h) => h.table === "deliveries" && h.column === "rider_id"), true);
+  assert.equal(unsure.some((u) => /`total`/.test(u.why) && /subquery/.test(u.why)), true,
+    "the computed column stays a gap, and says why");
+});
+
+test("the same CTE name with two different bodies resolves only what they agree on", () => {
+  const src = [
+    "const A = `WITH c AS (SELECT t.id, t.name FROM trips t) SELECT c.id FROM c`;",
+    "const B = `WITH c AS (SELECT u.id, u.label FROM users u) SELECT c.id, c.name FROM c`;",
+  ].join("\n");
+  const { hits, unsure } = extractSql(src, "two.ts");
+  // Each CTE body genuinely reads its own table, so `trips.id` and `users.id` are real facts.
+  // What must NOT happen is the OUTER `c.id` being traced through a body it did not use.
+  const traced = hits.filter((h) => /through the subquery/.test(h.evidence) && h.column === "id");
+  assert.deepEqual(traced, [], "a CTE name with two bodies settles nothing about its output");
+  assert.equal(unsure.some((u) => /names a subquery/.test(u.why)), true);
+  // `name` appears in only one body, so it is still settled — disagreement is per column.
+  assert.equal(hits.some((h) => /through the subquery/.test(h.evidence)
+    && h.table === "trips" && h.column === "name"), true);
+});
