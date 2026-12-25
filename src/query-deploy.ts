@@ -378,9 +378,13 @@ export function attributeWorkloads(
     const byName = repos.find((r) => names.includes(r));
     const byDir = repos.find((r) => names.some((n) => appDirs.get(r)?.has(n)));
 
-    // A declared alias outranks every rule: it is somebody's statement of fact.
+    // A declared alias outranks every rule: it is somebody's statement of fact. It may be
+    // written against the app name, the image name, or the image PATH — `backend` is a name
+    // three charts in an estate can share, and `trace/backend` is not.
+    const imagePath = w.image ? w.image.split(":")[0]!.split("/") : [];
     const declared = names.map((n) => aliases[n]).find(Boolean)
-      ?? (w.image ? aliases[w.image.split("/").pop()!.split(":")[0]!] : undefined);
+      ?? (imagePath.length ? aliases[imagePath.slice(-1).join("/")!] : undefined)
+      ?? (imagePath.length > 1 ? aliases[imagePath.slice(-2).join("/")] : undefined);
 
     if (declared) { repoOf.set(key, declared); continue; }
 
@@ -500,4 +504,67 @@ export function appDirsOf(g: { nodes: Array<{ repo: string; path: string }> } | 
     out.set(n.repo, set);
   }
   return out;
+}
+
+/**
+ * Environment variables whose value IS a sibling service's address.
+ *
+ * `linkCalls` can only attribute `axios.get(process.env.DEMAND_URL + "/x")` when something
+ * says which service `DEMAND_URL` reaches. That has had to be written by hand in graph.yml —
+ * but the deployment already states it: `DEMAND_URL: http://demand.demand.svc.cluster.local`.
+ * Deriving it closes a large share of the calls reported as "built at runtime".
+ *
+ * Only cluster-internal addresses, and only where the service resolves to exactly one indexed
+ * repository in every environment that sets it. A variable pointing at two different services
+ * in dev and production is not a hint, it is a question.
+ */
+export function serviceUrlHints(
+  ix: Index, appDirs: Map<string, Set<string>>, aliases: Record<string, string> = {},
+): { hints: Record<string, string>; rejected: string[] } {
+  const d = ix.deploy;
+  if (!d) return { hints: {}, rejected: [] };
+  const { repoOf } = attributeWorkloads(ix, appDirs, aliases);
+  const repos = new Set(ix.refs.map((r) => r.repo));
+
+  /** variable -> the repos its value points at, across every environment that sets it. */
+  const seen = new Map<string, Set<string>>();
+  const unknown = new Set<string>();
+  for (const r of d.resolved) {
+    if (r.value === undefined) continue;
+    const svc = clusterService(r.value);
+    if (!svc) continue;
+    const repo = repoOf.get(svc) ?? (repos.has(svc) ? svc : aliases[svc]);
+    if (!repo || !repos.has(repo)) { unknown.add(`${r.name} -> ${svc}`); continue; }
+    const set = seen.get(r.name) ?? new Set<string>();
+    set.add(repo);
+    seen.set(r.name, set);
+  }
+
+  const hints: Record<string, string> = {};
+  const rejected: string[] = [];
+  for (const [name, set] of seen) {
+    if (set.size === 1) hints[name] = [...set][0]!;
+    else rejected.push(`${name} points at ${[...set].sort().join(" and ")} in different environments`);
+  }
+  return { hints, rejected: [...rejected, ...[...unknown].sort()].sort() };
+}
+
+/**
+ * The Kubernetes service a cluster-internal URL names, or nothing.
+ *
+ * `http://demand.demand.svc.cluster.local:3000` -> `demand`. A public hostname is not a
+ * sibling service and must not be read as one.
+ */
+export function clusterService(url: string): string | undefined {
+  const m = /^https?:\/\/([a-z0-9-]+)(?:\.([a-z0-9-]+))?(?:\.svc(?:\.cluster\.local)?)?(?::\d+)?\/?$/i
+    .exec(url.trim());
+  if (!m) return undefined;
+  const host = m[1]!;
+  // A bare `http://watchtower` is a cluster name; `http://api.example.com` is not, and the
+  // difference is that a public name has a dotted public suffix.
+  if (m[2] && !/^(?:svc|cluster|local)$/i.test(m[2]) && /\.(?:com|net|org|io|in|dev|co)$/i.test(url)) {
+    return undefined;
+  }
+  if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(host)) return undefined;
+  return host;
 }

@@ -4,7 +4,7 @@ import {
   extractDeploy, readTemplate, readValueFileChain, resolveTemplate, mergeValues, fillChain, dig,
   environmentOfPath, expandRanges,
 } from "../src/deploy.js";
-import { attributeWorkloads } from "../src/query-deploy.js";
+import { attributeWorkloads, clusterService, serviceUrlHints } from "../src/query-deploy.js";
 
 /**
  * The deployment layer is the only thing that can say what a configured value IS.
@@ -794,4 +794,35 @@ test("rules that agree still settle it", () => {
   const { repoOf, conflicts } = attributeWorkloads(ix, new Map());
   assert.equal(repoOf.get("orders"), "orders");
   assert.deepEqual(conflicts, []);
+});
+
+test("a cluster-internal URL names its service; a public one does not", () => {
+  assert.equal(clusterService("http://demand.demand.svc.cluster.local"), "demand");
+  assert.equal(clusterService("http://watchtower.alert.svc.cluster.local:3000"), "watchtower");
+  assert.equal(clusterService("http://payments"), "payments");
+  // A public host is not a sibling service and must never be read as one.
+  assert.equal(clusterService("https://api.pidge.in"), undefined);
+  assert.equal(clusterService("https://securegw-stage.paytm.in"), undefined);
+  assert.equal(clusterService("http://localhost:3000"), undefined);
+  // A URL with a path is a specific endpoint, not a service address.
+  assert.equal(clusterService("http://demand.demand.svc.cluster.local/v1/orders"), undefined);
+});
+
+test("a variable pointing at two services in different environments is not a hint", () => {
+  // It is a question. Taking either answer would attribute a call to a service that does not
+  // serve it in half the environments.
+  const base = {
+    repo: "gitops", ref: "m", workload: "w", app: "a", path: "p", line: 1,
+  };
+  const ix = indexWith([], ["demand", "payments"]);
+  ix.deploy!.resolved = [
+    { ...base, environment: "dev", name: "SPLIT_URL", value: "http://demand.demand.svc.cluster.local" },
+    { ...base, environment: "prod", name: "SPLIT_URL", value: "http://payments.payments.svc.cluster.local" },
+    { ...base, environment: "dev", name: "GOOD_URL", value: "http://demand.demand.svc.cluster.local" },
+    { ...base, environment: "prod", name: "GOOD_URL", value: "http://demand.demand.svc.cluster.local" },
+  ] as never;
+  const { hints, rejected } = serviceUrlHints(ix, new Map());
+  assert.equal(hints["GOOD_URL"], "demand");
+  assert.equal(hints["SPLIT_URL"], undefined);
+  assert.ok(rejected.some((r) => r.startsWith("SPLIT_URL")));
 });

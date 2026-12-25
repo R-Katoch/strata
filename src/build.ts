@@ -11,7 +11,7 @@ import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symb
 import { extractApi, linkCalls, type Endpoint, type Outbound, type Link } from "./api.js";
 import { extractMongo } from "./mongo.js";
 import { extractDeploy, isDeployPath, type DeployFacts } from "./deploy.js";
-import { resolveEnvFor, MESSAGING_VAR } from "./query-deploy.js";
+import { resolveEnvFor, MESSAGING_VAR, serviceUrlHints, appDirsOf } from "./query-deploy.js";
 import { extractPipeline, type Topic, type Sink, type Source } from "./pipeline.js";
 import { loadCatalog, columnOwners, type Catalog } from "./catalog.js";
 import { redact, findsSecret } from "./redact.js";
@@ -409,8 +409,22 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
     topics.push(...resolveTopicVars(ix, topics));
   }
 
+  // The deployment already states which service each `*_URL` variable reaches, so the hints
+  // that previously had to be hand-written in graph.yml are derived from it. A hint written
+  // by a person still wins: they know something the cluster file does not say.
+  const derived = wantSymbols && ix.deploy
+    ? serviceUrlHints(ix, appDirsOf({ nodes }), cfg.patterns.deployAliases ?? {})
+    : { hints: {}, rejected: [] };
+  const hints = { ...derived.hints, ...(cfg.patterns.serviceUrls ?? {}) };
+  if (Object.keys(derived.hints).length) {
+    say(`  ${Object.keys(derived.hints).length} service URL(s) read from the deployment, so ` +
+        `calls through those variables resolve` +
+        (derived.rejected.length ? ` — ${derived.rejected.length} more point somewhere this ` +
+          `index does not cover` : ``));
+  }
+
   const { links, unlinked } = wantSymbols
-    ? linkCalls(endpoints, outbound, cfg.patterns.serviceUrls ?? {})
+    ? linkCalls(endpoints, outbound, hints)
     : { links: [], unlinked: [] };
 
   return {
