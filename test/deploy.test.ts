@@ -4,6 +4,7 @@ import {
   extractDeploy, readTemplate, readValueFileChain, resolveTemplate, mergeValues, fillChain, dig,
   environmentOfPath, expandRanges,
 } from "../src/deploy.js";
+import { attributeWorkloads } from "../src/query-deploy.js";
 
 /**
  * The deployment layer is the only thing that can say what a configured value IS.
@@ -496,4 +497,77 @@ spec:
 
 test("expandRanges leaves a template with no range byte-for-byte unchanged", () => {
   assert.equal(expandRanges(DEPLOYMENT, {}), DEPLOYMENT);
+});
+
+/**
+ * Attributing a deployed app to the repository it is built from.
+ *
+ * Nothing records this correspondence, so getting it wrong puts a service in an environment
+ * it does not run in. The rules below either settle it or leave it blank — never "probably".
+ */
+
+function indexWith(workloads: Array<Record<string, unknown>>, repos: string[]): Parameters<typeof attributeWorkloads>[0] {
+  return {
+    version: 3, organisation: "T", builtAt: "", usages: [], gaps: [], missing: [], empty: [],
+    refs: repos.map((repo) => ({
+      repo, ref: "main", sha: "0", remoteSha: "", remoteChecked: false, behind: 0,
+      files: 1, indexedAt: "",
+    })),
+    deploy: {
+      environments: [], resolved: [], gaps: [],
+      workloads: workloads as never,
+    },
+  } as never;
+}
+
+test("a workload is attributed by its image path, its name, or its app directory", () => {
+  const ix = indexWith([
+    { kind: "Deployment", name: "rider-performance", app: "rider-performance", repo: "g", ref: "m", path: "p", env: [], secrets: [], envFrom: [], ports: [], image: "reg.example/fulfillment/rider-performance:7" },
+    { kind: "Deployment", name: "payout-service", app: "payout-service", repo: "g", ref: "m", path: "p", env: [], secrets: [], envFrom: [], ports: [] },
+    { kind: "Deployment", name: "wrench", app: "alerts", repo: "g", ref: "m", path: "p", env: [], secrets: [], envFrom: [], ports: [] },
+  ], ["fulfillment", "payout-service", "alerts"]);
+  const { repoOf, unattributed } = attributeWorkloads(ix, new Map([["alerts", new Set(["wrench"])]]));
+  assert.equal(repoOf.get("rider-performance"), "fulfillment");
+  assert.equal(repoOf.get("payout-service"), "payout-service");
+  assert.equal(repoOf.get("alerts"), "alerts");
+  assert.deepEqual(unattributed, []);
+});
+
+test("a near-miss is offered as a suggestion and never applied", () => {
+  // `data-pipeline` is almost certainly `pidge-data-pipeline`. "Almost certainly" is exactly
+  // what this tool must not act on: a wrong one puts a service in the wrong environment.
+  const ix = indexWith([
+    { kind: "Deployment", name: "data-pipeline", app: "data-pipeline", repo: "g", ref: "m", path: "p", env: [], secrets: [], envFrom: [], ports: [] },
+  ], ["pidge-data-pipeline"]);
+  const { repoOf, unattributed, suggestions } = attributeWorkloads(ix, new Map());
+  assert.equal(repoOf.get("data-pipeline"), undefined);
+  assert.deepEqual(unattributed, ["data-pipeline"]);
+  assert.deepEqual(suggestions, [["data-pipeline", "pidge-data-pipeline"]]);
+});
+
+test("a declared alias outranks every rule, including a contradicting image path", () => {
+  const ix = indexWith([
+    { kind: "Deployment", name: "bop", app: "bop", repo: "g", ref: "m", path: "p", env: [], secrets: [], envFrom: [], ports: [], image: "reg.example/pidge/bop:1" },
+  ], ["bop-frontend", "pidge_backend"]);
+  const { repoOf, suggestions } = attributeWorkloads(ix, new Map(), { bop: "bop-frontend" });
+  assert.equal(repoOf.get("bop"), "bop-frontend");
+  assert.deepEqual(suggestions, []);
+});
+
+test("an alias may be written against the container image name, covering every app using it", () => {
+  const ix = indexWith([
+    { kind: "CronJob", name: "alert-logs", app: "alert-logs", repo: "g", ref: "m", path: "p", env: [], secrets: [], envFrom: [], ports: [], image: "reg.example/pidge/data-pipeline:9" },
+    { kind: "CronJob", name: "broadcast-logs", app: "broadcast-logs", repo: "g", ref: "m", path: "p", env: [], secrets: [], envFrom: [], ports: [], image: "reg.example/pidge/data-pipeline:9" },
+  ], ["pidge-data-pipeline"]);
+  const { repoOf } = attributeWorkloads(ix, new Map(), { "data-pipeline": "pidge-data-pipeline" });
+  assert.equal(repoOf.get("alert-logs"), "pidge-data-pipeline");
+  assert.equal(repoOf.get("broadcast-logs"), "pidge-data-pipeline");
+});
+
+test("a secret is not an app, and is never counted as one that could not be matched", () => {
+  const ix = indexWith([
+    { kind: "ExternalSecret", name: "orders-secret", app: "orders-secret", repo: "g", ref: "m", path: "p", env: [], secrets: [], envFrom: [], ports: [] },
+  ], ["orders"]);
+  const { unattributed } = attributeWorkloads(ix, new Map());
+  assert.deepEqual(unattributed, []);
 });

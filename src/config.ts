@@ -96,6 +96,16 @@ export interface GraphConfig {
      * as ambiguous instead of being attributed to one of them at random.
      */
     serviceUrls?: Record<string, string>;
+    /**
+     * Deployed app name -> the repository it is built from.
+     *
+     * The deployment names apps and container images; the index names repositories; the two
+     * agree only by convention and often not at all — `bop` is built from `pidge_backend`,
+     * `data-pipeline` from `pidge-data-pipeline`. Inferring it from a near-match would put a
+     * service in an environment it does not run in, so it is DECLARED. `strata status` lists
+     * the near-misses it can see, as suggestions, and applies none of them.
+     */
+    deployAliases?: Record<string, string>;
   };
   /** Where the index is written. Relative to `root`. */
   out: string;
@@ -207,6 +217,10 @@ export function loadConfig(file: string): GraphConfig {
       ...(p.serviceUrls && typeof p.serviceUrls === "object"
         ? { serviceUrls: Object.fromEntries(
             Object.entries(p.serviceUrls as Record<string, unknown>).map(([k, v]) => [k, String(v)])) }
+        : {}),
+      ...(p.deployAliases && typeof p.deployAliases === "object"
+        ? { deployAliases: Object.fromEntries(
+            Object.entries(p.deployAliases as Record<string, unknown>).map(([k, v]) => [k, String(v)])) }
         : {}),
       exclude: [...DEFAULT_EXCLUDE, ...asStrings(p.exclude)],
     },

@@ -8,7 +8,9 @@ import { buildAll, saveIndex, saveGraph, loadIndex, loadGraph, strataVersion } f
 import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
 import { staleness, type Index } from "./index-model.js";
 import { serve } from "./mcp.js";
-import { deployOf, envValue, environments, envDiff } from "./query-deploy.js";
+import {
+  deployOf, envValue, environments, envDiff, servicesByEnvironment, appDirsOf,
+} from "./query-deploy.js";
 import { runInit, loadState } from "./init.js";
 import {
   findWorktrees, buildTicket, applyTicket, ticketImpact,
@@ -809,6 +811,11 @@ async function main(): Promise<number> {
         `${envs.length} environment(s) — ${envs.join(", ")}`);
       console.log(`    ${d.resolved.length} variable setting(s) read` +
         (unresolved ? `, ${unresolved} that the templates do not resolve` : ``));
+      // The deployment knows what the cluster runs. Anything it runs from a repository that
+      // is not indexed is a hole in the graph that nothing else can measure.
+      const covered = servicesByEnvironment(ix, appDirsOf(loadGraph(cfg)),
+        cfg.patterns.deployAliases ?? {});
+      for (const b of covered.blindSpots) console.log(`    ${b}`);
     } else {
       console.log(`\n  no deployment layer — nothing indexed describes what a service runs ` +
         `with, so every \`process.env.X\` is a dead end. Add the repo that holds the Helm ` +

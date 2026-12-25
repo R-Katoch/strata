@@ -294,3 +294,144 @@ function byEnvOf(rows: ResolvedEnvVar[]): Record<string, string> {
   for (const r of rows) if (r.value !== undefined) out[`${r.environment}@${r.ref}`] = r.value;
   return out;
 }
+
+/**
+ * Which indexed repository each deployed workload belongs to.
+ *
+ * The deployment names apps and containers; the index names repositories; nothing writes
+ * down the correspondence. Three rules settle it, and anything they do not settle is left
+ * UNATTRIBUTED and counted — a workload assigned to the wrong repository would put a service
+ * in an environment it does not run in, which is worse than an honest blank.
+ *
+ *  1. the image repository path contains the repo name as a whole segment
+ *  2. the app or workload name IS the repo name
+ *  3. the app or workload name is a directory under the repo's `apps/`, `services/`,
+ *     `packages/` or `cmd/` — the monorepo case
+ */
+export function attributeWorkloads(
+  ix: Index, appDirs: Map<string, Set<string>>, aliases: Record<string, string> = {},
+): { repoOf: Map<string, string>; unattributed: string[]; suggestions: Array<[string, string]> } {
+  const repoOf = new Map<string, string>();
+  const unattributed = new Set<string>();
+  const suggestions: Array<[string, string]> = [];
+  const d = ix.deploy;
+  if (!d) return { repoOf, unattributed: [], suggestions: [] };
+
+  const repos = [...new Set(ix.refs.map((r) => r.repo))];
+  for (const w of d.workloads) {
+    // A Secret or an ExternalSecret is not a service. Counting them as unattributed apps
+    // reported hundreds of "unmatched" rows that nobody could have matched.
+    if (w.kind === "Secret" || w.kind === "ExternalSecret") continue;
+    const names = [w.app, w.name].filter((x): x is string => !!x);
+    const key = names[0];
+    if (!key || repoOf.has(key)) continue;
+
+    const bySegment = w.image
+      ? repos.find((r) => w.image!.split(/[/:]/).includes(r))
+      : undefined;
+    const byName = repos.find((r) => names.includes(r));
+    const byDir = repos.find((r) => names.some((n) => appDirs.get(r)?.has(n)));
+
+    // A declared alias outranks every rule: it is somebody's statement of fact.
+    const declared = names.map((n) => aliases[n]).find(Boolean)
+      ?? (w.image ? aliases[w.image.split("/").pop()!.split(":")[0]!] : undefined);
+
+    const hit = declared ?? bySegment ?? byName ?? byDir;
+    if (hit) { repoOf.set(key, hit); continue; }
+
+    for (const n of names) unattributed.add(n);
+    // A near-miss is OFFERED, never applied. `data-pipeline` is almost certainly
+    // `pidge-data-pipeline`, and "almost certainly" is the thing this tool does not trade in.
+    const near = nearestRepo(names, w.image, repos);
+    if (near) suggestions.push([key, near]);
+  }
+  return {
+    repoOf,
+    unattributed: [...unattributed].sort(),
+    suggestions: [...new Map(suggestions).entries()].sort((a, b) => a[0].localeCompare(b[0])),
+  };
+}
+
+/** A repository whose name differs from the app's only by a prefix, suffix or separator. */
+function nearestRepo(names: string[], image: string | undefined, repos: string[]): string | undefined {
+  const flat = (x: string): string => x.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const candidates = [...names, ...(image ? [image.split("/").pop()!.split(":")[0]!] : [])];
+  for (const c of candidates.map(flat)) {
+    if (!c) continue;
+    const hit = repos.find((r) => {
+      const f = flat(r);
+      return f !== c && (f.endsWith(c) || c.endsWith(f) || f.includes(c) || c.includes(f));
+    });
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/** Which services run in each environment, as far as the attribution can say. */
+export function servicesByEnvironment(
+  ix: Index, appDirs: Map<string, Set<string>>, aliases: Record<string, string> = {},
+): Answer<Array<{ environment: string; ref: string; cluster?: string; repos: string[] }>> {
+  const d = ix.deploy;
+  if (!d) {
+    return {
+      result: [], freshness: [],
+      blindSpots: ["no deployment repo is indexed — add it to graph.yml and run `strata build`"],
+    };
+  }
+  const { repoOf, unattributed, suggestions } = attributeWorkloads(ix, appDirs, aliases);
+  const byEnv = new Map<string, { ref: string; cluster?: string; repos: Set<string> }>();
+  for (const e of d.environments) {
+    const k = `${e.name}@${e.ref}`;
+    const cur = byEnv.get(k) ?? {
+      ref: e.ref, repos: new Set<string>(), ...(e.cluster ? { cluster: e.cluster } : {}),
+    };
+    for (const a of e.apps) {
+      if (!a.enabled) continue;
+      const r = repoOf.get(a.name);
+      if (r) cur.repos.add(r);
+    }
+    byEnv.set(k, cur);
+  }
+  const result = [...byEnv.entries()].map(([k, v]) => ({
+    environment: k.slice(0, k.indexOf("@")),
+    ref: v.ref,
+    ...(v.cluster ? { cluster: v.cluster } : {}),
+    repos: [...v.repos].sort(),
+  })).sort((a, b) => a.environment.localeCompare(b.environment) || a.ref.localeCompare(b.ref));
+
+  // This is a finding about the INDEX, not about the deployment: the cluster runs these and
+  // nothing here can answer a question about them. It is the most useful thing the deploy
+  // layer says, because it is the only measure of how much of the estate is actually covered.
+  const blindSpots: string[] = [];
+  if (unattributed.length) {
+    blindSpots.push(`${unattributed.length} app(s) are deployed from repositories this index ` +
+      `does not cover, so no question about them can be answered: ` +
+      `${unattributed.slice(0, 10).join(", ")}` +
+      `${unattributed.length > 10 ? `, and ${unattributed.length - 10} more` : ""}`);
+  }
+  if (suggestions.length) {
+    blindSpots.push(`${suggestions.length} of those look like an indexed repository under ` +
+      `another name. Declare them under \`patterns.deployAliases\` in graph.yml and they ` +
+      `join the graph — nothing is matched on a resemblance: ` +
+      suggestions.slice(0, 6).map(([a, r]) => `${a}: ${r}`).join(", "));
+  }
+  return { result, freshness: [], blindSpots };
+}
+
+/**
+ * The sub-application directories of each repo — `apps/wrench`, `services/billing`.
+ *
+ * A monorepo deploys several apps whose names appear nowhere in the repository's own name,
+ * and this is what lets a workload called `wrench` be recognised as part of `alerts`.
+ */
+export function appDirsOf(g: { nodes: Array<{ repo: string; path: string }> } | null): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const n of g?.nodes ?? []) {
+    const m = /^(?:apps|services|packages|cmd)\/([^/]+)\//.exec(n.path);
+    if (!m) continue;
+    const set = out.get(n.repo) ?? new Set<string>();
+    set.add(m[1]!);
+    out.set(n.repo, set);
+  }
+  return out;
+}
