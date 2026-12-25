@@ -496,3 +496,64 @@ test("competing callables are still ambiguous once the consts are set aside", ()
   assert.equal(r.ambiguous, 1);
   assert.equal(r.resolved, 0);
 });
+
+test("every name a declaration binds is a node, with an edge to what holds it", () => {
+  // "Every const or variable in that repo is mapped" — which means the destructured half of
+  // a modern codebase too, and the parameters, loop variables and class fields that had no
+  // record at all. Containment becomes an EDGE here, not an interval test over line ranges:
+  // a graph query cannot ask "which variables does this function touch" of a line number.
+  const src = `
+export function outer(param, { opt }) {
+  const plain = 1;
+  const { picked, nested: { deep } } = param;
+  const [first, , third] = param.list;
+  for (const row of param.list) { use(row); }
+  return param.list.map((item) => item + plain);
+}
+class K {
+  field = 7;
+  static S = 8;
+  constructor(private readonly store) {}
+  method(x) { const local = 9; return local; }
+}
+`;
+  const { nodes, edges } = extractSymbols("svc", "main", "", "a.ts", src);
+  const kinds = new Map(nodes.map((n) => [n.name, n.kind]));
+  for (const [name, kind] of [
+    ["param", "param"], ["opt", "param"], ["item", "param"], ["x", "param"], ["store", "param"],
+    ["plain", "const"], ["local", "const"],
+    ["picked", "binding"], ["deep", "binding"], ["first", "binding"], ["third", "binding"],
+    ["row", "binding"],
+    ["K.field", "field"], ["K.S", "field"],
+  ] as const) {
+    assert.equal(kinds.get(name), kind, `${name} should be a ${kind}`);
+  }
+  // An array pattern's hole binds nothing and must not become a node.
+  assert.equal(nodes.some((n) => n.name === ""), false);
+
+  const holder = new Map(edges.filter((e) => e.kind === "contains").map((e) => [e.to, e.from]));
+  const ownerOf = (name: string): string | undefined => {
+    const n = nodes.find((x) => x.name === name);
+    const h = n && holder.get(n.id);
+    return h ? nodes.find((x) => x.id === h)?.name : undefined;
+  };
+  assert.equal(ownerOf("plain"), "outer");
+  assert.equal(ownerOf("picked"), "outer");
+  assert.equal(ownerOf("row"), "outer");
+  assert.equal(ownerOf("item"), "outer", "a callback's parameter belongs to the function around it");
+  assert.equal(ownerOf("local"), "K.method");
+  assert.equal(ownerOf("store"), "K.constructor");
+  assert.equal(ownerOf("K.field"), "K");
+});
+
+test("a call never resolves to a parameter or a field — neither has a body", () => {
+  const a = extractSymbols("svc", "main", "", "a.js",
+    `function go(handler) { return handler(); }`);
+  const b = extractSymbols("svc", "main", "", "b.js", `function handler() { return 1; }`);
+  const c = extractSymbols("svc", "main", "", "c.js", `function handler() { return 2; }`);
+  const r = resolveEdges([...a.nodes, ...b.nodes, ...c.nodes],
+    [...a.edges, ...b.edges, ...c.edges]);
+  // Two real functions compete; the parameter is not a third candidate.
+  assert.equal(r.ambiguous, 1);
+  assert.equal(r.resolved, 0);
+});

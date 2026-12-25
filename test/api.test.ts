@@ -245,5 +245,9 @@ test("a callback inside a named function is not given a name of its own", () => 
   // tens of thousands of nodes that answer nothing.
   const src = `function go(rows) { return rows.map(function (r) { return compute(r); }); }`;
   const { nodes } = extractSymbols("svc", "main", "", "a.js", src);
-  assert.deepEqual(nodes.map((n) => n.name), ["go"]);
+  // The parameters ARE recorded — they are variables somebody reads. What must not appear is
+  // a node for the callback itself.
+  assert.deepEqual(nodes.filter((n) => n.kind === "function").map((n) => n.name), ["go"]);
+  assert.deepEqual(nodes.map((n) => `${n.kind}:${n.name}`).sort(),
+    ["function:go", "param:r", "param:rows"]);
 });

@@ -26,7 +26,16 @@ import { dirname, join, relative, resolve } from "node:path";
 
 export type SymbolKind =
   | "function" | "method" | "class" | "interface" | "type"
-  | "const" | "enum" | "module";
+  | "const" | "enum" | "module"
+  /**
+   * A name bound by a pattern, a loop, a parameter or a class field.
+   *
+   * Separate from `const` because it is a different thing to a reader and to a query: a
+   * parameter is the function's contract, a destructured binding is a shape the caller must
+   * supply, and a loop variable is one element of something. Lumping them in with `const`
+   * also made them candidates for a call, which they almost never are.
+   */
+  | "binding" | "param" | "field";
 
 export interface SymbolNode {
   /** `<repo>:<path>:<name>` — stable across rebuilds, so an overlay can replace one. */
@@ -144,6 +153,24 @@ export function callbackName(receiver: string, firstArg: string, line: number): 
 }
 
 export const symbolId = (repo: string, path: string, name: string): string => `${repo}:${path}:${name}`;
+
+/**
+ * Every name a binding pattern introduces.
+ *
+ * `const { a, b: { c }, ...rest } = x` binds four names, and `const [first, , third] = y`
+ * binds two. None of them was recorded, so "every variable in this repository" was missing
+ * the whole destructured half of a modern codebase.
+ */
+function patternNames(name: ts.BindingName, out: Array<{ name: string; node: ts.Node }> = []):
+Array<{ name: string; node: ts.Node }> {
+  if (ts.isIdentifier(name)) { out.push({ name: name.text, node: name }); return out; }
+  for (const el of name.elements) {
+    // An array pattern's hole — `const [, second] = x` — has no binding at all.
+    if (ts.isOmittedExpression(el)) continue;
+    patternNames(el.name, out);
+  }
+  return out;
+}
 
 export function extractSymbols(
   repo: string, ref: string, root: string, relPath: string, text: string,
@@ -311,6 +338,34 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
     return id;
   };
 
+  /**
+   * A name bound inside something, recorded WITH the edge that says where.
+   *
+   * Containment used to be implicit in the line ranges. That is enough to attribute a SQL
+   * statement to a function, and not enough to answer "which variables does this function
+   * touch" — which needs an edge, not an interval test.
+   */
+  const bind = (name: string, kind: SymbolKind, n: ts.Node, exported = false): string => {
+    const id = add(name, kind, n, exported);
+    const holder = self();
+    if (holder && holder !== id) edges.push({ from: holder, to: id, kind: "contains", repo, ref });
+    return id;
+  };
+
+  /**
+   * The parameters of a function-like, bound to it.
+   *
+   * A parameter is the function's contract — the thing a caller must supply — and it was the
+   * one category of name the graph had no record of at all. A NestJS constructor's
+   * parameters are also its injected dependencies, so this is how a service's collaborators
+   * become visible as nodes rather than as types mentioned in a signature.
+   */
+  const params = (n: ts.SignatureDeclarationBase): void => {
+    for (const p of n.parameters) {
+      for (const b of patternNames(p.name)) bind(b.name, "param", b.node);
+    }
+  };
+
   const isExported = (n: ts.Node): boolean =>
     !!(ts.getCombinedModifierFlags(n as ts.Declaration) & ts.ModifierFlags.Export);
 
@@ -349,6 +404,10 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
      * that function, and naming every `.map()` body would add tens of thousands of nodes
      * that answer nothing.
      */
+    // A callback's own parameters are variables the body reads, whether or not the callback
+    // gets a name. They attribute to whatever named thing encloses it.
+    if ((ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && scope.length) params(n);
+
     if ((ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && !scope.length && !n.name) {
       const parent = n.parent;
       let label = "";
@@ -368,7 +427,25 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
 
     if (ts.isFunctionDeclaration(n) && n.name) {
       const id = add(n.name.text, "function", n, isExported(n));
-      scope.push(id); n.forEachChild(walk); scope.pop(); return;
+      scope.push(id);
+      params(n);
+      n.forEachChild(walk);
+      scope.pop();
+      return;
+    }
+
+    // `for (const row of rows)` and `for (let i = 0; …)` bind a name the body uses, and it
+    // was recorded nowhere. The initializer is a variable statement only in the C-style form.
+    if (ts.isForOfStatement(n) || ts.isForInStatement(n)) {
+      const init = n.initializer;
+      if (ts.isVariableDeclarationList(init)) {
+        for (const d of init.declarations) {
+          for (const b of patternNames(d.name)) bind(b.name, "binding", b.node);
+        }
+      }
+      walk(n.expression);
+      walk(n.statement);
+      return;
     }
     // A named class EXPRESSION — `const X = class Foo { … }` — is tracked the same way.
     // collectTypes already keys its properties under "Foo", so without pushing the name
@@ -394,7 +471,19 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
           if (!mn) continue;
           const mid = add(`${n.name.text}.${mn}`, "method", m, isExported(n));
           edges.push({ from: id, to: mid, kind: "contains", repo, ref });
-          scope.push(mid); m.forEachChild(walk); scope.pop();
+          scope.push(mid);
+          params(m);
+          m.forEachChild(walk);
+          scope.pop();
+        } else if (ts.isPropertyDeclaration(m) && m.name) {
+          // `field = 7` and `static S = 8` are state the class owns, and every query about
+          // what a class holds needs them.
+          const fn = m.name.getText(sf);
+          if (fn) {
+            const fid = add(`${n.name.text}.${fn}`, "field", m, isExported(n));
+            edges.push({ from: id, to: fid, kind: "contains", repo, ref });
+          }
+          if (m.initializer) walk(m.initializer);
         } else walk(m);
       }
       scope.pop(); classes.pop(); return;
@@ -405,11 +494,20 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
     if (ts.isVariableStatement(n)) {
       const exported = isExported(n);
       for (const d of n.declarationList.declarations) {
-        if (!ts.isIdentifier(d.name)) continue;
+        // A pattern binds several names and an identifier binds one. Both are variables
+        // somebody can read, and the question "which variables does this touch" needs both.
+        if (!ts.isIdentifier(d.name)) {
+          for (const b of patternNames(d.name)) bind(b.name, "binding", b.node, exported);
+          if (d.initializer) walk(d.initializer);
+          continue;
+        }
         const init = d.initializer;
         // `const f = () => {}` is a function by any useful definition.
         const fnLike = init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init));
-        const id = add(d.name.text, fnLike ? "function" : "const", d, exported);
+        // Through `bind`, so an ordinary local carries the edge saying which function holds
+        // it. Without that, "which variables does this function touch" is an interval test
+        // over line ranges rather than something a graph query can answer.
+        const id = bind(d.name.text, fnLike ? "function" : "const", d, exported);
         if (init) {
           /**
            * A plain variable does not OWN the calls in its initializer.
@@ -642,6 +740,9 @@ export interface Resolution {
   crossRepo: number;
 }
 
+/** Declarations that have a body a call could reach. Everything else holds a value. */
+const CALLABLE: ReadonlySet<string> = new Set(["function", "method", "class"]);
+
 /** Does this import specifier point inside the estate — a relative path or an owned package? */
 function isLocalSpecifier(via: string | undefined, internalPackages: string[]): boolean {
   // No import at all means the name was declared in this file or its scope: local.
@@ -693,11 +794,11 @@ export function resolveEdges(
     if (e.to || !e.raw) return e;
 
     let hits = byScope.get(`${e.repo}|${e.ref}`)?.get(e.raw);
-    // A `const` holds a value, not a body. When several definitions compete, the ones that
-    // cannot be called are not candidates — `t` is a local `const` in 34 files, and every
-    // `t(...)` in the estate was being reported as ambiguous between all of them.
+    // Only a declaration with a BODY is a candidate for a call. A const holds a value, a
+    // parameter is a name the caller fills in, a field is state — `t` is a local const in 34
+    // files, and every `t(...)` in the estate was ambiguous between all of them.
     if (hits && hits.length > 1) {
-      const callable = hits.filter((id) => kindOf.get(id) !== "const");
+      const callable = hits.filter((id) => CALLABLE.has(kindOf.get(id) ?? ""));
       if (callable.length) hits = callable;
     }
     if (hits?.length === 1) { resolved++; return { ...e, to: hits[0]! }; }
