@@ -395,14 +395,14 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
   }
 
   let calls: SymbolGraph["calls"] = {
-    resolved: 0, ambiguous: 0, external: 0, crossRepo: 0, unknownReceiver: 0,
+    resolved: 0, ambiguous: 0, external: 0, crossRepo: 0, unknownReceiver: 0, shadowed: 0,
   };
   if (wantSymbols) {
     const r = resolveEdges(nodes, edges, cfg.patterns.internalPackages ?? []);
     edges = r.edges;
     calls = {
       resolved: r.resolved, ambiguous: r.ambiguous, external: r.external,
-      crossRepo: r.crossRepo, unknownReceiver: r.unknownReceiver,
+      crossRepo: r.crossRepo, unknownReceiver: r.unknownReceiver, shadowed: r.shadowed,
     };
     resolveOrm(ix, ormModels, ormSites, catalogTables(loadCatalog(cfg)));
     // After the ORM facts exist, so they are attributed to their function like any other.

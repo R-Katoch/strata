@@ -163,6 +163,7 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 
 
 
+[hidden]{display:none !important}
 .exp{display:grid;grid-template-columns:300px 1fr;gap:0;border:1px solid var(--line);
   border-radius:10px;background:var(--panel);overflow:hidden;min-height:540px}
 .exp-side{border-right:1px solid var(--line);display:flex;flex-direction:column;min-width:0}
@@ -290,7 +291,6 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 <div class="wrap">
   <header>
     <h1>${esc(d.organisation)}<small>estate graph · built ${esc(d.builtAt.slice(0, 16).replace("T", " "))} UTC · strata ${esc(d.strataVersion)}</small></h1>
-    <div class="stats" id="stats"></div>
   </header>
 
 <div class="ask" id="ask">
@@ -318,6 +318,7 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 
   <details class="more" id="more">
     <summary>More about this estate</summary>
+    <div class="stats" id="stats"></div>
 
   <h2>How the services connect</h2>
   <p class="note">An HTTP call or a queue message between two services. Each edge was recovered
@@ -754,7 +755,8 @@ function boot(P) {
   const detail = document.getElementById("expMain");
   const hits = document.getElementById("hits");
   const q = document.getElementById("gq");
-  q.placeholder = "Search " + n.toLocaleString() + " nodes...";
+  // Left as written in the markup: "a table, a column, a service…" tells a reader what to
+  // type. "Search 182,660 nodes" tells them how big the index is, which is not their problem.
 
   const COLOR = {
     service: "var(--accent)", table: "var(--d)", column: "var(--d)", endpoint: "var(--stream)",
@@ -2026,48 +2028,65 @@ function boot(P) {
   const answerEl = document.getElementById("answer");
   const expEl = document.getElementById("exp");
 
-  /** What a change to this would reach, as services rather than as nodes. */
+  /**
+   * What a change here would reach, as services rather than as nodes.
+   *
+   * DIRECT and INDIRECT are kept apart because they are different claims. A service that
+   * reads this column feels a change to it; a service two hops away feels it only through
+   * whatever sits in between, and counting the two together produced rows like
+   * "CALLS 63 places" against a database column, which is not a thing that can happen.
+   */
   function reach(i) {
-    const seen = new Set([i]);
-    let frontier = [i];
-    const svc = new Map();
-    let nodes = 0;
-    // A table's dependents hang off its COLUMNS, and a class's off its methods — the
-    // container itself has only containment edges. Refusing to descend reported that nothing
-    // depends on the orders table, which is the opposite of true. The descent happens once,
-    // from the subject, and a containment edge is never counted as a dependency.
     const container = kindOf(i) === "table" || kindOf(i) === "class";
-    for (let hop = 0; hop < 2; hop++) {
-      const next = [];
-      for (const cur of frontier) {
-        for (const e of links(cur)) {
-          if (e.kind === "contains") {
-            if (!container || cur !== i || seen.has(e.j)) continue;
-            seen.add(e.j);
-            next.push(e.j);
-            continue;
-          }
-          const r = repoOf(e.j);
-          if (r) {
-            const cur2 = svc.get(r) || { n: 0, kinds: new Set() };
-            cur2.n++;
-            cur2.kinds.add(e.kind);
-            svc.set(r, cur2);
-          }
-          if (seen.has(e.j)) continue;
-          seen.add(e.j); next.push(e.j); nodes++;
+    // A service is reached through its ROUTES, not through its two thousand symbols. Walking
+    // all of them would be slow and would still miss the thing that matters, which is who
+    // calls it; walking only the endpoints finds exactly that.
+    const isService = kindOf(i) === "service";
+    const direct = new Map();
+    const seen = new Set([i]);
+    const first = [];
+    // Hop one: the real relationships, plus a descent into a container's own parts, whose
+    // edges are the container's edges.
+    const take = function (from) {
+      for (const e of links(from)) {
+        if (e.kind === "contains") {
+          const descend = from === i
+            && (container || (isService && kindOf(e.j) === "endpoint"));
+          if (descend && !seen.has(e.j)) { seen.add(e.j); first.push(e.j); }
+          continue;
         }
+        const r = repoOf(e.j);
+        if (r) {
+          const cur = direct.get(r) || new Map();
+          cur.set(e.kind, (cur.get(e.kind) || 0) + 1);
+          direct.set(r, cur);
+        }
+        if (!seen.has(e.j)) { seen.add(e.j); first.push(e.j); }
       }
-      frontier = next;
+    };
+    take(i);
+    for (const j of [...first]) if (container || isService) take(j);
+
+    // Hop two: which further services are reachable at all. Counted as a number of services,
+    // never as a number of "places", because a place two hops away is not a place this
+    // changes.
+    const indirect = new Set();
+    for (const j of first) {
+      for (const e of links(j)) {
+        if (e.kind === "contains" || seen.has(e.j)) continue;
+        const r = repoOf(e.j);
+        if (r && !direct.has(r)) indirect.add(r);
+      }
     }
-    return { svc: svc, nodes: nodes };
+    return { direct: direct, indirect: indirect };
   }
 
   /** The strongest relationship in a set, which is the one that decides how loudly it breaks. */
   const RANK = ["writes", "defines", "filters", "joins", "projects", "star", "calls", "serves"];
   function strongest(kinds) {
-    for (const k of RANK) for (const got of kinds) if (got.toLowerCase().indexOf(k) >= 0) return got;
-    return [...kinds][0] || "";
+    const all = [...kinds];
+    for (const k of RANK) for (const got of all) if (got.toLowerCase().indexOf(k) >= 0) return got;
+    return all[0] || "";
   }
 
   function row(label, tag, sub, onClick, hard) {
@@ -2116,24 +2135,41 @@ function boot(P) {
 
     // The headline: what happens if you change it. Said in a sentence, before any list.
     const r = reach(i);
-    const svcRows = [...r.svc.entries()]
-      .sort(function (a, b) { return b[1].n - a[1].n; })
+    // A service does not "feel" its own change — saying so put the thing you asked about at
+    // the top of the list of things it affects, which answers nothing.
+    if (kindOf(i) === "service") r.direct.delete(P.L[i]);
+    const total = function (m) { let t = 0; for (const v of m.values()) t += v; return t; };
+    const svcRows = [...r.direct.entries()]
+      .sort(function (a, b) { return total(b[1]) - total(a[1]); })
       .map(function (e) {
-        const k = strongest(e[1].kinds);
-        const hard = /write|define/i.test(k);
+        // Every relationship it has, strongest first — "writes 12 · reads 3,936" says what a
+        // single tag and a single number could not, and nothing has to be decoded.
+        const kinds = [...e[1].entries()].sort(function (a, b) {
+          return RANK.indexOf(a[0].toLowerCase()) - RANK.indexOf(b[0].toLowerCase());
+        });
+        const k = strongest(e[1].keys());
         const j = svcOf.get(e[0]);
-        return row(e[0], k, e[1].n + " place" + (e[1].n === 1 ? "" : "s"),
-          j === undefined ? null : function () { openAnswer(j); }, hard);
+        return row(e[0], k, kinds.map(function (x) {
+          return x[0] + " " + x[1].toLocaleString();
+        }).join("  ·  "), j === undefined ? null : function () { openAnswer(j); },
+          /write|define/i.test(k));
       });
 
     const lede = el("p", "a-lede");
     if (svcRows.length) {
-      lede.appendChild(document.createTextNode("Change this and "));
-      const b = el("b", null, svcRows.length + " service" + (svcRows.length === 1 ? "" : "s"));
-      lede.appendChild(b);
-      lede.appendChild(document.createTextNode(
-        " would feel it, through " + r.nodes.toLocaleString()
-        + " thing" + (r.nodes === 1 ? "" : "s") + " within two steps."));
+      // For a SERVICE these are the services it shares tables and routes with, which is
+      // coupling in both directions — saying they "would feel a change to it" claims a
+      // direction the graph does not establish.
+      const svc = kindOf(i) === "service";
+      lede.appendChild(document.createTextNode(svc ? "This service is coupled to " : "Change this and "));
+      lede.appendChild(el("b", null, svcRows.length
+        + (svc ? " other service" : " service") + (svcRows.length === 1 ? "" : "s")));
+      lede.appendChild(document.createTextNode(svc
+        ? ", through the tables they share and the routes they call."
+        : " would feel it directly"
+          + (r.indirect.size
+              ? ", and " + r.indirect.size + " more through the code that uses it."
+              : ".")));
     } else {
       lede.appendChild(document.createTextNode(
         "Nothing indexed depends on this. That is not the same as nothing using it — it may "
@@ -2141,48 +2177,65 @@ function boot(P) {
     }
     answerEl.appendChild(lede);
 
-    const secs = [];
-    secs.push(section("Who would feel it", svcRows));
+    const who = section(kindOf(i) === "service" ? "Coupled to" : "Who would feel it", svcRows);
+    if (who) answerEl.appendChild(who);
 
-    // What it holds, what holds it, and who uses it — one list each, named in plain words
-    // rather than by edge kind.
-    const ins = [], outs = [], parts = [];
-    // The same relationship read twice from the same line is one relationship. Two identical
-    // rows in a list is the reader doing the deduplication, which is this page's job.
-    const already = new Set();
-    for (const e of links(i)) {
-      const dedupe = e.j + "|" + e.kind + "|" + (e.where || "");
-      if (already.has(dedupe)) continue;
-      already.add(dedupe);
-      // The EDGE's evidence, not the target's location: the file and line where this
-      // relationship was read is the thing a reader checks the claim against, and the whole
-      // premise is that every fact on the page carries one.
-      // Containment needs no tag: the section it lands in is called "What it contains", and
-      // repeating the word on every row of it is noise, not information.
-      const isPart = e.kind === "contains";
-      // When the other end is a SERVICE, its name is already the headline — nine rows all
-      // reading "pidge_backend" say nothing, while the nine files they point at say
-      // everything. The place becomes the row, and the service drops to the subtitle.
-      const toService = kindOf(e.j) === "service" && !!e.where;
-      const label = toService ? e.where : P.L[e.j];
-      const sub = toService ? P.L[e.j] : (e.where || (isPart ? "" : where(e.j)) || "");
-      const target = row(label, isPart ? "" : e.kind, sub,
-        (function (j) { return function () { openAnswer(j); }; })(e.j),
-        /write|define/i.test(e.kind));
-      if (e.kind === "contains") { (e.dir === "out" ? parts : ins).push(target); }
-      else if (e.dir === "out") outs.push(target);
-      else ins.push(target);
-    }
-    const CAP = 12;
-    const cut = function (list, what) {
-      return list.length > CAP
-        ? list.length - CAP + " more " + what + " — search for one by name"
-        : "";
+    // One row per THING, not per statement. A function that reads a column on six lines of
+    // two branches was six rows that looked identical; what a reader wants is the function,
+    // once, with how many places and which branches.
+    const group = function (list) {
+      const by = new Map();
+      for (const e of list) {
+        const key = e.label + "\u0000" + e.kind;
+        const g = by.get(key) || { label: e.label, kind: e.kind, n: 0, refs: new Set(), at: e.at, j: e.j };
+        g.n++;
+        if (e.ref) g.refs.add(e.ref);
+        by.set(key, g);
+      }
+      return [...by.values()].sort(function (a, b) {
+        return RANK.indexOf(a.kind.toLowerCase()) - RANK.indexOf(b.kind.toLowerCase()) || b.n - a.n;
+      });
     };
-    secs.push(section("It uses", outs.slice(0, CAP), cut(outs, "")));
-    secs.push(section("Used by", ins.slice(0, CAP), cut(ins, "")));
-    secs.push(section("What it contains", parts.slice(0, CAP), cut(parts, "")));
-    for (const s of secs) if (s) answerEl.appendChild(s);
+
+    const ins = [], outs = [], parts = [];
+    for (const e of links(i)) {
+      const isPart = e.kind === "contains";
+      // When the other end is a SERVICE its name is already the headline, so the FILE is the
+      // information; otherwise the thing's own name is.
+      const toService = kindOf(e.j) === "service" && !!e.where;
+      const item = {
+        j: e.j, kind: isPart ? "" : e.kind,
+        label: toService ? (e.where || "").replace(/:\d+$/, "") : P.L[e.j],
+        at: e.where || where(e.j) || "",
+        ref: isPart ? "" : refOf(e.j),
+      };
+      if (isPart) parts.push(item); else if (e.dir === "out") outs.push(item); else ins.push(item);
+    }
+
+    const CAP = 14;
+    const rowsOf = function (list) {
+      return group(list).map(function (gp) {
+        const refs = [...gp.refs].sort();
+        const sub = (gp.n > 1 ? gp.n + " places" : gp.at)
+          + (refs.length ? "  ·  " + refs.join(", ") : "");
+        return row(gp.label, gp.kind, sub,
+          (function (j) { return function () { openAnswer(j); }; })(gp.j),
+          /write|define/i.test(gp.kind));
+      });
+    };
+    const sect = function (title, list) {
+      const all = rowsOf(list);
+      if (!all.length) return null;
+      return section(title + "  (" + all.length + ")", all.slice(0, CAP),
+        all.length > CAP ? all.length - CAP + " more, not shown" : "");
+    };
+
+    // A service "contains" every symbol in its repository — two thousand rows that answer
+    // nothing. What it USES and what USES it are the questions; its parts are reached by
+    // searching for one.
+    const secs2 = [sect("It uses", outs), sect("Used by", ins),
+      kindOf(i) === "service" ? null : sect("What it contains", parts)];
+    for (const sc of secs2) if (sc) answerEl.appendChild(sc);
 
     const acts = el("div", "a-act");
     const diagram = el("button", null, "See it as a diagram");

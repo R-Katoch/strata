@@ -549,7 +549,7 @@ async function main(): Promise<number> {
       console.error(`calls: ${c.resolved} resolved (${c.crossRepo} across repos), ` +
         `${c.ambiguous} ambiguous (a real blind spot), ` +
         `${c.unknownReceiver ?? 0} with a receiver nothing identified (usually a logger or a ` +
-        `framework object), ` +
+        `framework object), ${c.shadowed ?? 0} to a name the calling file binds itself, ` +
         `${c.external} external (libraries and builtins — expected)`);
     }
     console.error(

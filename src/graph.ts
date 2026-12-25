@@ -31,6 +31,8 @@ export interface SymbolGraph {
     resolved: number; ambiguous: number; external: number; crossRepo: number;
     /** Method calls whose receiver was never identified — see Resolution.unknownReceiver. */
     unknownReceiver?: number;
+    /** Calls to a name the caller's own file binds — see Resolution.shadowed. */
+    shadowed?: number;
   };
   /** Routes each service serves. */
   endpoints: Endpoint[];

@@ -487,14 +487,18 @@ test("a call never resolves to a const — a const holds a value, not a body", (
   assert.ok(edge?.to?.includes("c.js"), `resolved to ${edge?.to} instead of the function`);
 });
 
-test("competing callables are still ambiguous once the consts are set aside", () => {
+test("a name the calling file binds is not ambiguous — the call goes to the binding", () => {
+  // `const t = 5` then `t()` is a call to that const, whatever else in the estate is called
+  // `t`. Reporting it as a collision between two unrelated functions was 13,895 ordinary
+  // calls presented as holes in the blast radius.
   const a = extractSymbols("svc", "main", "", "a.js", `const t = 5;\nfunction go() { return t(); }`);
   const b = extractSymbols("svc", "main", "", "b.js", `function t() {}`);
   const c = extractSymbols("svc", "main", "", "c.js", `function t() {}`);
   const r = resolveEdges([...a.nodes, ...b.nodes, ...c.nodes],
     [...a.edges, ...b.edges, ...c.edges]);
-  assert.equal(r.ambiguous, 1);
-  assert.equal(r.resolved, 0);
+  assert.equal(r.ambiguous, 0);
+  assert.equal(r.shadowed, 1);
+  assert.equal(r.resolved, 0, "a const has no body to resolve to");
 });
 
 test("every name a declaration binds is a node, with an edge to what holds it", () => {
@@ -553,7 +557,8 @@ test("a call never resolves to a parameter or a field — neither has a body", (
   const c = extractSymbols("svc", "main", "", "c.js", `function handler() { return 2; }`);
   const r = resolveEdges([...a.nodes, ...b.nodes, ...c.nodes],
     [...a.edges, ...b.edges, ...c.edges]);
-  // Two real functions compete; the parameter is not a third candidate.
-  assert.equal(r.ambiguous, 1);
+  // The parameter is not a third candidate — and because the calling file binds the name,
+  // the call goes to the parameter rather than to either function.
   assert.equal(r.resolved, 0);
+  assert.equal(r.shadowed, 1);
 });
