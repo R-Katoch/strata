@@ -27,7 +27,7 @@ import { languageOf, supports } from "./languages.js";
  * the Python repos.
  */
 
-export type Framework = "nestjs" | "hapi" | "express" | "fastapi" | "flask";
+export type Framework = "nestjs" | "hapi" | "express" | "fastapi" | "flask" | "grpc";
 
 export interface Endpoint {
   repo: string;
@@ -151,9 +151,57 @@ function joinPath(base: string, sub: string): string {
  */
 const IS_TEST = /(^|\/)(__tests__|__mocks__|test|tests|e2e)\/|\.(spec|test|e2e-spec)\.[jt]sx?$/;
 
+/**
+ * The services and methods a `.proto` file declares.
+ *
+ * `service SessionService { rpc Create(Session) returns (Token); }` in package `user.session`
+ * becomes the route `user.session.SessionService/Create` — which is exactly the string a
+ * client dials and a server registers, so the two sides can still be matched to each other.
+ *
+ * Read by line rather than parsed: a proto file is small, its service block is unambiguous,
+ * and a parser for the whole language would be a dependency for one shape.
+ */
+function protoRoutes(repo: string, ref: string, file: string, src: string): Endpoint[] {
+  const out: Endpoint[] = [];
+  // Comments stripped first: a commented-out rpc is not a method anyone can call, and a
+  // block comment can hold a whole service definition.
+  const clean = src.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "))
+    .replace(/\/\/[^\n]*/g, (m) => " ".repeat(m.length));
+  const pkg = /^\s*package\s+([\w.]+)\s*;/m.exec(clean)?.[1] ?? "";
+  const lineAt = (offset: number): number => {
+    let n = 1;
+    for (let i = 0; i < offset && i < clean.length; i++) if (clean[i] === "\n") n++;
+    return n;
+  };
+
+  // Found by BRACE, not by line: a service is routinely written on one line, and reading
+  // line by line meant the rpcs beside the opening brace were never seen.
+  for (const m of clean.matchAll(/\bservice\s+(\w+)\s*\{/g)) {
+    const open = m.index + m[0].length - 1;
+    let depth = 0, close = clean.length;
+    for (let i = open; i < clean.length; i++) {
+      if (clean[i] === "{") depth++;
+      else if (clean[i] === "}") { depth--; if (depth === 0) { close = i; break; } }
+    }
+    const body = clean.slice(open + 1, close);
+    for (const r of body.matchAll(/\brpc\s+(\w+)\s*\(/g)) {
+      out.push({
+        repo, ref, method: "RPC",
+        path: `${pkg ? `${pkg}.` : ""}${m[1]!}/${r[1]!}`,
+        framework: "grpc", file, line: lineAt(open + 1 + r.index),
+      });
+    }
+  }
+  return out;
+}
+
 export function extractApi(
   repo: string, ref: string, path: string, src: string, root = "",
 ): ApiExtract {
+  // A `.proto` file IS the API of a gRPC service — it is the only place the service's
+  // methods are written down, and a service that speaks gRPC rather than HTTP was otherwise
+  // indexed as having no interface at all.
+  if (/\.proto$/i.test(path)) return { endpoints: protoRoutes(repo, ref, path, src), outbound: [] };
   if (!supports(path, "api")) return { endpoints: [], outbound: [] };
   if (languageOf(path)?.name === "Python") {
     return { endpoints: pythonRoutes(repo, ref, path, src), outbound: pythonCalls(repo, ref, path, src) };
@@ -192,16 +240,22 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
     (ts.canHaveDecorators(n) ? ts.getDecorators(n) : undefined) ?? [];
 
   /** `@Controller('x')` / `@Get('/y')` → the string argument, or "" when there is none. */
-  const decoratorArg = (d: ts.Decorator): { name: string; arg: string } => {
+  const decoratorArg = (d: ts.Decorator): { name: string; arg: string; args: string[] } => {
     const e = d.expression;
     if (ts.isCallExpression(e) && ts.isIdentifier(e.expression)) {
       const first = e.arguments[0];
       const arg = first && ts.isStringLiteral(first) ? first.text
         : first && ts.isNoSubstitutionTemplateLiteral(first) ? first.text : "";
-      return { name: e.expression.text, arg };
+      // Every string argument, in order: `@GrpcMethod('Service', 'Method')` needs the
+      // second one, and nothing else here did until gRPC arrived.
+      const args = e.arguments
+        .filter((a): a is ts.StringLiteral | ts.NoSubstitutionTemplateLiteral =>
+          ts.isStringLiteral(a) || ts.isNoSubstitutionTemplateLiteral(a))
+        .map((a) => a.text);
+      return { name: e.expression.text, arg, args };
     }
-    if (ts.isIdentifier(e)) return { name: e.text, arg: "" };
-    return { name: "", arg: "" };
+    if (ts.isIdentifier(e)) return { name: e.text, arg: "", args: [] };
+    return { name: "", arg: "", args: [] };
   };
 
   /**
@@ -266,13 +320,58 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
   const walk = (n: ts.Node): void => {
     // ── Nest controllers ────────────────────────────────────────────────────────────────
     if (ts.isClassDeclaration(n) && n.name) {
-      const ctrl = decoratorsOf(n).map(decoratorArg).find((d) => d.name === "Controller");
-      if (ctrl) {
+      const decs = decoratorsOf(n).map(decoratorArg);
+      const ctrl = decs.find((d) => d.name === "Controller");
+
+      /**
+       * A gRPC controller, by either of the two shapes NestJS offers.
+       *
+       * `@GrpcMethod('SessionService', 'Create')` names the service and method outright.
+       * The generated-interface shape — `@SessionServiceControllerMethods()` — names the
+       * service in the DECORATOR and leaves the methods to match the proto's rpcs by name,
+       * which is what `linkProto` below does. A service that speaks gRPC had no interface
+       * in this index at all; these two shapes are how it gets one.
+       */
+      const grpcIface = decs.find((d) => /ControllerMethods$/.test(d.name));
+      if (grpcIface) {
+        const svc = grpcIface.name.replace(/ControllerMethods$/, "");
+        for (const m of n.members) {
+          if (!ts.isMethodDeclaration(m) || !m.name) continue;
+          endpoints.push({
+            repo, ref, method: "RPC",
+            path: `${svc}/${m.name.getText(sf)}`, framework: "grpc",
+            file, line: lineOf(m.getStart(sf)),
+            handler: symbolId(repo, file, `${n.name.text}.${m.name.getText(sf)}`),
+          });
+        }
+      }
+
+      if (ctrl || grpcIface) {
         for (const m of n.members) {
           if (!ts.isMethodDeclaration(m) || !m.name) continue;
           for (const d of decoratorsOf(m)) {
-            const { name, arg } = decoratorArg(d);
-            if (!VERBS.includes(name.toLowerCase())) continue;
+            const { name, arg, args } = decoratorArg(d);
+            if (name === "GrpcMethod" || name === "GrpcStreamMethod") {
+              // `@GrpcMethod('SessionService', 'Create')`, or just the service with the
+              // method taken from the handler's own name, which is Nest's default.
+              // `@GrpcMethod(service, method)` is unambiguous. `@GrpcMethod(x)` is not —
+              // Nest documents the single argument as the SERVICE, and plenty of code
+              // writes the METHOD there with `@Controller('Service')` naming the service.
+              // Both readings are emitted; `joinProto` keeps whichever the proto confirms,
+              // and when there is no proto the documented reading is the one that survives.
+              const handler = symbolId(repo, file, `${n.name.text}.${m.name.getText(sf)}`);
+              const at = { repo, ref, method: "RPC" as const, framework: "grpc" as const,
+                file, line: lineOf(m.getStart(sf)), handler };
+              if (args.length >= 2) {
+                endpoints.push({ ...at, path: `${args[0]}/${args[1]}` });
+              } else {
+                const one = args[0] ?? "";
+                endpoints.push({ ...at, path: `${one}/${m.name.getText(sf)}` });
+                if (ctrl?.arg) endpoints.push({ ...at, path: `${ctrl.arg}/${one}` });
+              }
+              continue;
+            }
+            if (!ctrl || !VERBS.includes(name.toLowerCase())) continue;
             endpoints.push({
               repo, ref, method: name.toUpperCase(),
               path: joinPath(ctrl.arg, arg), framework: "nestjs",
@@ -526,6 +625,58 @@ export interface LinkResult {
  * organisational fact: the variable name is chosen by whoever wrote the deployment, and no
  * amount of reading the caller's code reveals which service answers it.
  */
+/**
+ * One endpoint per gRPC method, with its handler.
+ *
+ * A proto file declares `user.session.SessionService/Create`; the controller that implements
+ * it declares `SessionService/create`. They are the same method — the proto has the
+ * canonical name and the package, the controller has the code — and listing both made every
+ * gRPC service look twice its size with half its methods unimplemented.
+ */
+export function joinProto(endpoints: Endpoint[]): Endpoint[] {
+  const protos = endpoints.filter((e) => e.framework === "grpc" && /\.proto$/i.test(e.file));
+  if (!protos.length) return endpoints;
+  // Membership is decided ONCE, by identity. The loop below rewrites a proto endpoint's
+  // `file` to the controller that implements it, so a second test against the path would
+  // then say it is not a proto — and the entry would delete itself.
+  const isProto = new Set(protos);
+
+  /** repo -> "service/method" lower-cased -> the proto's own endpoint. */
+  const byKey = new Map<string, Endpoint>();
+  for (const p of protos) {
+    const [svc = "", method = ""] = p.path.split("/");
+    byKey.set(`${p.repo}|${svc.split(".").pop()!.toLowerCase()}|${method.toLowerCase()}`, p);
+  }
+
+  // A reading that no proto confirms is dropped when another reading of the SAME handler
+  // was confirmed — otherwise one method appears under two names.
+  const confirmed = new Set<string>();
+  for (const e of endpoints) {
+    if (e.framework !== "grpc" || isProto.has(e) || !e.handler) continue;
+    const [svc = "", method = ""] = e.path.split("/");
+    if (byKey.has(`${e.repo}|${svc.toLowerCase()}|${method.toLowerCase()}`)) confirmed.add(e.handler);
+  }
+
+  const out: Endpoint[] = [];
+  for (const e of endpoints) {
+    if (e.framework !== "grpc" || isProto.has(e)) { out.push(e); continue; }
+    const [svc = "", method = ""] = e.path.split("/");
+    const hit = byKey.get(`${e.repo}|${svc.toLowerCase()}|${method.toLowerCase()}`);
+    if (!hit) {
+      if (!e.handler || !confirmed.has(e.handler)) out.push(e);
+      continue;
+    }
+    // The proto keeps the canonical path; the controller contributes the handler and the
+    // line somebody would actually open.
+    if (!hit.handler && e.handler) {
+      hit.handler = e.handler;
+      hit.file = e.file;
+      hit.line = e.line;
+    }
+  }
+  return out;
+}
+
 export function linkCalls(
   endpoints: Endpoint[], outbound: Outbound[], envHints: Record<string, string> = {},
 ): LinkResult {

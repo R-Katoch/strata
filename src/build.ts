@@ -8,7 +8,7 @@ import { extractSql, extractDefinitions, MAX_SOURCE_BYTES } from "./extract.js";
 import { extractOrm, type ModelDecl, type OrmSite } from "./orm.js";
 import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
-import { extractApi, linkCalls, type Endpoint, type Outbound, type Link } from "./api.js";
+import { extractApi, linkCalls, joinProto, type Endpoint, type Outbound, type Link } from "./api.js";
 import { extractMongo } from "./mongo.js";
 import { extractDeploy, isDeployPath, type DeployFacts } from "./deploy.js";
 import { resolveEnvFor, MESSAGING_VAR, serviceUrlHints, appDirsOf } from "./query-deploy.js";
@@ -122,7 +122,7 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
   let edges: Edge[] = [];
   /** Secret shapes seen and removed, counted so a build can report them. */
   const secrets = new Map<string, number>();
-  const endpoints: Endpoint[] = [];
+  let endpoints: Endpoint[] = [];
   const outbound: Outbound[] = [];
   const topics: Topic[] = [];
   /**
@@ -427,6 +427,9 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
         (derived.rejected.length ? ` — ${derived.rejected.length} more point somewhere this ` +
           `index does not cover` : ``));
   }
+
+  // A gRPC method declared in a proto and implemented in a controller is one endpoint.
+  endpoints = joinProto(endpoints);
 
   const { links, unlinked } = wantSymbols
     ? linkCalls(endpoints, outbound, hints)

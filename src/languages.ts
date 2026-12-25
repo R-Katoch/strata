@@ -204,6 +204,16 @@ export const LANGUAGES: Language[] = [
     shape: "shell",
   },
   {
+    // A proto file declares a service's whole interface and nothing else — no SQL, no
+    // symbols a call graph could use, and an API layer that is the point of the file.
+    name: "Protocol Buffers",
+    extensions: [".proto"],
+    sql: false,
+    symbols: "none",
+    api: true,
+    pipeline: false,
+  },
+  {
     name: "SQL",
     extensions: [".sql"],
     sql: true,

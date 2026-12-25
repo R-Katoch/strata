@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { extractApi, linkCalls, normalisePath, type Endpoint, type Outbound } from "../src/api.js";
+import { extractApi, linkCalls, normalisePath, type Endpoint, type Outbound , joinProto } from "../src/api.js";
 import { extractSymbols } from "../src/symbols.js";
 
 /** Framework shapes here were read off a real estate, not invented. */
@@ -250,4 +250,73 @@ test("a callback inside a named function is not given a name of its own", () => 
   assert.deepEqual(nodes.filter((n) => n.kind === "function").map((n) => n.name), ["go"]);
   assert.deepEqual(nodes.map((n) => `${n.kind}:${n.name}`).sort(),
     ["function:go", "param:r", "param:rows"]);
+});
+
+test("a gRPC service's methods are its API, from the proto and the controller together", () => {
+  // A service that speaks gRPC has no HTTP routes, so it was indexed as having no interface
+  // at all — and the proto file is the only place its methods are written down.
+  const proto = `syntax = "proto3";
+package user.session;
+message Void {}
+service SessionService {
+  rpc Create(Session) returns (Token);
+  // rpc Retired(Old) returns (Void);
+  rpc Validate(ValidateSession) returns (Void);
+}`;
+  const fromProto = extractApi("iam", "main", "proto/session.proto", proto).endpoints;
+  assert.deepEqual(fromProto.map((e) => e.path),
+    ["user.session.SessionService/Create", "user.session.SessionService/Validate"],
+    "a commented-out rpc is not a method anyone can call");
+  assert.equal(fromProto[0]?.method, "RPC");
+  assert.equal(fromProto[0]?.framework, "grpc");
+
+  const ctrl = `import { Controller } from "@nestjs/common";
+@Controller()
+@SessionServiceControllerMethods()
+export class SessionController {
+  async create(r: Session) { return 1; }
+  async validate(r: ValidateSession) { return 2; }
+}`;
+  const fromCode = extractApi("iam", "main", "src/session.controller.ts", ctrl).endpoints;
+  assert.equal(fromCode.length, 2);
+
+  // One endpoint per method: the proto's canonical name, the controller's line.
+  const joined = joinProto([...fromProto, ...fromCode]);
+  assert.deepEqual(joined.map((e) => e.path).sort(),
+    ["user.session.SessionService/Create", "user.session.SessionService/Validate"]);
+  const create = joined.find((e) => e.path.endsWith("/Create"));
+  assert.match(create?.file ?? "", /session\.controller\.ts$/, "the handler's file is the one to open");
+  assert.ok(create?.handler?.includes("SessionController.create"));
+});
+
+test("a one-argument @GrpcMethod is settled by the proto, not guessed", () => {
+  // `@GrpcMethod(x)` is ambiguous in NestJS itself: documented as the SERVICE, written by
+  // plenty of code as the METHOD. Both readings are emitted and the proto keeps the true one.
+  const proto = `package grpc.health.v1;
+service Health { rpc Check(Req) returns (Res); }`;
+  const ctrl = `@Controller("Health")
+export class HealthController {
+  @GrpcMethod("Check")
+  async check(r: Req) { return 1; }
+}`;
+  const joined = joinProto([
+    ...extractApi("iam", "main", "proto/health.proto", proto).endpoints,
+    ...extractApi("iam", "main", "src/health.controller.ts", ctrl).endpoints,
+  ]);
+  assert.deepEqual(joined.map((e) => e.path), ["grpc.health.v1.Health/Check"],
+    "the reading no proto confirms must not survive beside the one it does");
+});
+
+test("a proto endpoint is not deleted by the join that fills it in", () => {
+  // The join rewrites a proto entry's `file` to the controller that implements it. Testing
+  // membership by that path afterwards made the entry delete itself, and a whole service
+  // vanished from the index.
+  const proto = `package p;\nservice S { rpc M(A) returns (B); }`;
+  const ctrl = `@Controller()\n@SControllerMethods()\nexport class C { async m(a: A) { return 1; } }`;
+  // Controller FIRST, so the proto entry is mutated before the loop reaches it.
+  const joined = joinProto([
+    ...extractApi("r", "main", "src/c.controller.ts", ctrl).endpoints,
+    ...extractApi("r", "main", "p.proto", proto).endpoints,
+  ]);
+  assert.deepEqual(joined.map((e) => e.path), ["p.S/M"]);
 });
