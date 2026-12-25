@@ -43,11 +43,38 @@ export interface Catalog {
     error?: string;
     /** Set when the read was cut short but still produced something usable. */
     partial?: string;
+    /**
+     * When these tables were last READ, if that is older than this catalog's `readAt`.
+     *
+     * A read that fails must not delete what the last good read learned. On 2026-12-25 a run
+     * with no `.env` present wrote an all-errors catalog over a complete one, and the index
+     * silently lost 5,312 column attributions — a failure that looks exactly like success,
+     * because nothing in any later answer mentioned it.
+     */
+    staleSince?: string;
   }>;
 }
 
 export function catalogFile(cfg: GraphConfig): string {
   return resolve(cfg.root, cfg.out, "catalog.json");
+}
+
+/**
+ * The previous catalog's tables, kept where the new read could not reach the store.
+ *
+ * Stale schema is worth far more than none: it still settles which table an unqualified
+ * column belongs to, and it is marked stale so nothing can mistake it for fresh.
+ */
+export function keepPriorTables(fresh: Catalog, prior: Catalog | null): Catalog {
+  if (!prior) return fresh;
+  for (const [name, st] of Object.entries(fresh.stores)) {
+    if (st.tables.length || !st.error) continue;
+    const old = prior.stores[name];
+    if (!old?.tables.length) continue;
+    st.tables = old.tables;
+    st.staleSince = old.staleSince ?? prior.readAt;
+  }
+  return fresh;
 }
 
 export function saveCatalog(cfg: GraphConfig, c: Catalog): string {

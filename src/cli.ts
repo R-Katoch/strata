@@ -25,7 +25,9 @@ import { packExplorer } from "./explorer.js";
 import { writeSampleOrg, removeSampleOrg, sampleRepoCount } from "./demo.js";
 import { languageOf } from "./languages.js";
 import { readDispatch, dispatchFile, loadDispatch, type DispatchEdge as DispatchRow } from "./dispatch.js";
-import { readCatalog, saveCatalog, loadCatalog, envFor, envFile, LIMITS } from "./catalog.js";
+import {
+  readCatalog, saveCatalog, loadCatalog, keepPriorTables, envFor, envFile, LIMITS,
+} from "./catalog.js";
 import { endpoints, serviceGraph, endpointCallers, didYouMean, lineage, pipelineSummary, streamGraph, branches } from "./query-api.js";
 
 /**
@@ -600,9 +602,18 @@ async function main(): Promise<number> {
       allowProd: flag(argv, "allow-prod"),
       onProgress: (l) => console.error(l),
     });
-    const f = saveCatalog(cfg, cat);
-    const ok = Object.values(cat.stores).filter((s) => !s.error).length;
-    console.error(`\n${ok}/${Object.keys(cat.stores).length} datastore(s) read · ${f}`);
+    // A store this run could not reach keeps what the last good read learned, marked stale.
+    // Deleting it would silently drop every column attribution the schema was settling.
+    const merged = keepPriorTables(cat, loadCatalog(cfg));
+    const f = saveCatalog(cfg, merged);
+    const ok = Object.values(merged.stores).filter((s) => !s.error).length;
+    const stale = Object.entries(merged.stores).filter((e) => e[1].staleSince);
+    console.error(`\n${ok}/${Object.keys(merged.stores).length} datastore(s) read · ${f}`);
+    if (stale.length) {
+      console.error(`${stale.length} kept the schema from an earlier read because this one ` +
+        `could not reach them: ${stale.map(([n, s]) =>
+          `${n} (${s.staleSince!.slice(0, 10)})`).join(", ")}`);
+    }
     console.error(`\nRe-run \`strata build\` to apply it — the schema settles column ambiguity.`);
     return 0;
   }

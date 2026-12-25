@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   assertReadOnly, LIMITS, columnOwners, looksProduction, parseDsn, readSqlite, flattenMapping,
+  keepPriorTables, type Catalog,
 } from "../src/catalog.js";
 
 /**
@@ -180,4 +181,32 @@ test("a mapping deep enough to be a cycle stops rather than running away", () =>
   }
   const fields = flattenMapping(deep);
   assert.ok(fields.length <= 8, `${fields.length} fields from a 40-deep mapping`);
+});
+
+test("a failed read keeps the schema the last good read learned, marked stale", () => {
+  // A run with no .env wrote an all-errors catalog over a complete one, and the index
+  // silently lost 5,312 column attributions. Stale schema is worth far more than none; it is
+  // deleting it quietly that makes a wrong answer.
+  const prior: Catalog = {
+    version: 1, readAt: "2026-12-21T20:53:00.000Z",
+    stores: {
+      pg: { engine: "postgres", env: "dev", tables: [{ schema: "public", table: "orders", columns: ["id"] }] },
+      ch: { engine: "clickhouse", env: "dev", tables: [{ schema: "dwh", table: "trips", columns: ["id"] }] },
+    },
+  };
+  const fresh: Catalog = {
+    version: 1, readAt: "2026-12-25T04:38:00.000Z",
+    stores: {
+      pg: { engine: "postgres", env: "dev", tables: [], error: "PG_DEV_URL is not set in .env" },
+      ch: { engine: "clickhouse", env: "dev", tables: [{ schema: "dwh", table: "trips", columns: ["id", "km"] }] },
+    },
+  };
+  const merged = keepPriorTables(fresh, prior);
+  assert.deepEqual(merged.stores["pg"]?.tables.map((t) => t.table), ["orders"]);
+  assert.equal(merged.stores["pg"]?.staleSince, "2026-12-21T20:53:00.000Z");
+  assert.equal(merged.stores["pg"]?.error, "PG_DEV_URL is not set in .env",
+    "the failure is still reported — the tables are old, not fresh");
+  // A store that DID read keeps its new tables and is not marked stale.
+  assert.deepEqual(merged.stores["ch"]?.tables[0]?.columns, ["id", "km"]);
+  assert.equal(merged.stores["ch"]?.staleSince, undefined);
 });

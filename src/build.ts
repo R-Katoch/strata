@@ -404,7 +404,7 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
       resolved: r.resolved, ambiguous: r.ambiguous, external: r.external,
       crossRepo: r.crossRepo, unknownReceiver: r.unknownReceiver,
     };
-    resolveOrm(ix, ormModels, ormSites);
+    resolveOrm(ix, ormModels, ormSites, catalogTables(loadCatalog(cfg)));
     // After the ORM facts exist, so they are attributed to their function like any other.
     linkUsages(ix, nodes, topics);
     // The deployment finishes the sentence the code started: a topic the code names only as
@@ -536,11 +536,44 @@ export function enclosing(nodes: SymbolNode[]): (repo: string, ref: string, path
  * declared a table becomes a GAP rather than a fact — Sequelize would infer the name from
  * the class, and an inferred table is a fact about a table that may not exist.
  */
+/**
+ * The table a Sequelize model maps to when it never says.
+ *
+ * `sequelize.define("RiderShift")` with no `tableName` means `rider_shifts` — snake_cased and
+ * pluralised. That is a documented rule, not a convention to guess at, but the rule alone is
+ * not evidence the table EXISTS. So the candidate is CONFIRMED against the catalog and
+ * accepted only on an exact match; with no catalog, or no match, the gap stands.
+ */
+/** Every table name the catalog knows, lower-cased, across every store. */
+function catalogTables(cat: Catalog | null): Set<string> {
+  const out = new Set<string>();
+  for (const st of Object.values(cat?.stores ?? {})) {
+    for (const t of st.tables) out.add(t.table.toLowerCase());
+  }
+  return out;
+}
+
+export function impliedTables(model: string): string[] {
+  const snake = model
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase();
+  const plural = /(s|x|z|ch|sh)$/.test(snake) ? `${snake}es`
+    : /[^aeiou]y$/.test(snake) ? `${snake.slice(0, -1)}ies`
+    : `${snake}s`;
+  return [...new Set([plural, snake, model.toLowerCase()])];
+}
+
 function resolveOrm(
   ix: Index,
   models: Map<string, ModelDecl[]>,
   sites: Map<string, Array<OrmSite & { path: string }>>,
+  /** Every table name the catalog knows, used to CONFIRM an implied name — never to invent one. */
+  known: Set<string> = new Set(),
 ): void {
+  /** repo|ref|model for every table name the catalog confirmed, so the gap can be dropped. */
+  const confirmed = new Set<string>();
+
   for (const [key, list] of sites) {
     const [repo = "", ref = ""] = key.split("|");
     const byName = new Map<string, string>();
@@ -550,6 +583,21 @@ function resolveOrm(
       // Two models of one name mapping to different tables is not something to pick between.
       if (seen && seen !== m.table) clashes.add(m.name);
       byName.set(m.name, m.table);
+    }
+
+    // Models that never declared a table. The convention names a candidate; the catalog says
+    // whether that candidate is real. Only an exact, single match is accepted.
+    if (known.size) {
+      for (const g of ix.gaps) {
+        if (g.repo !== repo || g.ref !== ref) continue;
+        const m = /^sequelize\.define\("([^"]+)"\) declares no tableName/.exec(g.why);
+        if (!m || byName.has(m[1]!)) continue;
+        const hits = impliedTables(m[1]!).filter((t) => known.has(t));
+        if (hits.length === 1) {
+          byName.set(m[1]!, hits[0]!);
+          confirmed.add(`${repo}|${ref}|${m[1]!}`);
+        }
+      }
     }
 
     for (const site of list) {
@@ -587,6 +635,15 @@ function resolveOrm(
         ix.usages.push({ repo, ref, table, column: "", kind: site.tableLevel, evidence });
       }
     }
+  }
+
+  // A model whose table the catalog confirmed is no longer a gap. The gap said the table was
+  // "not guessed from the model name", and it still was not — it was looked up.
+  if (confirmed.size) {
+    ix.gaps = ix.gaps.filter((g) => {
+      const m = /^sequelize\.define\("([^"]+)"\) declares no tableName/.exec(g.why);
+      return !m || !confirmed.has(`${g.repo}|${g.ref}|${m[1]!}`);
+    });
   }
 }
 
