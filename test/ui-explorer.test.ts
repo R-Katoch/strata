@@ -69,7 +69,8 @@ function stubDom(html: string): { ids: Map<string, any>; run: () => Promise<void
       tag, children: [] as any[], attrs: {} as Record<string, string>,
       style: {}, _text: "", className: "",
       // A real <input> has an empty string here, never undefined.
-      value: "", placeholder: "", type: "",
+      value: "", placeholder: "", type: "", hidden: false, tabIndex: 0,
+      select: () => {},
       classList: { add: () => {}, remove: () => {}, contains: () => false },
       // The canvas measures itself to map a pointer to graph coordinates.
       getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 500 }),
@@ -115,7 +116,11 @@ function stubDom(html: string): { ids: Map<string, any>; run: () => Promise<void
     createTextNode: (t: string) => ({ tag: "#text", children: [], textContent: String(t), find: () => [] }),
   };
   for (const id of ["stats", "map", "shared", "lineage", "gaps", "repos", "fresh", "q", "exp",
-                    "hits", "expMain", "gq", "canvas", "bar", "hint", "sharedCap", "tabs"]) {
+                    "hits", "expMain", "gq", "canvas", "bar", "hint", "sharedCap", "tabs",
+                    // The answer-first chrome. A missing id makes getElementById return null
+                    // and the whole script throw at boot, which looks like twelve unrelated
+                    // failures rather than one.
+                    "ask", "answer", "egs", "more", "legend"]) {
     ids.set(id, make("div"));
   }
   const grab = (id: string): string => {
@@ -128,6 +133,11 @@ function stubDom(html: string): { ids: Map<string, any>; run: () => Promise<void
   (globalThis as any).requestAnimationFrame = (cb: () => void) => setTimeout(cb, 1);
   (globalThis as any).cancelAnimationFrame = (id: any) => clearTimeout(id);
   (globalThis as any).matchMedia = () => ({ matches: false });
+  (globalThis as any).window = { scrollTo: () => {} };
+  // Node defines `navigator` as a getter-only global, so it is patched rather than replaced.
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true, value: { clipboard: { writeText: async () => {} } },
+  });
   const script = /<script>([\s\S]*)<\/script>/.exec(html)?.[1] ?? "";
   return {
     ids,
@@ -152,6 +162,7 @@ async function openPage(ix: Index, g: SymbolGraph) {
     await settle();
     return dom.ids.get("hits")!.find((x: any) => x.tag === "button");
   };
+  /** Search for something and open its ANSWER, which is what a click does now. */
   const pick = async (term: string, kind?: string) => {
     const rows = await hitsFor(term);
     const b = rows.find((x: any) => x.textContent.includes(term) && (!kind || x.textContent.startsWith(kind)));
@@ -159,6 +170,19 @@ async function openPage(ix: Index, g: SymbolGraph) {
     b.onclick();
     await settle();
     return b;
+  };
+  /** Open the diagram for whatever answer is on screen. */
+  const diagram = async () => {
+    const b = dom.ids.get("answer")!
+      .find((x: any) => x.tag === "button" && x.textContent.includes("diagram"))[0];
+    assert.ok(b, "the answer has no way into the diagram");
+    b.onclick();
+    await settle();
+  };
+  /** Search, open the answer, then open its diagram — the old `pick` in one step. */
+  const draw = async (term: string, kind?: string) => {
+    await pick(term, kind);
+    await diagram();
   };
   const press = async (label: string) => {
     const b = dom.ids.get("bar")!.find((x: any) => x.tag === "button" && x.textContent.includes(label))[0];
@@ -170,7 +194,8 @@ async function openPage(ix: Index, g: SymbolGraph) {
     const c = dom.ids.get("canvas")!;
     return { nodes: c.find((x: any) => x.tag === "circle").length, edges: c.find((x: any) => x.tag === "path").length };
   };
-  return { dom, q, pick, press, canvas, hitsFor, settle,
+  return { dom, q, pick, press, canvas, hitsFor, settle, diagram, draw,
+           answer: () => dom.ids.get("answer")!,
            detail: () => dom.ids.get("expMain")!, note: () => dom.ids.get("bar")!.textContent };
 }
 
@@ -251,7 +276,7 @@ test("show-all belongs to the node it was pressed on", async () => {
   // Keyed by edge kind alone and reset only by Clear, it followed the reader to every node
   // afterwards and silently expanded groups nobody asked to see.
   const { ix, g } = fixture();
-  const { pick, detail } = await openPage(ix, g);
+  const { draw: pick, detail } = await openPage(ix, g);
   await pick("orders.status");
   const rows = () => detail().find((x: any) => x.tag === "button" && x.className === "rel").length;
 
@@ -292,7 +317,7 @@ test("the canvas is reachable from a keyboard", async () => {
 
 test("a half-started path does not survive clearing the canvas", async () => {
   const { ix, g } = fixture();
-  const { pick, press, note } = await openPage(ix, g);
+  const { draw: pick, press, note } = await openPage(ix, g);
   await pick("orders.status");
   await press("Path from here");
   assert.match(note(), /Path start/);
@@ -376,27 +401,35 @@ test("the graph opens on named regions rather than an empty canvas", async () =>
   assert.ok(drawn > 1, `clicking a region drew ${drawn} node(s)`);
 });
 
-test("the shipped page script boots and offers its questions", async () => {
-  const { dom, canvas } = await openPage(...Object.values(fixture()) as [Index, SymbolGraph]);
-  assert.ok(dom.ids.get("hits")!.children.length > 0, "the search panel rendered nothing");
-  const bar = dom.ids.get("bar")!.textContent;
-  for (const q of ["What breaks?", "Who calls this?", "What data?", "Path"]) {
-    assert.ok(bar.includes(q), `the toolbar is missing: ${q}`);
-  }
-  // It opens on the MAP: the services and what joins them. An explorer that opens on an
-  // empty canvas asks the reader to already know the name of what they are looking for.
-  assert.ok(canvas().nodes >= 2, `the map drew ${canvas().nodes} node(s) on open`);
-  assert.ok(/services/.test(dom.ids.get("hint")!.textContent),
-    `the canvas does not say what it is showing: ${dom.ids.get("hint")!.textContent}`);
-  const shell = dom.ids.get("exp")!.textContent;
-  assert.ok(!/could not/.test(shell), `the explorer reported a failure: ${shell}`);
+test("the page opens on a question, with real things to try", async () => {
+  // It used to open on a settled cloud of every service at once, beside a node list nobody
+  // could reach the bottom of, and a toolbar whose every button was disabled because it
+  // acted on a selection that view could not make. "What do I do with it" had no answer.
+  const { dom } = await openPage(...Object.values(fixture()) as [Index, SymbolGraph]);
+  assert.equal(dom.ids.get("ask")!.hidden, false, "the question is not on screen");
+  assert.equal(dom.ids.get("answer")!.hidden, true, "an answer is showing before anything was asked");
+  assert.equal(dom.ids.get("exp")!.hidden, true, "the diagram is showing before it was asked for");
+
+  // The examples come from THIS estate, so they are things the reader recognises.
+  const egs = dom.ids.get("egs")!.find((x: any) => x.tag === "button");
+  assert.ok(egs.length >= 2, `only ${egs.length} example(s) offered`);
+  assert.ok(egs.some((b: any) => b.textContent === "orders"),
+    `the examples are not from this estate: ${egs.map((b: any) => b.textContent).join(", ")}`);
+});
+
+test("an example opens an answer, with no button to press first", async () => {
+  const { dom, settle, answer } = await openPage(...Object.values(fixture()) as [Index, SymbolGraph]);
+  dom.ids.get("egs")!.find((x: any) => x.tag === "button")[0].onclick();
+  await settle();
+  assert.equal(answer().hidden, false);
+  assert.match(answer().textContent, /Change this and/);
 });
 
 test("picking a result builds a graph rather than showing one node", async () => {
   // The old view drew one centre and its neighbours and replaced itself on every click, so a
   // chain could never be seen. The first pick seeds the canvas AND expands it.
   const { ix, g } = fixture();
-  const { pick, canvas } = await openPage(ix, g);
+  const { draw: pick, canvas } = await openPage(ix, g);
   await pick("orders.status");
   const after = canvas();
   assert.ok(after.nodes > 1, `only ${after.nodes} node(s) on the canvas`);
@@ -405,7 +438,7 @@ test("picking a result builds a graph rather than showing one node", async () =>
 
 test("expanding adds hops without throwing away what is there", async () => {
   const { ix, g } = fixture();
-  const { pick, press, canvas } = await openPage(ix, g);
+  const { draw: pick, press, canvas } = await openPage(ix, g);
   await pick("orders.status");
   const before = canvas().nodes;
   await press("Expand all");
@@ -415,13 +448,14 @@ test("expanding adds hops without throwing away what is there", async () => {
 
 test("a read and a write stay different relationships, with their evidence", async () => {
   const { ix, g } = fixture();
-  const { pick, detail } = await openPage(ix, g);
+  const { pick, answer } = await openPage(ix, g);
   await pick("orders.status");
-  const text = detail().textContent;
-  assert.ok(text.includes("is read by"), "no reader group");
-  assert.ok(text.includes("is written by"), "no writer group");
-  assert.ok(text.includes("getOrders") && text.includes("markShipped"));
-  // Evidence travels with the edge, so any claim on the page can be checked.
+  const text = answer().textContent;
+  assert.ok(text.includes("getOrders") && text.includes("markShipped"),
+    "the answer names neither the reader nor the writer");
+  // The relationship is named on the row, and the evidence travels with it, so any claim on
+  // the page can be checked against the file it came from.
+  assert.ok(/reads|writes|filters|projects/i.test(text), `no relationship named: ${text}`);
   assert.ok(text.includes("h.ts:10"), "a relationship arrived without its file and line");
 });
 
@@ -433,9 +467,9 @@ test("a schema-qualified table keeps its columns", async () => {
     repo: "worker", ref: "main", table: "warehouse.trips", column: "fare", kind: "WRITES",
     symbol: "worker:j.ts:markShipped", evidence: { repo: "worker", path: "j.ts", line: 7, text: "" },
   });
-  const { pick, detail } = await openPage(ix, g);
+  const { pick, answer } = await openPage(ix, g);
   await pick("warehouse.trips", "table");
-  assert.ok(detail().textContent.includes("warehouse.trips.fare"),
+  assert.ok(answer().textContent.includes("warehouse.trips.fare"),
     "the table lost its column to a first-dot split");
 });
 
@@ -447,25 +481,25 @@ test("a class lists its own methods", async () => {
     { id: "api:h.ts:Helper", repo: "api", ref: "main", path: "h.ts", name: "Helper", kind: "class", line: 30, endLine: 60, exported: true },
     { id: "api:h.ts:Helper.load", repo: "api", ref: "main", path: "h.ts", name: "Helper.load", kind: "method", line: 32, endLine: 40, exported: true },
   );
-  const { pick, detail } = await openPage(ix, g);
+  const { pick, answer } = await openPage(ix, g);
   await pick("Helper", "class");
-  assert.ok(detail().textContent.includes("Helper.load"), "the class lists none of its methods");
+  assert.ok(answer().textContent.includes("Helper.load"), "the class lists none of its methods");
 });
 
-test("what-breaks names the services that would feel a change", async () => {
+test("the answer names the services a change would reach, without being asked", async () => {
+  // This used to be a toolbar button — one that could never be pressed, because it acted on
+  // a selection the opening view had no way to make. It is the first thing on the answer now.
   const { ix, g } = fixture();
-  const { pick, press, note, canvas } = await openPage(ix, g);
+  const { pick, answer } = await openPage(ix, g);
   await pick("orders.status");
-  const before = canvas().nodes;
-  await press("What breaks?");
-  assert.match(note(), /would be felt in \d+ service\(s\)/);
-  assert.ok(note().includes("api") && note().includes("worker"), note());
-  assert.ok(canvas().nodes >= before);
+  const text = answer().textContent;
+  assert.match(text, /Change this and \d+ services? would feel it/);
+  assert.ok(text.includes("api") && text.includes("worker"), text);
 });
 
 test("a path across services is found and reads as a sentence", async () => {
   const { ix, g } = fixture();
-  const { pick, press, note } = await openPage(ix, g);
+  const { draw: pick, press, note } = await openPage(ix, g);
   await pick("GET /orders", "endpoint");
   await press("Path from here");
   assert.match(note(), /Path start/);
@@ -480,7 +514,7 @@ test("the page answers a path question the same way the command line does", asyn
   // service relates to a function it contains gave NO CONNECTION in the page and a one-hop
   // answer on the command line - two answers to one question.
   const { ix, g } = fixture();
-  const { pick, press, note } = await openPage(ix, g);
+  const { draw: pick, press, note } = await openPage(ix, g);
   await pick("api", "service");
   await press("Path from here");
   await pick("getOrders");
@@ -549,4 +583,39 @@ test("the map carries an environment lens, and says what it cannot place", () =>
   // `orders` is attributed; `legacy-thing` has no indexed repo and is counted, not guessed.
   assert.equal(raw.mp.ev[0].sv.length, 1);
   assert.equal(raw.mp.ev[0].u, 1);
+});
+
+test("the answer carries no row a reader has to deduplicate or decode", async () => {
+  // Three kinds of noise, all of which were on the page: the same relationship listed twice
+  // because it was read from two statements on one line; the word "contains" repeated on
+  // every row of a section already called "What it contains"; and nine rows all reading the
+  // same service name when the nine FILES were the information.
+  const { ix, g } = fixture();
+  ix.usages.push({
+    repo: "api", ref: "main", table: "orders", column: "status", kind: "FILTERS",
+    symbol: "api:h.ts:getOrders",
+    evidence: { repo: "api", path: "h.ts", line: 10, text: "where status = 1" },
+  });
+  const { pick, answer } = await openPage(ix, g);
+  await pick("orders", "table");
+
+  const rows = answer().find((x: any) => x.className === "a-row");
+  const text = rows.map((r: any) => r.children.map((c: any) => c.textContent).join("|"));
+  assert.equal(new Set(text).size, text.length, `a row is listed twice:\n${text.join("\n")}`);
+
+  // A column of the table is named, and not tagged with the word the section already uses.
+  const col = rows.find((r: any) => r.textContent.includes("orders.status"));
+  assert.ok(col, "the table does not list its columns");
+  assert.ok(!/contains/.test(col.textContent), `a containment row repeats its own heading: ${col.textContent}`);
+});
+
+test("a diagram is offered, never forced", async () => {
+  // The old page WAS the diagram, and a reader who wanted a list had nowhere to stand.
+  const { ix, g } = fixture();
+  const { pick, dom, diagram, canvas } = await openPage(ix, g);
+  await pick("orders.status");
+  assert.equal(dom.ids.get("exp")!.hidden, true, "the diagram opened without being asked for");
+  await diagram();
+  assert.equal(dom.ids.get("exp")!.hidden, false);
+  assert.ok(canvas().nodes > 1, `the diagram drew ${canvas().nodes} node(s)`);
 });

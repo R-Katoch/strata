@@ -228,6 +228,58 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 .chain{padding:12px 18px;border-bottom:1px solid var(--line);font-size:12.5px}
 .chain ol{margin:6px 0 0;padding-left:20px}
 .chain li{margin-bottom:3px}
+
+/* ── the question, and its answer ──────────────────────────────────────────────────
+   The page opens on ONE thing to do. Everything that used to be on screen at once —
+   six panels, a twelve-button toolbar, a node list nobody could reach the bottom of —
+   is either part of an answer now or folded away under "More about this estate". */
+.ask{max-width:760px;margin:40px auto 0;text-align:center}
+.askq{font-size:20px;font-weight:600;margin:0 0 16px;letter-spacing:-.01em}
+.askbox{width:100%;font-size:17px;padding:14px 18px;border-radius:12px;
+  border:1px solid var(--line);background:var(--panel);color:var(--ink);
+  box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.askbox:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.egs{margin:12px 0 0;display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+.eg{font:inherit;font-size:12.5px;padding:5px 11px;border-radius:999px;cursor:pointer;
+  border:1px solid var(--line);background:var(--panel);color:var(--muted)}
+.eg:hover{color:var(--ink);border-color:var(--accent)}
+.ask .hits{max-height:none;margin-top:14px;text-align:left;border:0}
+.ask .hits:empty{margin:0}
+
+.answer{margin:28px 0 0}
+.a-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;
+  padding-bottom:10px;border-bottom:1px solid var(--line)}
+.a-name{font-size:22px;font-weight:650;letter-spacing:-.015em;word-break:break-all}
+.a-kind{font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);
+  border:1px solid var(--line);border-radius:999px;padding:2px 9px}
+.a-where{font-size:12.5px;color:var(--muted);margin-left:auto}
+.a-lede{font-size:15px;margin:16px 0 0;line-height:1.55}
+.a-lede b{font-weight:650}
+.a-sec{margin:26px 0 0}
+.a-sec h3{font-size:13px;font-weight:650;text-transform:uppercase;letter-spacing:.06em;
+  color:var(--muted);margin:0 0 10px}
+.a-rows{border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.a-row{display:flex;gap:12px;align-items:baseline;padding:9px 13px;font-size:13px;
+  border-bottom:1px solid var(--line);cursor:pointer;background:var(--panel)}
+.a-row:last-child{border-bottom:0}
+.a-row:hover{background:var(--accent-soft)}
+.a-row .nm{font-weight:550;flex:1;min-width:0;overflow-wrap:anywhere}
+.a-row .tag{font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;
+  padding:1px 7px;border-radius:999px;border:1px solid var(--line);color:var(--muted);
+  white-space:nowrap}
+.a-row .tag.hard{color:var(--w);border-color:var(--w)}
+.a-row .sub{color:var(--muted);font-size:12px;white-space:nowrap}
+.a-more{font-size:12.5px;color:var(--muted);padding:8px 13px;background:var(--panel)}
+.a-act{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0 0}
+.a-act button{font:inherit;font-size:13px;padding:7px 14px;border-radius:9px;cursor:pointer;
+  border:1px solid var(--line);background:var(--panel);color:var(--ink)}
+.a-act button:hover{border-color:var(--accent);color:var(--accent)}
+.a-back{font:inherit;font-size:13px;background:none;border:0;color:var(--muted);
+  cursor:pointer;padding:0;margin:0 0 14px}
+.a-back:hover{color:var(--accent)}
+.more{margin:56px 0 0;border-top:1px solid var(--line);padding-top:10px}
+.more>summary{cursor:pointer;font-size:13px;color:var(--muted);padding:6px 0}
+.more>summary:hover{color:var(--ink)}
 @media (max-width:900px){ .exp{grid-template-columns:1fr} .exp-side{border-right:0;
   border-bottom:1px solid var(--line);max-height:280px} .exp-body{grid-template-columns:1fr}
   .exp-canvas{border-right:0;border-bottom:1px solid var(--line)} }
@@ -241,29 +293,31 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
     <div class="stats" id="stats"></div>
   </header>
 
-<h2>Explore the graph</h2>
-  <p class="note">Every function, class, table column, route and topic in the estate is a node;
-  every call, read, write and request between them is an edge. Search for anything, then walk
-  outwards — each step carries the file and line it was read from.</p>
-  <div class="exp" id="exp">
-    <div class="exp-side">
-      <div class="tabs" id="tabs"></div>
-      <div class="pad">
-        <input type="search" id="gq" placeholder="Search the graph…" aria-label="Search the graph"
-          autocomplete="off" spellcheck="false">
-      </div>
-      <div class="hits" id="hits"></div>
-    </div>
+<div class="ask" id="ask">
+    <h2 class="askq">What do you want to know about?</h2>
+    <input type="search" id="gq" class="askbox" autocomplete="off" spellcheck="false"
+      placeholder="a table, a column, a service, a function, a route…"
+      aria-label="Search the estate">
+    <div class="egs" id="egs"></div>
+    <div class="hits" id="hits"></div>
+  </div>
+
+  <div class="answer" id="answer" hidden></div>
+
+  <div class="exp" id="exp" hidden>
     <div class="exp-main">
       <div class="exp-bar" id="bar"></div>
       <div class="canvas-wrap">
-        <svg id="canvas" role="img" aria-label="Graph of the selected nodes and what connects them"></svg>
+        <svg id="canvas" role="img" aria-label="Diagram of the selected thing and what connects to it"></svg>
         <div class="canvas-hint" id="hint"></div>
         <div class="canvas-legend" id="legend"></div>
       </div>
       <div class="exp-detail" id="expMain"></div>
     </div>
   </div>
+
+  <details class="more" id="more">
+    <summary>More about this estate</summary>
 
   <h2>How the services connect</h2>
   <p class="note">An HTTP call or a queue message between two services. Each edge was recovered
@@ -300,6 +354,7 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 
   <h2>Repositories and branches</h2>
   <div class="scroll scrollx"><table id="repos"><thead><tr><th>Repository</th><th>Branches</th><th style="text-align:right">Files</th><th style="text-align:right">Facts</th></tr></thead><tbody></tbody></table></div>
+  </details>
 
   <footer>
     <span>Generated by strata. Every fact carries its repository, branch, file and line —
@@ -1871,13 +1926,16 @@ function boot(P) {
     // can have a dozen environments and a dozen chips is a wall, not a control.
     if (mode === "map" && ENVS.length) {
       bar.appendChild(el("span", "sep"));
-      bar.appendChild(el("span", "lbl", "Running in"));
+      // Named for what it DOES, not for what it is. "Running in" was a label only someone
+      // who had read the deployment layer could decode; a control that needs explaining is
+      // the wrong control.
+      bar.appendChild(el("span", "lbl", "Dim what is not deployed to"));
       const sel = el("select", "envsel");
-      sel.title = "Dim the services an environment does not run, as that branch of the "
-        + "deployment repository describes it";
+      sel.title = "Pick an environment and the services it does not run are dimmed, as that "
+        + "branch of the deployment repository describes it. Nothing is hidden.";
       const anywhere = document.createElement("option");
       anywhere.value = "";
-      anywhere.textContent = "anywhere";
+      anywhere.textContent = "show everything";
       sel.appendChild(anywhere);
       // Several branches of a deploy repo each describe every environment, and they drift.
       // The branch is part of the label whenever more than one describes the same one.
@@ -1958,14 +2016,223 @@ function boot(P) {
     }
   }
 
+  // ── the answer ────────────────────────────────────────────────────────────────────
+  //
+  // One thing, explained. Everything a reader would have had to press a button for is
+  // computed when the page opens it, because a button that needs explaining is the wrong
+  // control and a disabled one is worse — every "Ask" button on the old toolbar acted on a
+  // selection the opening view could not make, so none of them ever did anything.
+  const askEl = document.getElementById("ask");
+  const answerEl = document.getElementById("answer");
+  const expEl = document.getElementById("exp");
+
+  /** What a change to this would reach, as services rather than as nodes. */
+  function reach(i) {
+    const seen = new Set([i]);
+    let frontier = [i];
+    const svc = new Map();
+    let nodes = 0;
+    // A table's dependents hang off its COLUMNS, and a class's off its methods — the
+    // container itself has only containment edges. Refusing to descend reported that nothing
+    // depends on the orders table, which is the opposite of true. The descent happens once,
+    // from the subject, and a containment edge is never counted as a dependency.
+    const container = kindOf(i) === "table" || kindOf(i) === "class";
+    for (let hop = 0; hop < 2; hop++) {
+      const next = [];
+      for (const cur of frontier) {
+        for (const e of links(cur)) {
+          if (e.kind === "contains") {
+            if (!container || cur !== i || seen.has(e.j)) continue;
+            seen.add(e.j);
+            next.push(e.j);
+            continue;
+          }
+          const r = repoOf(e.j);
+          if (r) {
+            const cur2 = svc.get(r) || { n: 0, kinds: new Set() };
+            cur2.n++;
+            cur2.kinds.add(e.kind);
+            svc.set(r, cur2);
+          }
+          if (seen.has(e.j)) continue;
+          seen.add(e.j); next.push(e.j); nodes++;
+        }
+      }
+      frontier = next;
+    }
+    return { svc: svc, nodes: nodes };
+  }
+
+  /** The strongest relationship in a set, which is the one that decides how loudly it breaks. */
+  const RANK = ["writes", "defines", "filters", "joins", "projects", "star", "calls", "serves"];
+  function strongest(kinds) {
+    for (const k of RANK) for (const got of kinds) if (got.toLowerCase().indexOf(k) >= 0) return got;
+    return [...kinds][0] || "";
+  }
+
+  function row(label, tag, sub, onClick, hard) {
+    const r = el("div", "a-row");
+    r.appendChild(el("span", "nm", label));
+    if (tag) {
+      const t = el("span", "tag" + (hard ? " hard" : ""), tag);
+      r.appendChild(t);
+    }
+    if (sub) r.appendChild(el("span", "sub", sub));
+    if (onClick) { r.onclick = onClick; r.tabIndex = 0;
+      r.onkeydown = function (ev) { if (ev.key === "Enter") onClick(); }; }
+    else r.style.cursor = "default";
+    return r;
+  }
+
+  function section(title, rows, moreText) {
+    if (!rows.length) return null;
+    const s = el("div", "a-sec");
+    s.appendChild(el("h3", null, title));
+    const box = el("div", "a-rows");
+    for (const r of rows) box.appendChild(r);
+    if (moreText) box.appendChild(el("div", "a-more", moreText));
+    s.appendChild(box);
+    return s;
+  }
+
+  function openAnswer(i) {
+    selected = i;
+    askEl.hidden = true;
+    expEl.hidden = true;
+    answerEl.hidden = false;
+    answerEl.innerHTML = "";
+
+    const back = el("button", "a-back", "←  ask something else");
+    back.type = "button";
+    back.onclick = showAsk;
+    answerEl.appendChild(back);
+
+    const head = el("div", "a-head");
+    head.appendChild(el("span", "a-name", P.L[i]));
+    head.appendChild(el("span", "a-kind", kindOf(i)));
+    const w = where(i);
+    if (w) head.appendChild(el("span", "a-where", w + (refOf(i) ? "  ·  " + refOf(i) : "")));
+    answerEl.appendChild(head);
+
+    // The headline: what happens if you change it. Said in a sentence, before any list.
+    const r = reach(i);
+    const svcRows = [...r.svc.entries()]
+      .sort(function (a, b) { return b[1].n - a[1].n; })
+      .map(function (e) {
+        const k = strongest(e[1].kinds);
+        const hard = /write|define/i.test(k);
+        const j = svcOf.get(e[0]);
+        return row(e[0], k, e[1].n + " place" + (e[1].n === 1 ? "" : "s"),
+          j === undefined ? null : function () { openAnswer(j); }, hard);
+      });
+
+    const lede = el("p", "a-lede");
+    if (svcRows.length) {
+      lede.appendChild(document.createTextNode("Change this and "));
+      const b = el("b", null, svcRows.length + " service" + (svcRows.length === 1 ? "" : "s"));
+      lede.appendChild(b);
+      lede.appendChild(document.createTextNode(
+        " would feel it, through " + r.nodes.toLocaleString()
+        + " thing" + (r.nodes === 1 ? "" : "s") + " within two steps."));
+    } else {
+      lede.appendChild(document.createTextNode(
+        "Nothing indexed depends on this. That is not the same as nothing using it — it may "
+        + "live in a repository or a branch this index does not cover."));
+    }
+    answerEl.appendChild(lede);
+
+    const secs = [];
+    secs.push(section("Who would feel it", svcRows));
+
+    // What it holds, what holds it, and who uses it — one list each, named in plain words
+    // rather than by edge kind.
+    const ins = [], outs = [], parts = [];
+    // The same relationship read twice from the same line is one relationship. Two identical
+    // rows in a list is the reader doing the deduplication, which is this page's job.
+    const already = new Set();
+    for (const e of links(i)) {
+      const dedupe = e.j + "|" + e.kind + "|" + (e.where || "");
+      if (already.has(dedupe)) continue;
+      already.add(dedupe);
+      // The EDGE's evidence, not the target's location: the file and line where this
+      // relationship was read is the thing a reader checks the claim against, and the whole
+      // premise is that every fact on the page carries one.
+      // Containment needs no tag: the section it lands in is called "What it contains", and
+      // repeating the word on every row of it is noise, not information.
+      const isPart = e.kind === "contains";
+      // When the other end is a SERVICE, its name is already the headline — nine rows all
+      // reading "pidge_backend" say nothing, while the nine files they point at say
+      // everything. The place becomes the row, and the service drops to the subtitle.
+      const toService = kindOf(e.j) === "service" && !!e.where;
+      const label = toService ? e.where : P.L[e.j];
+      const sub = toService ? P.L[e.j] : (e.where || (isPart ? "" : where(e.j)) || "");
+      const target = row(label, isPart ? "" : e.kind, sub,
+        (function (j) { return function () { openAnswer(j); }; })(e.j),
+        /write|define/i.test(e.kind));
+      if (e.kind === "contains") { (e.dir === "out" ? parts : ins).push(target); }
+      else if (e.dir === "out") outs.push(target);
+      else ins.push(target);
+    }
+    const CAP = 12;
+    const cut = function (list, what) {
+      return list.length > CAP
+        ? list.length - CAP + " more " + what + " — search for one by name"
+        : "";
+    };
+    secs.push(section("It uses", outs.slice(0, CAP), cut(outs, "")));
+    secs.push(section("Used by", ins.slice(0, CAP), cut(ins, "")));
+    secs.push(section("What it contains", parts.slice(0, CAP), cut(parts, "")));
+    for (const s of secs) if (s) answerEl.appendChild(s);
+
+    const acts = el("div", "a-act");
+    const diagram = el("button", null, "See it as a diagram");
+    diagram.type = "button";
+    diagram.onclick = function () {
+      answerEl.hidden = true;
+      expEl.hidden = false;
+      clear();
+      add(i);
+      expand(i, 10);
+      selected = i;
+      settle();
+      drawDetail();
+      drawBar();
+      say("Double-click a node to pull in its neighbours. Clear goes back to the map.");
+    };
+    acts.appendChild(diagram);
+    const copy = el("button", null, "Copy the command line for this");
+    copy.type = "button";
+    copy.onclick = function () {
+      const k = kindOf(i);
+      const cmd = k === "table" || k === "column" ? "strata affects " + P.L[i]
+        : k === "service" ? "strata endpoints --repo " + P.L[i]
+        : "strata callers " + P.L[i];
+      navigator.clipboard.writeText(cmd).then(function () {
+        copy.textContent = "copied: " + cmd;
+      }, function () { copy.textContent = cmd; });
+    };
+    acts.appendChild(copy);
+    answerEl.appendChild(acts);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function showAsk() {
+    answerEl.hidden = true;
+    expEl.hidden = true;
+    askEl.hidden = false;
+    q.focus();
+    q.select();
+  }
+
   function drawHits(res) {
     const rows = res.rows;
     hits.innerHTML = "";
     if (!rows.length) {
-      hits.appendChild(el("p", "empty", q.value.trim()
-        ? "Nothing matches that name on the branches indexed."
-        : "Search for a function, a table column, a route or a service, then build the graph "
-          + "outwards from it."));
+      if (q.value.trim()) {
+        hits.appendChild(el("p", "empty",
+          "Nothing matches that on the branches indexed. Try part of the name — a column "
+          + "without its table, or a service without its prefix."));
+      }
       return;
     }
     for (const row of rows) {
@@ -1976,20 +2243,12 @@ function boot(P) {
       nm.appendChild(kindPill(row.i));
       nm.appendChild(document.createTextNode(P.L[row.i]));
       b.appendChild(nm);
+      // The pill already says what kind it is; repeating it as the subtitle was the same
+      // word twice on every row.
       const extra = row.refs.length > 1 ? "  -  " + row.refs.length + " branches" : "";
-      b.appendChild(el("span", "sub", (where(row.i) || kindOf(row.i)) + extra));
-      b.onclick = function () {
-        // Adding keeps what is already there; starting over is one click away on Clear.
-        if (live.has(row.i)) { select(row.i); return; }
-        const first = live.size === 0;
-        add(row.i, selected === null ? undefined : selected);
-        selected = row.i;
-        if (first) expand(row.i, 10);
-        settle();
-        drawDetail(); drawHits(search(q.value));
-        say(first ? "Start here, then expand. Double-clicking a node pulls in its neighbours."
-                  : "Added " + P.L[row.i] + " to the canvas.");
-      };
+      const w2 = where(row.i);
+      if (w2 || extra) b.appendChild(el("span", "sub", w2 + extra));
+      b.onclick = (function (j) { return function () { openAnswer(j); }; })(row.i);
       hits.appendChild(b);
     }
     if (res.total > rows.length) {
@@ -2213,6 +2472,39 @@ function boot(P) {
     timer = setTimeout(function () { tab = "search"; drawTabs(); drawHits(search(q.value)); }, 90);
   };
 
+  // ── what the page opens on ────────────────────────────────────────────────────────
+  //
+  // A question, and a handful of real things to try. The old opening — a settled
+  // force-directed cloud of twenty-nine services with a node list beside it — showed
+  // everything and therefore nothing, and left no answer to "what do I do with this".
+  //
+  // The examples are taken from THIS estate, biggest first, so they are things the reader
+  // recognises rather than placeholders.
+  const egs = document.getElementById("egs");
+  function examples() {
+    const pick = function (kind, howMany) {
+      const out = [];
+      for (let i = 0; i < n && out.length < howMany; i++) {
+        if (kindOf(i) === kind) out.push(i);
+      }
+      return out.sort(function (a, b) { return degree(b) - degree(a); }).slice(0, howMany);
+    };
+    const best = function (kind, howMany) {
+      const all = [];
+      for (let i = 0; i < n; i++) if (kindOf(i) === kind) all.push(i);
+      all.sort(function (a, b) { return degree(b) - degree(a); });
+      return all.slice(0, howMany);
+    };
+    void pick;
+    return best("table", 3).concat(best("service", 2));
+  }
+  for (const i of examples()) {
+    const b = el("button", "eg", P.L[i]);
+    b.type = "button";
+    b.onclick = (function (j) { return function () { openAnswer(j); }; })(i);
+    egs.appendChild(b);
+  }
+
   if (mode === "map") {
     seedMap();
     view = { x: -1500, y: -1500, w: 3000, h: 3000 };
@@ -2226,6 +2518,8 @@ function boot(P) {
   drawTabs();
   drawList();
   if (mode === "map") drawMapDetail(null); else drawDetail();
+  // The diagram is built and ready; it is simply not what the page opens on.
+  showAsk();
 }
 
 </script>
