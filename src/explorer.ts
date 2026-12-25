@@ -1,5 +1,6 @@
 import { gzipSync } from "node:zlib";
 import type { Index } from "./index-model.js";
+import { servicesByEnvironment, appDirsOf } from "./query-deploy.js";
 import type { SymbolGraph } from "./graph.js";
 import { projectGraph, type GraphView, type NodeKind } from "./graph-view.js";
 import { findRegions, findFlows, type Region, type Flow } from "./regions.js";
@@ -91,6 +92,17 @@ interface Packed {
     tc: Array<[number, number, string, number]>;
     /** service -> topic: [serviceIndex, topic, "produces" | "consumes"]. */
     tp: Array<[number, string, string]>;
+    /**
+     * Environments, and which services each one actually runs.
+     *
+     * The map's other layers are the same in every environment; this is the one that is not.
+     * Dimming the services an environment does not run turns a diagram of what EXISTS into a
+     * diagram of what is RUNNING, which is the question people are usually asking.
+     *
+     * `u` counts the apps that could not be matched to an indexed repository, so a sparse
+     * environment reads as "the index does not cover these" rather than "nothing runs here".
+     */
+    ev: Array<{ n: string; ref: string; cluster?: string; sv: number[]; u: number }>;
   };
   /**
    * Unreferenced constants left out, per repository.
@@ -111,7 +123,10 @@ const KIND_RANK: Record<string, number> = {
  * Aggregated from the same facts everything else uses, so a service drawn here opens into
  * exactly the functions and columns the detailed graph would show.
  */
-function buildMap(ix: Index, g: SymbolGraph | null, slot: Map<string, number>): Packed["mp"] {
+function buildMap(
+  ix: Index, g: SymbolGraph | null, slot: Map<string, number>,
+  aliases: Record<string, string> = {},
+): Packed["mp"] {
   const repos = [...new Set(ix.refs.map((r) => r.repo))].sort();
   const svIndex = new Map(repos.map((r, i) => [r, i]));
 
@@ -186,7 +201,18 @@ function buildMap(ix: Index, g: SymbolGraph | null, slot: Map<string, number>): 
     tp.push([a, t.topic, t.role]);
   }
 
-  return { sv, ca, tb, tc, tp };
+  // Environments. Only services whose attribution is certain are listed; the rest are
+  // counted, so a thin environment is readably "not covered" rather than "not running".
+  const envs = servicesByEnvironment(ix, appDirsOf(g), aliases);
+  const unmatched = Number(/^(\d+) app/.exec(envs.blindSpots[0] ?? "")?.[1] ?? 0);
+  const ev = envs.result.map((e) => ({
+    n: e.environment, ref: e.ref,
+    ...(e.cluster ? { cluster: e.cluster } : {}),
+    sv: e.repos.map((r) => svIndex.get(r)).filter((i): i is number => i !== undefined).sort((a, b) => a - b),
+    u: unmatched,
+  }));
+
+  return { sv, ca, tb, tc, tp, ev };
 }
 
 /** The endpoint node id, which graph-view keys by repo as well as method and path. */
@@ -195,6 +221,7 @@ const nodeIdOf = (repo: string, method: string, path: string): string =>
 
 export function packExplorer(
   ix: Index, g: SymbolGraph | null, dispatch: DispatchEdge[] = [],
+  aliases: Record<string, string> = {},
 ): ExplorerPack {
   const v: GraphView = projectGraph(ix, g, dispatch);
 
@@ -236,7 +263,7 @@ export function packExplorer(
   const p: Packed = {
     kt, rt, ft, xt, et, wt, drop,
     L: [], K: [], R: [], F: [], N: [], X: [], E: [], W: [], rg: [], fl: [],
-    mp: { sv: [], ca: [], tb: [], tc: [], tp: [] },
+    mp: { sv: [], ca: [], tb: [], tc: [], tp: [], ev: [] },
   };
 
   for (const nid of keep) {
@@ -300,7 +327,7 @@ export function packExplorer(
   );
   p.rg = regions.map((r) => ({ l: r.label, r: r.repo, c: Math.round(r.cohesion * 100) / 100, m: r.members }));
   p.fl = flows.map((f) => ({ l: f.label, e: f.ends, s: f.steps }));
-  p.mp = buildMap(ix, g, slot);
+  p.mp = buildMap(ix, g, slot, aliases);
 
   const raw = JSON.stringify(p);
   const b64 = gzipSync(raw, { level: 9 }).toString("base64");

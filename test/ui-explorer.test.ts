@@ -512,3 +512,41 @@ test("the embedded browser script carries no template-literal hazard", () => {
     `these lines would break the template literal:\n  ${offenders.join("\n  ")}`);
   assert.ok(html.includes("<svg"), "the page rendered without a canvas");
 });
+
+test("the map carries an environment lens, and says what it cannot place", () => {
+  // Every other layer of the map is the same in every environment. This is the one that is
+  // not, and without the uncovered count a thin environment reads as "almost nothing runs
+  // here" when the truth is "this index does not cover what runs here".
+  const ix = emptyIndex("Acme");
+  ix.refs.push({
+    repo: "orders", ref: "main", sha: "a", remoteSha: "", remoteChecked: false,
+    behind: 0, files: 1, indexedAt: "",
+  });
+  ix.usages.push({
+    repo: "orders", ref: "main", table: "stock", column: "qty", kind: "PROJECTS",
+    evidence: { repo: "orders", path: "src/a.ts", line: 1, text: "select qty from stock" },
+  });
+  ix.deploy = {
+    environments: [{
+      repo: "gitops", ref: "main", name: "prod", enabled: true, runsAs: "production",
+      path: "overlays/prod/services.yaml", config: "prod",
+      apps: [
+        { name: "orders", chart: "orders", enabled: true },
+        { name: "legacy-thing", chart: "legacy-thing", enabled: true },
+      ],
+    }],
+    workloads: [
+      { repo: "gitops", ref: "main", path: "p", kind: "Deployment", name: "orders", app: "orders", env: [], secrets: [], envFrom: [], ports: [] },
+      { repo: "gitops", ref: "main", path: "p", kind: "Deployment", name: "legacy-thing", app: "legacy-thing", env: [], secrets: [], envFrom: [], ports: [] },
+    ],
+    resolved: [], gaps: [],
+  };
+
+  const pack = packExplorer(ix, null);
+  const raw = JSON.parse(gunzipSync(Buffer.from(pack.b64, "base64")).toString());
+  assert.equal(raw.mp.ev.length, 1);
+  assert.equal(raw.mp.ev[0].n, "prod");
+  // `orders` is attributed; `legacy-thing` has no indexed repo and is counted, not guessed.
+  assert.equal(raw.mp.ev[0].sv.length, 1);
+  assert.equal(raw.mp.ev[0].u, 1);
+});

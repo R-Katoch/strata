@@ -96,6 +96,8 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
   border-bottom:1px solid var(--line);overflow:hidden}
 #canvas{width:100%;height:100%;display:block;cursor:grab;touch-action:none}
 #canvas.dragging{cursor:grabbing}
+.envsel{font:inherit;font-size:11.5px;padding:3px 6px;border-radius:6px;
+  border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
 .canvas-hint{position:absolute;left:12px;bottom:10px;font-size:11.5px;color:var(--muted);
   pointer-events:none;max-width:52ch;line-height:1.4}
 .canvas-legend{position:absolute;right:12px;top:10px;display:flex;gap:12px;flex-wrap:wrap;
@@ -114,9 +116,12 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 .gn.sel text{font-weight:700}
 .gn:hover circle{stroke-width:4}
 .gn.faded{opacity:.18}
+.gn.offenv{opacity:.13}
+.gn.offenv circle{stroke-dasharray:3 3}
 .ge{stroke:var(--line);stroke-width:1.5;fill:none;opacity:.75}
 .ge.hot{stroke:var(--accent);stroke-width:2.5;opacity:1}
 .ge.faded{opacity:.08}
+.ge.offenv{opacity:.06}
 .ge-lab{font-size:9px;fill:var(--muted);pointer-events:none;paint-order:stroke;
   stroke:var(--panel);stroke-width:3px}
 .chip{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line);
@@ -927,7 +932,25 @@ function boot(P) {
   // the calls between them. Zoom in and the tables they share appear, then the columns of
   // those tables. Nothing is hidden that the detailed graph would not also show - the map is
   // an aggregate of the same edges, and clicking anything drops into them.
-  const MAP = P.mp || { sv: [], ca: [], tb: [], tc: [], tp: [] };
+  const MAP = P.mp || { sv: [], ca: [], tb: [], tc: [], tp: [], ev: [] };
+  const ENVS = MAP.ev || [];
+  /**
+   * The environment the map is being read THROUGH, or null for "everything that exists".
+   *
+   * Every other layer of the map is the same in every environment. This is the one that is
+   * not, and turning it on changes the question from "what exists" to "what is running".
+   */
+  let envFilter = null;
+  function envOf(key) {
+    for (const e of ENVS) if (e.n + "@" + e.ref === key) return e;
+    return null;
+  }
+  /** Is this service NOT run by the environment currently being read through? */
+  function offEnv(i) {
+    if (envFilter === null) return false;
+    const e = envOf(envFilter);
+    return !!e && e.sv.indexOf(i) < 0;
+  }
   let mode = MAP.sv.length ? "map" : "graph";
 
   // How wide the viewBox has to be before a level of detail is dropped. Wider means further
@@ -1160,6 +1183,16 @@ function boot(P) {
     return d;
   }
 
+  /** An edge is dimmed when either end is a service the chosen environment does not run. */
+  function edgeOffEnv(e) {
+    if (envFilter === null) return false;
+    for (const end of [e.a, e.b]) {
+      if (end.slice(0, 3) !== "sv:") continue;
+      if (offEnv(Number(end.slice(3)))) return true;
+    }
+    return false;
+  }
+
   function drawMap() {
     const v = mapView();
     svg.innerHTML = "";
@@ -1178,7 +1211,8 @@ function boot(P) {
       const back = (e.cls === "col" ? 6 : 20) / len;
       const line = mk("path", {
         d: "M" + A.x + " " + A.y + "L" + (B.x - dx * back) + " " + (B.y - dy * back),
-        class: "ge m-" + e.cls + (hot ? " hot" : "") + (mapSel && !hot ? " faded" : ""),
+        class: "ge m-" + e.cls + (hot ? " hot" : "") + (mapSel && !hot ? " faded" : "")
+          + (edgeOffEnv(e) ? " offenv" : ""),
         "marker-end": "url(#ar-" + (hot ? "hot" : e.cls) + ")",
       });
       gE.appendChild(line);
@@ -1200,7 +1234,9 @@ function boot(P) {
                      : isCol ? 4
                      : isFn ? 6
                      : 7 + Math.min(10, Math.round(Math.log2(1 + meta.c) * 1.6));
-      const g2 = mk("g", { class: "gn" + (mapSel === id ? " sel" : "") });
+      const g2 = mk("g", {
+        class: "gn" + (mapSel === id ? " sel" : "") + (isSv && offEnv(nd.i) ? " offenv" : ""),
+      });
       const circle = mk("circle", {
         cx: p.x, cy: p.y, r: r,
         stroke: isSv ? "var(--accent)" : isFn ? "var(--f)" : isCol ? "var(--muted)" : "var(--d)",
@@ -1247,9 +1283,26 @@ function boot(P) {
       + (v.level >= 3 && functionsHidden
           ? "  ·  " + functionsHidden.toLocaleString() + " further function(s) not drawn" : "")
       + (quietServices ? "  ·  " + quietServices + " repo(s) with nothing indexed are not drawn" : "")
+      + envNote()
       + "  ·  scroll to zoom, double-click to open";
   }
 
+
+  /**
+   * What the environment lens is and is not showing.
+   *
+   * A thin environment has two possible causes and they are opposite: it really runs little,
+   * or the index does not cover what it runs. Saying which is the whole point.
+   */
+  function envNote() {
+    if (envFilter === null) return "";
+    const e = envOf(envFilter);
+    if (!e) return "";
+    return "  ·  " + e.n + " runs " + e.sv.length + " of the " + MAP.sv.length
+      + " indexed service(s)"
+      + (e.u ? "  ·  " + e.u + " app(s) across all environments come from repositories this "
+             + "index does not cover, so they are on no map" : "");
+  }
 
   const legendEl = document.getElementById("legend");
   function drawLegend() {
@@ -1812,6 +1865,39 @@ function boot(P) {
     const has = selected !== null;
     bar.appendChild(btn("Map", "The estate: services, the tables they share, and what flows between",
       toMap, mode === "map"));
+
+    // The environment lens, in map mode only: the other layers are identical in every
+    // environment and the control would do nothing. A select rather than chips — an estate
+    // can have a dozen environments and a dozen chips is a wall, not a control.
+    if (mode === "map" && ENVS.length) {
+      bar.appendChild(el("span", "sep"));
+      bar.appendChild(el("span", "lbl", "Running in"));
+      const sel = el("select", "envsel");
+      sel.title = "Dim the services an environment does not run, as that branch of the "
+        + "deployment repository describes it";
+      const anywhere = document.createElement("option");
+      anywhere.value = "";
+      anywhere.textContent = "anywhere";
+      sel.appendChild(anywhere);
+      // Several branches of a deploy repo each describe every environment, and they drift.
+      // The branch is part of the label whenever more than one describes the same one.
+      const perName = {};
+      for (const e of ENVS) perName[e.n] = (perName[e.n] || 0) + 1;
+      for (const e of ENVS) {
+        const o = document.createElement("option");
+        o.value = e.n + "@" + e.ref;
+        o.textContent = perName[e.n] > 1 ? e.n + " @ " + e.ref : e.n;
+        if (envFilter === o.value) o.selected = true;
+        sel.appendChild(o);
+      }
+      sel.onchange = function () {
+        envFilter = sel.value || null;
+        drawBar();
+        drawMap();
+      };
+      bar.appendChild(sel);
+    }
+
     bar.appendChild(el("span", "sep"));
     bar.appendChild(el("span", "lbl", "Ask"));
     bar.appendChild(btn("What breaks?", "Everything two hops out that would feel a change here",

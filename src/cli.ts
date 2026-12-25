@@ -481,7 +481,7 @@ async function main(): Promise<number> {
 
     const page = resolve(root, ".strata", "graph.html");
     mkdirSync(dirname(page), { recursive: true });
-    writeFileSync(page, renderPage(buildUiData(ix2, g2, strataVersion()), packExplorer(ix2, g2)));
+    writeFileSync(page, renderPage(buildUiData(ix2, g2, strataVersion()), packExplorer(ix2, g2, [], cfg2.patterns.deployAliases ?? {})));
     console.log(`Every layer answered: SQL, an ORM, a .sql file, a call between services, ` +
       `three languages — one read without a compiler — and the deployment that says what ` +
       `the configuration IS in each environment.\n`);
@@ -696,7 +696,7 @@ async function main(): Promise<number> {
     })();
     const out = resolve(arg(argv, "out") ?? join(resolve(cfg.root, cfg.out), "graph.html"));
     // Dispatch edges when they have been read; the page is the same without them.
-    const pack = g ? packExplorer(ix, g, loadDispatch(cfg)) : null;
+    const pack = g ? packExplorer(ix, g, loadDispatch(cfg), cfg.patterns.deployAliases ?? {}) : null;
     const html = renderPage(buildUiData(ix, g, version), pack);
     mkdirSync(dirname(out), { recursive: true });
     writeFileSync(out, html);
