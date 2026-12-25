@@ -369,3 +369,43 @@ test("a bind parameter and a no-argument function are never columns", () => {
       `${bad} was read as a column: ${unsure.map((u) => u.why).join("; ")}`);
   }
 });
+
+test("an alias for a CTE resolves through what that CTE selected", () => {
+  // `FROM filtered_orders fo` — a CTE with an alias. The alias was thrown away with the CTE,
+  // so every `fo.x` became an undeclared qualifier: 230 of them from this one alias, while
+  // the chain fo → filtered_orders → trips is written down in full.
+  const src = [
+    "const Q = `WITH filtered_orders AS (SELECT t.trip_id, t.bundle_id FROM trips t WHERE t.live = 1)",
+    "  SELECT fo.trip_id, fo.bundle_id FROM filtered_orders fo`;",
+  ].join("\n");
+  const { hits, unsure } = extractSql(src, "route.ts");
+  assert.equal(hits.filter((h) => h.table === "trips" && h.column === "trip_id").length >= 1, true);
+  assert.equal(unsure.some((u) => /qualifier `fo`/.test(u.why)), false,
+    `fo stayed undeclared: ${unsure.map((u) => u.why).join("; ")}`);
+});
+
+test("a column read off a chain of SELECT * CTEs reaches the table it came from", () => {
+  // Nothing lists `fare` anywhere; following the stars back says where it came from. This
+  // is how every long report in this estate is built, and each link was a gap.
+  const src = [
+    "const Q = `WITH t2 AS (SELECT p.fare, p.trip_id FROM prices p),",
+    "  t3 AS (SELECT t2.* FROM t2),",
+    "  t4 AS (SELECT t3.* FROM t3)",
+    "  SELECT t4.fare FROM t4`;",
+  ].join("\n");
+  const { hits, unsure } = extractSql(src, "chain.ts");
+  assert.ok(hits.some((h) => h.table === "prices" && h.column === "fare"),
+    `fare did not reach prices: ${JSON.stringify(hits.map((h) => h.table + "." + h.column))}`);
+  assert.equal(unsure.some((u) => /`fare`/.test(u.why)), false);
+});
+
+test("a star from two places is not followed — that would be a guess about which", () => {
+  const src = [
+    "const Q = `WITH both AS (SELECT a.*, b.* FROM alpha a JOIN beta b ON b.id = a.id)",
+    "  SELECT both.whatever FROM both`;",
+  ].join("\n");
+  const { hits, unsure } = extractSql(src, "two.ts");
+  assert.equal(hits.some((h) => h.column === "whatever"), false);
+  assert.equal(unsure.some((u) => /`whatever`/.test(u.why)), true,
+    "an unfollowable star must stay a gap, not become an answer");
+});

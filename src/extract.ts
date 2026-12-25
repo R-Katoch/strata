@@ -340,6 +340,8 @@ function cteNames(sql: string): Set<string> {
  */
 export function cteProjections(
   sql: string, extraCtes?: Set<string>,
+  /** Filled with, per CTE, where a bare `*` in its select list came from. */
+  starsOut: Map<string, string[]> = new Map(),
 ): Map<string, Map<string, { table: string; column: string }>> {
   const out = new Map<string, Map<string, { table: string; column: string }>>();
 
@@ -351,15 +353,35 @@ export function cteProjections(
 
     // A nested CTE's own body is read on its own pass; this one only needs its outermost
     // SELECT, and `tablesIn` already ignores names that are themselves CTEs.
+    // NOT skipped when there is no real table: a CTE that selects from another CTE has
+    // none, and that is exactly the chain worth following — `t3 AS (SELECT t2.* FROM t2)`
+    // was being dropped before its star was ever looked at.
     const tables = tablesIn(body, extraCtes);
-    if (!tables.length) continue;
+    const bodyCtes = cteAliases(body, extraCtes);
 
     const cols = new Map<string, { table: string; column: string }>();
+    const stars: string[] = [];
     for (const item of selectItems(body)) {
+      // `SELECT t2.*` means every column of t2, which cannot be listed without the schema —
+      // but it does say where any column read off this CTE comes from, and that is the
+      // question being asked. A chain of `SELECT t3.*` CTEs is how every long report in this
+      // estate is built, and each link in it was a gap.
+      const star = /^\s*(?:(\w+)\.)?\*\s*$/.exec(item);
+      if (star) {
+        const q = (star[1] ?? "").toLowerCase();
+        if (!q) { for (const t of tables) stars.push(t.table); continue; }
+        const own = owner(q, tables);
+        if (own.sure && own.table) stars.push(own.table);
+        else stars.push(bodyCtes.get(q) ?? q);
+        continue;
+      }
       const mapped = projectedColumn(item, tables);
       if (mapped) cols.set(mapped.as, { table: mapped.table, column: mapped.column });
     }
-    if (cols.size) out.set(name, cols);
+    if (cols.size || stars.length) {
+      out.set(name, cols);
+      if (stars.length) starsOut.set(name, [...new Set(stars)]);
+    }
   }
   return out;
 }
@@ -479,6 +501,55 @@ function tablesIn(sql: string, extraCtes?: Set<string>): Array<{ table: string; 
 }
 
 /**
+ * Aliases given to a COMMON TABLE EXPRESSION — `FROM filtered_orders fo`.
+ *
+ * `tablesIn` drops these on purpose, because a CTE is not a table. But the alias is still
+ * how the rest of the query refers to it, so dropping it meant `fo.trip_id` was an
+ * undeclared qualifier — 230 of them from one alias — when the chain
+ * `fo` → `filtered_orders` → what that CTE selected → a real table is written down in full.
+ */
+function cteAliases(sql: string, extraCtes?: Set<string>): Map<string, string> {
+  const ctes = cteNames(sql);
+  if (extraCtes) for (const n of extraCtes) ctes.add(n);
+  const out = new Map<string, string>();
+  const re = new RegExp(
+    `\\b(?:from|join)\\s+(${IDENT})(?:\\s+(?:as\\s+)?(?!${AFTER_TABLE})(${IDENT}))?`,
+    "gi",
+  );
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(sql))) {
+    const name = (m[1] ?? "").toLowerCase();
+    const alias = (m[2] ?? "").toLowerCase();
+    if (!alias || !ctes.has(name) || NOT_A_TABLE.has(alias)) continue;
+    out.set(alias, name);
+  }
+  return out;
+}
+
+/**
+ * A column read off a CTE that selected `*` from somewhere.
+ *
+ * `WITH t3 AS (SELECT t2.* …), t4 AS (SELECT t3.* …) SELECT t4.fare` — nothing lists `fare`
+ * anywhere, and following the stars back says it came from whatever t2 selected from. Only
+ * followed when each link has exactly ONE source: two would be a guess about which.
+ */
+function throughStar(
+  name: string, col: string,
+  cols?: Map<string, Map<string, { table: string; column: string }>>,
+  stars?: Map<string, string[]>,
+  depth = 0,
+): { table: string; column: string } | undefined {
+  if (!stars || depth > 6) return undefined;
+  const from = stars.get(name);
+  if (!from || from.length !== 1) return undefined;
+  const src = from[0]!;
+  const direct = cols?.get(src)?.get(col);
+  if (direct) return direct;
+  if (cols?.has(src) || stars.has(src)) return throughStar(src, col, cols, stars, depth + 1);
+  // The chain ends at a real table, and every column read off it is that table's.
+  return { table: src, column: col };
+}
+/**
  * Which table a column belongs to.
  *
  * `ra.created_at` resolves through the alias. A bare `created_at` cannot be resolved when the
@@ -518,6 +589,10 @@ function scanClause(
   fileAliases?: Map<string, string>,
   /** What each CTE in this file selects — see `cteProjections`. */
   cteCols?: Map<string, Map<string, { table: string; column: string }>>,
+  /** Aliases that stand for a CTE — see `cteAliases`. */
+  cteAlias?: Map<string, string>,
+  /** Per CTE, where a bare `*` in it came from — see `cteProjections`. */
+  cteStars?: Map<string, string[]>,
 ): void {
   // Newlines before an offset, counted once per call rather than per match.
   const lineAt = (offsetInClause: number): number => {
@@ -567,7 +642,11 @@ function scanClause(
       // A column read from a CTE belongs to whatever the CTE selected — and the CTE says so,
       // in its own body. `ft.km` where `ft` is `SELECT t.distance AS km FROM trips t` is
       // `trips.distance`, which is the table a change would actually touch.
-      const through = cteCols?.get(q)?.get(col);
+      // Either the qualifier IS the CTE, or it is an alias for one.
+      const viaAlias = cteAlias?.get(q);
+      const name = cteCols?.has(q) || cteStars?.has(q) ? q : viaAlias;
+      const through = (name ? cteCols?.get(name)?.get(col) : undefined)
+        ?? (name ? throughStar(name, col, cteCols, cteStars) : undefined);
       if (through) {
         hits.push({
           table: through.table, column: through.column, kind, line: hitLine,
@@ -929,8 +1008,22 @@ export function extractSql(src: string, path: string): Extraction {
    * routinely live in different constants.
    */
   const cteCols = new Map<string, Map<string, { table: string; column: string }>>();
+  /** An alias for a CTE, anywhere in this file — see `cteAliases`. */
+  const aliasToCte = new Map<string, string>();
+  const contestedCteAlias = new Set<string>();
   for (const frag of frags) {
-    for (const [name, cols] of cteProjections(frag.sql, fileCtes)) {
+    for (const [alias, name] of cteAliases(frag.sql, fileCtes)) {
+      const prior = aliasToCte.get(alias);
+      if (prior && prior !== name) contestedCteAlias.add(alias);
+      else aliasToCte.set(alias, name);
+    }
+  }
+  for (const a of contestedCteAlias) aliasToCte.delete(a);
+
+  /** Per CTE, the one place a bare `*` in it came from — see `cteProjections`. */
+  const cteStars = new Map<string, string[]>();
+  for (const frag of frags) {
+    for (const [name, cols] of cteProjections(frag.sql, fileCtes, cteStars)) {
       const prior = cteCols.get(name);
       if (!prior) { cteCols.set(name, cols); continue; }
       // The same CTE name defined twice with different bodies says nothing certain.
@@ -973,7 +1066,7 @@ export function extractSql(src: string, path: string): Extraction {
       // projection map, and offering the whole statement's tables would be the old bug.
       for (const c of clauses(level.text)) {
         scanClause(c.text, c.kind, here, frag.line, hits, unsure, fileCtes,
-          c.at + level.at, sql, fileAliases, cteCols);
+          c.at + level.at, sql, fileAliases, cteCols, aliasToCte, cteStars);
       }
     }
     if (hits.length - before > MAX_HITS_PER_STATEMENT) {
