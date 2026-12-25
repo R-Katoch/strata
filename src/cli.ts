@@ -543,6 +543,8 @@ async function main(): Promise<number> {
       console.error(`${graph.nodes.length} symbols · ${graph.edges.length} edges · parsed ${cov}`);
       console.error(`calls: ${c.resolved} resolved (${c.crossRepo} across repos), ` +
         `${c.ambiguous} ambiguous (a real blind spot), ` +
+        `${c.unknownReceiver ?? 0} with a receiver nothing identified (usually a logger or a ` +
+        `framework object), ` +
         `${c.external} external (libraries and builtins — expected)`);
     }
     console.error(

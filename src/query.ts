@@ -321,6 +321,14 @@ export function callers(
     blindSpots.push(`${g.calls.ambiguous} call site(s) name a function defined in more than one ` +
       `place and were NOT resolved to any of them — callers of those are missing from this answer`);
   }
+  if (g.calls.unknownReceiver) {
+    // Reported apart from the line above, because it is a different claim. These are almost
+    // all `logger.info()` and `res.send()` — calls into something that was never going to be
+    // in this graph, not holes in it.
+    blindSpots.push(`${g.calls.unknownReceiver} further call site(s) are a method on an object ` +
+      `whose type nothing identified — usually a logger or a framework object, so a missing ` +
+      `caller here is rarely one of yours`);
+  }
   for (const [ext, c] of Object.entries(g.coverage)) {
     if (c.files && !c.calls) blindSpots.push(`${ext}: ${c.files} file(s) parsed for declarations only — no call edges`);
   }

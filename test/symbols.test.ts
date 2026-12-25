@@ -436,3 +436,39 @@ test("a module-level variable still owns the calls in its initializer", () => {
   assert.ok(calls.length > 0, "the module-level calls were dropped");
   for (const c of calls) assert.equal(c.from, client.id);
 });
+
+test("a call into a package is external, however many local symbols share its name", () => {
+  // `moment()` in a file that required moment is a call into moment. Counting it as an
+  // ambiguity between 126 local definitions reported a hole in this codebase that is not one.
+  const src = `const moment = require("moment");
+function moment2() {}
+function go() { return moment().format(); }`;
+  const a = extractSymbols("svc", "main", "", "a.js", src);
+  const b = extractSymbols("svc", "main", "", "b.js", `function moment() { return 1; }`);
+  const r = resolveEdges([...a.nodes, ...b.nodes], [...a.edges, ...b.edges], ["@acme/"]);
+  assert.equal(r.ambiguous, 0, "a required package is not an ambiguity in this codebase");
+});
+
+test("an internal package still counts as local, so a real collision is still reported", () => {
+  const src = `const { raise } = require("@acme/alerts");
+function go() { return raise(); }`;
+  const a = extractSymbols("svc", "main", "", "a.js", src);
+  const b = extractSymbols("svc", "main", "", "b.js", `function raise() {}`);
+  const c = extractSymbols("svc", "main", "", "c.js", `function raise() {}`);
+  const r = resolveEdges([...a.nodes, ...b.nodes, ...c.nodes],
+    [...a.edges, ...b.edges, ...c.edges], ["@acme/"]);
+  assert.equal(r.ambiguous, 1, "two definitions of an internally-imported name is a real hole");
+});
+
+test("a method on an unidentified receiver is counted apart from a real ambiguity", () => {
+  // `logger.info()` is not a call to whichever local function is also called `info`. Lumping
+  // the two together made the index look tens of thousands of facts short of the truth.
+  const src = `function go(logger) { logger.info("x"); }`;
+  const a = extractSymbols("svc", "main", "", "a.js", src);
+  const b = extractSymbols("svc", "main", "", "b.js", `function info() {}`);
+  const c = extractSymbols("svc", "main", "", "c.js", `function info() {}`);
+  const r = resolveEdges([...a.nodes, ...b.nodes, ...c.nodes],
+    [...a.edges, ...b.edges, ...c.edges]);
+  assert.equal(r.unknownReceiver, 1);
+  assert.equal(r.ambiguous, 0);
+});

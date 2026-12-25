@@ -27,7 +27,11 @@ export interface SymbolGraph {
    */
   coverage: Record<string, { files: number; parsed: number; calls: number; claimsSymbols: boolean }>;
   /** Call sites by how they resolved. Never guessed — see `resolveEdges`. */
-  calls: { resolved: number; ambiguous: number; external: number; crossRepo: number };
+  calls: {
+    resolved: number; ambiguous: number; external: number; crossRepo: number;
+    /** Method calls whose receiver was never identified — see Resolution.unknownReceiver. */
+    unknownReceiver?: number;
+  };
   /** Routes each service serves. */
   endpoints: Endpoint[];
   /** HTTP calls each service makes. */

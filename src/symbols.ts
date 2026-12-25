@@ -72,6 +72,8 @@ export interface Edge {
    * import says which one this file means.
    */
   via?: string;
+  /** The receiver of a method call was never identified — see Resolution.unknownReceiver. */
+  unknownReceiver?: true;
 }
 
 export interface Extracted {
@@ -248,6 +250,23 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
         for (const el of named.elements) importedFrom.set(el.name.text, spec);
       }
       if (n.importClause?.name) importedFrom.set(n.importClause.name.text, spec);
+    }
+    // `const { raise } = require("@pidge/alert-client")` and `const moment = require("moment")`.
+    // The monolith is CommonJS throughout, so without this it has no import information at
+    // all — and every call to a library name that a local file also defines was counted as
+    // an ambiguity in this codebase rather than a call into a package.
+    if (ts.isVariableDeclaration(n) && n.initializer && ts.isCallExpression(n.initializer)
+      && ts.isIdentifier(n.initializer.expression) && n.initializer.expression.text === "require"
+      && n.initializer.arguments.length === 1) {
+      const arg = n.initializer.arguments[0]!;
+      if (ts.isStringLiteral(arg)) {
+        if (ts.isIdentifier(n.name)) importedFrom.set(n.name.text, arg.text);
+        else if (ts.isObjectBindingPattern(n.name)) {
+          for (const el of n.name.elements) {
+            if (ts.isIdentifier(el.name)) importedFrom.set(el.name.text, arg.text);
+          }
+        }
+      }
     }
     const here = (ts.isClassDeclaration(n) || ts.isClassExpression(n)) && n.name ? n.name.text : cls;
     // `constructor(private readonly alertClient: AlertClient)` — the NestJS shape.
@@ -492,17 +511,40 @@ function extractTs(repo: string, ref: string, root: string, relPath: string, tex
           // An unqualified builtin is a call into the language, not into this codebase.
           if (!holder && BUILTIN_METHODS.has(method)) { n.forEachChild(walk); return; }
 
-          const via = holder ? importedFrom.get(holder) : undefined;
+          // Where the call goes, in order of how much it is actually known:
+          //   the receiver's declared TYPE, then the receiver's own IMPORT.
+          // `logger.info()` has no type, but the file wrote `const logger = require("pino")`
+          // — so the call goes to pino, not to whichever local function is also called
+          // `info`. Without this, every logger, every `Boom.badRequest` and every `_.get` in
+          // the estate was counted as an ambiguity in this codebase.
+          const recvName = ts.isIdentifier(recv) ? recv.text
+            : ts.isPropertyAccessExpression(recv) && ts.isIdentifier(recv.expression)
+              ? recv.expression.text : "";
+          const via = (holder ? importedFrom.get(holder) : undefined)
+            ?? (recvName ? importedFrom.get(recvName) : undefined);
           const when = guards.length ? guards[guards.length - 1] : undefined;
           edges.push({
             from, to: "", kind: "calls", repo, ref,
             raw: holder ? `${holder}.${method}` : method,
             ...(via ? { via } : {}),
+            // A bare method name whose receiver was never identified. Matching it against
+            // local functions of the same name is a coin toss, and reporting the collision as
+            // a hole in the blast radius is a different claim from the truth, which is that
+            // nothing here knows what object this is.
+            ...(holder ? {} : { unknownReceiver: true as const }),
             ...(when ? { when } : {}),
           });
         } else if (ts.isIdentifier(e)) {
           const when = guards.length ? guards[guards.length - 1] : undefined;
-          edges.push({ from, to: "", kind: "calls", repo, ref, raw: e.text, ...(when ? { when } : {}) });
+          // Where the NAME came from, when this file imported it. A call to `findOne` in a
+          // file that imported `findOne` from a package is a call into that package, however
+          // many local symbols happen to share the name.
+          const nameVia = importedFrom.get(e.text);
+          edges.push({
+            from, to: "", kind: "calls", repo, ref, raw: e.text,
+            ...(nameVia ? { via: nameVia } : {}),
+            ...(when ? { when } : {}),
+          });
         }
       }
     }
@@ -585,13 +627,32 @@ export interface Resolution {
   resolved: number;
   /** The name is defined in several places in scope — kept raw rather than guessed. */
   ambiguous: number;
+  /**
+   * A method call whose receiver was never identified.
+   *
+   * Reported apart from `ambiguous` because it is a different fact. An ambiguous call is a
+   * hole in THIS codebase's blast radius; an unknown receiver is usually `logger.info()` or
+   * `res.send()` — a call into something that was never going to be in the graph. Counting
+   * them together made the index look 65,000 facts short of the truth when it was not.
+   */
+  unknownReceiver: number;
   /** No definition in scope at all: a library, a builtin, a runtime method. Expected. */
   external: number;
   /** Resolved by a qualified name to a definition in ANOTHER repository. */
   crossRepo: number;
 }
 
-export function resolveEdges(nodes: SymbolNode[], edges: Edge[]): Resolution {
+/** Does this import specifier point inside the estate — a relative path or an owned package? */
+function isLocalSpecifier(via: string | undefined, internalPackages: string[]): boolean {
+  // No import at all means the name was declared in this file or its scope: local.
+  if (!via) return true;
+  if (via.startsWith(".") || via.startsWith("/")) return true;
+  return internalPackages.some((p) => via === p || via.startsWith(p));
+}
+
+export function resolveEdges(
+  nodes: SymbolNode[], edges: Edge[], internalPackages: string[] = [],
+): Resolution {
   const byScope = new Map<string, Map<string, string[]>>();
   for (const n of nodes) {
     const scope = `${n.repo}|${n.ref}`;
@@ -624,7 +685,7 @@ export function resolveEdges(nodes: SymbolNode[], edges: Edge[]): Resolution {
     if (list) list.push(entry); else qualified.set(n.name, [entry]);
   }
 
-  let resolved = 0, ambiguous = 0, external = 0, crossRepo = 0;
+  let resolved = 0, ambiguous = 0, external = 0, crossRepo = 0, unknownReceiver = 0;
   const out = edges.map((e) => {
     if (e.to || !e.raw) return e;
 
@@ -661,8 +722,17 @@ export function resolveEdges(nodes: SymbolNode[], edges: Edge[]): Resolution {
       if (sites.length > 1) { ambiguous++; return e; }
     }
 
-    if (hits && hits.length > 1) ambiguous++; else external++;
+    // A name this file imported from outside the estate is a call into that package. The
+    // local symbols sharing its name are a coincidence, and counting them as "ambiguous"
+    // reported 65,000 blind spots that were almost entirely `t`, `moment`, `get` and
+    // `findOne` — a number that alarms without informing, which is its own kind of lie.
+    if (hits && hits.length > 1 && !isLocalSpecifier(e.via, internalPackages)) { external++; return e; }
+    if (hits && hits.length > 1) {
+      if (e.unknownReceiver) unknownReceiver++; else ambiguous++;
+      return e;
+    }
+    external++;
     return e;
   });
-  return { edges: out, resolved, ambiguous, external, crossRepo };
+  return { edges: out, resolved, ambiguous, external, crossRepo, unknownReceiver };
 }
