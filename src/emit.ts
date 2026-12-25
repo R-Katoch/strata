@@ -497,6 +497,50 @@ they disagree, say so — that disagreement is often the answer.
 A variable reported as unresolved is a fact about the deployment, not a failure to look.
       `,
     ),
+    skill(
+      "config-impact",
+      `What changes in ${org} if a stored VALUE changes — a configuration row, a feature ` +
+      `flag, a column whose value decides behaviour. Use BEFORE editing such a row, and ` +
+      `whenever asked what a setting controls, what turns a code path on, or what would ` +
+      `break if a config value were different.`,
+      `
+# What does this stored value actually control?
+
+A value in a database reaches the running system by four routes, and each lives in a
+different layer. Asking them one at a time gets four partial answers that have to be joined
+by hand — and the join is where the mistake happens: checking only the reads concludes a
+column is used in two places, having missed that a guard on its value switches a whole
+pathway off.
+
+\`\`\`
+strata affects <table>            # every route, for the table's distinctive columns
+strata affects <table>.<column>   # one column, including the generic ones
+strata affects <t>.<c> --hops 3   # follow further past the guard
+\`\`\`
+
+It answers with four things: the code that reads the column, the conditions that mention it,
+everything those conditions gate transitively, and any endpoint or environment variable the
+value itself names.
+
+## The one thing it will not tell you
+
+**Which WAY the behaviour changes.** Conditions are quoted, never evaluated — whether
+\`!cfg.disabled\` means the feature is on depends on the value, which is data this index does
+not hold. Report what a change reaches; read the condition yourself to say what it does.
+
+## When it finds no guard
+
+That is a real answer and not a failure. A value can change behaviour without an \`if\`:
+read into a variable, passed to a helper, used to pick a strategy by name. The reads are
+still the place to look.
+
+## Generic column names are deliberately skipped
+
+A condition mentioning \`created_at\` or \`status\` says nothing about WHICH table, so for a
+whole-table question those columns are not searched and the answer says which were skipped.
+Ask for one by name to search it anyway.
+      `,
+    ),
   ];
 
   const dir = join(root, ".claude", "skills");

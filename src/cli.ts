@@ -8,6 +8,8 @@ import { buildAll, saveIndex, saveGraph, loadIndex, loadGraph, strataVersion } f
 import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, type Answer } from "./query.js";
 import { staleness, type Index } from "./index-model.js";
 import { serve } from "./mcp.js";
+import { project, build as buildGraphDb, ask as askGraphDb } from "./graphdb.js";
+import { affects, type AffectRow } from "./affects.js";
 import {
   deployOf, envValue, environments, envDiff, servicesByEnvironment, appDirsOf, syncWarnings,
 } from "./query-deploy.js";
@@ -60,6 +62,7 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     strata services [--repo R]        which services call which, over HTTP
     strata streams [--repo R]         which services are joined by a Kafka topic
     strata branches <field>           what runs only when a config value is set
+    strata affects <table[.column]>   what changes if this stored VALUE changes
     strata endpoint <path>            who calls one route, and what serves it
     strata touches <table[.col]>      which FUNCTIONS touch a column, not just which services
     strata lineage <table>            how data reaches a table — source, topic, consumer, sink
@@ -1102,6 +1105,77 @@ async function main(): Promise<number> {
          ...a.result.map((e) => `  ${e.from} ~> ${e.to}   ${e.transport} ${e.topic}\n` +
            `      produced ${e.producedAt}\n      consumed ${e.consumedAt}`)]
       : [`no topic is both produced and consumed by indexed services.`], json);
+    return 0;
+  }
+
+  if (cmd === "affects") {
+    if (!requireArg(argv, "affects", "table[.column]")) return 2;
+    const g = loadGraph(cfg);
+    const a = affects(ix, g, argv[1]!, loadDispatch(cfg), {
+      ...(ref ? { ref } : {}),
+      ...(num(argv, "hops") !== undefined ? { hops: num(argv, "hops")! } : {}),
+      limit,
+    });
+    const r = a.result;
+    const group = (how: AffectRow["how"]): AffectRow[] => r.rows.filter((x) => x.how === how);
+    const show4 = (list: AffectRow[], label: string): string[] => list.length
+      ? [``, `${label} (${list.length}):`,
+         ...list.map((x) => `  ${x.repo.padEnd(20)} ${x.what}` +
+           `${x.when ? `\n      only when ${x.when}` : ""}` +
+           `${x.hops ? `   [${x.hops} hop(s) past the guard]` : ""}` +
+           `\n      ${x.where}`)]
+      : [];
+    show(a, r.rows.length
+      ? [
+        `changing ${argv[1]} reaches ${r.services.length} service(s): ${r.services.join(", ")}`,
+        ...show4(group("read"), "read or written here"),
+        ...show4(group("guard"), "decides whether these calls happen"),
+        ...show4(group("gated call"), "and everything those calls reach"),
+        ...show4(group("route"), "the value itself names an endpoint"),
+        ...show4(group("environment"), "named by a deployment variable"),
+      ]
+      : [`Nothing indexed changes when ${argv[1]} changes.`], json);
+    return 0;
+  }
+
+  if (cmd === "graphdb" || cmd === "cypher") {
+    const dir = resolve(cfg.root, cfg.out, "cypher");
+
+    if (cmd === "graphdb") {
+      const g = loadGraph(cfg);
+      const p = project(ix, g, loadDispatch(cfg), cfg.patterns.deployAliases ?? {});
+      console.error(`Projecting the index into a property graph…\n`);
+      const { nodes, edges } = await buildGraphDb(p, dir, (l) => console.error(l));
+      console.error(`\n${nodes.toLocaleString()} node(s), ${edges.toLocaleString()} ` +
+        `relationship(s) · ${dir}`);
+      for (const d of p.dropped) console.error(`  not in the graph: ${d}`);
+      console.error(`\nAsk it:  strata cypher "MATCH (s:Symbol)-[t:TOUCHES]->(c:DbColumn) ` +
+        `WHERE c.id = 'orders.status' RETURN s.name, t.kind LIMIT 10"`);
+      return 0;
+    }
+
+    if (!requireArg(argv, "cypher", "query")) return 2;
+    if (!existsSync(dir)) {
+      console.error(`No Cypher database yet. Run \`strata graphdb\` to project one from the ` +
+        `index — it is rebuilt from the same files, so it costs nothing to throw away.`);
+      return 2;
+    }
+    const rows = await askGraphDb(dir, argv.slice(1).filter((a) => !a.startsWith("--")).join(" "));
+    if (json) { console.log(JSON.stringify(rows, null, 2)); return 0; }
+    if (!rows.length) { console.log(`No rows.`); return 0; }
+    // Printed as a table: a property graph answers with records, and a list of JSON blobs is
+    // not something a person reads.
+    const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))];
+    const width = cols.map((c) =>
+      Math.min(60, Math.max(c.length, ...rows.map((r) => String(r[c] ?? "").length))));
+    const line = (cells: string[]): string =>
+      cells.map((v, i) => v.slice(0, width[i]!).padEnd(width[i]!)).join("  ");
+    console.log(line(cols));
+    console.log(line(width.map((w) => "─".repeat(w))));
+    for (const l of cut(rows.map((r) => line(cols.map((c) => String(r[c] ?? "")))),
+      limit, "row(s) — raise --limit, or put a LIMIT in the query")) {
+      console.log(l);
+    }
     return 0;
   }
 

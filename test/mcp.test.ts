@@ -92,6 +92,10 @@ test("every advertised tool answers without throwing", async () => {
     strata_environments: {},
     strata_env_diff: { envA: "dev", envB: "prod" },
     strata_ticket_impact: { id: "NONE-1" },
+    strata_affects: { subject: "stock.on_hand" },
+    // No Cypher database is built in the demo, so this exercises the path that says so
+    // rather than failing — which is itself the behaviour that matters.
+    strata_cypher: { query: "MATCH (s:Symbol) RETURN s.name LIMIT 1" },
   };
   for (const t of tools) {
     const a = args[t.name];
@@ -106,7 +110,8 @@ test("a missing required argument is refused, never run as an empty query", asyn
   // The most dangerous shape: an agent omits an argument, the tool searches for "", finds
   // everything or nothing, and the agent reports the result as the answer.
   for (const name of ["strata_blast_radius", "strata_where_used", "strata_callers",
-    "strata_env", "strata_deploy", "strata_lineage", "strata_branches"]) {
+    "strata_env", "strata_deploy", "strata_lineage", "strata_branches",
+    "strata_affects", "strata_cypher"]) {
     const text = await call(name, {});
     assert.match(text, /missing required argument/i,
       `${name} did not refuse an empty call: ${text.slice(0, 120)}`);
@@ -120,6 +125,7 @@ test("a subject that does not exist comes back saying so, in words", async () =>
     ["strata_deploy", { app: "zzz-no-such-app" }],
     ["strata_callers", { symbol: "zzzNoSuchSymbol" }],
     ["strata_lineage", { table: "zzz_no_such_table" }],
+    ["strata_affects", { subject: "zzz_no_such_table.zzz" }],
   ];
   for (const [name, args] of cases) {
     const text = await call(name, args);

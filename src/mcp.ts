@@ -5,6 +5,11 @@ import { existsOn, whereUsed, blastRadius, refDiff, callers, symbolsTouching, ty
 import { endpoints as apiEndpoints, serviceGraph, endpointCallers, didYouMean, lineage, streamGraph, branches, pipelineSummary } from "./query-api.js";
 import { loadTicket, applyTicket, ticketImpact, listTickets } from "./overlay.js";
 import { staleness } from "./index-model.js";
+import { affects } from "./affects.js";
+import { ask as askGraphDb } from "./graphdb.js";
+import { loadDispatch } from "./dispatch.js";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { deployOf, envValue, environments, envDiff } from "./query-deploy.js";
 
 /**
@@ -164,6 +169,47 @@ const TOOLS = [
       type: "object",
       properties: { table: { type: "string", description: "Table name, with or without its database prefix" } },
       required: ["table"],
+    },
+  },
+  {
+    name: "strata_affects",
+    description:
+      "What changes if a STORED VALUE changes. Use before editing a configuration row, a " +
+      "feature flag, or any column whose value decides behaviour. Joins four things no " +
+      "single other tool has: the code that reads the column, the conditions that mention " +
+      "it, everything those conditions gate transitively, and any endpoint or environment " +
+      "variable the value itself names. Conditions are quoted, never evaluated — it says " +
+      "WHAT changes, never which way.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        subject: { type: "string", description: "table or table.column, e.g. allocation_configs.constraints" },
+        ref: { type: "string", description: "limit to one branch" },
+        hops: { type: "number", description: "how far past a guard to follow calls (default 2)" },
+      },
+      required: ["subject"],
+    },
+  },
+  {
+    name: "strata_cypher",
+    description:
+      "Run a Cypher query over the whole graph. Use for a question the other tools do not " +
+      "have a shape for — any multi-hop join across code, data, routes, topics and " +
+      "deployment. Node tables: Symbol(id, repo, ref, path, name, kind, line, endLine, " +
+      "exported) where kind is function|method|class|const|param|binding|field|interface|" +
+      "type|enum; Service(name); DbTable(name); DbColumn(id, tableName, name); " +
+      "Endpoint(id, repo, ref, method, path, framework); Topic(name, transport); " +
+      "Environment(id, name, ref, cluster, runsAs, syncsFrom); EnvVar(name). " +
+      "Relationships: CALLS(ref, guardedBy, inferred), CONTAINS(ref), " +
+      "TOUCHES(kind, ref, path, line) from Symbol to DbColumn, USES_TABLE(kind, ref, sites), " +
+      "HAS_COLUMN, DECLARES(ref), SERVES(ref), CALLS_ENDPOINT(ref, path, line), " +
+      "PRODUCES/CONSUMES(ref, path, line), RUNS(app), SETS(app, value, unresolved, " +
+      "conditional), ROUTES_TO(value, store). A Symbol id is prefixed with its branch, so " +
+      "filter on s.ref rather than parsing the id. ALWAYS put a LIMIT on the query.",
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string", description: "one Cypher query, with a LIMIT" } },
+      required: ["query"],
     },
   },
   {
@@ -330,7 +376,7 @@ function trim(rows: string[], limit: number, what: string): string[] {
 
 function text(s: string) { return { content: [{ type: "text", text: s }] }; }
 
-function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
+async function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
   const ix = loadIndex(cfg);
   const table = String(args.table ?? "");
   const column = args.column ? String(args.column) : undefined;
@@ -472,6 +518,61 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
       }
     }
     return text((lines.join("\n") || `Nothing found for ${args.path}.`) + footer(a));
+  }
+
+  if (name === "strata_affects") {
+    const ix = loadIndex(cfg);
+    const a = affects(ix, loadGraph(cfg), String(args.subject ?? ""), loadDispatch(cfg), {
+      ...(args.ref ? { ref: String(args.ref) } : {}),
+      ...(typeof args.hops === "number" ? { hops: args.hops } : {}),
+    });
+    const r = a.result;
+    if (!r.rows.length) return text(`Nothing indexed changes when ${args.subject} changes.` + footer(a));
+    const part = (how: string, label: string): string[] => {
+      const list = r.rows.filter((x) => x.how === how);
+      return list.length
+        ? [``, `${label} (${list.length}):`,
+           ...trim(list.map((x) => `  ${x.repo}  ${x.what}` +
+             `${x.when ? `\n      only when ${x.when}` : ""}` +
+             `${x.hops ? `  [${x.hops} hop(s) past the guard]` : ""}\n      ${x.where}`),
+             40, `${label} row(s)`)]
+        : [];
+    };
+    return text([
+      `changing ${r.subject} reaches ${r.services.length} service(s): ${r.services.join(", ")}`,
+      ...part("read", "read or written here"),
+      ...part("guard", "decides whether these calls happen"),
+      ...part("gated call", "and everything those calls reach"),
+      ...part("route", "the value itself names an endpoint"),
+      ...part("environment", "named by a deployment variable"),
+    ].join("\n") + footer(a));
+  }
+
+  if (name === "strata_cypher") {
+    const dir = resolve(cfg.root, cfg.out, "cypher");
+    if (!existsSync(dir)) {
+      return text(`No Cypher database yet. Run \`strata graphdb\` once — it projects the ` +
+        `index into an embedded property graph and is rebuilt from the same files, so it ` +
+        `cannot hold a fact the index does not.`);
+    }
+    try {
+      const rows = await askGraphDb(dir, String(args.query ?? ""));
+      if (!rows.length) {
+        return text(`No rows. That is an answer: nothing in the graph matches the pattern. ` +
+          `Check the branch — a Symbol id is prefixed with its ref, so an unfiltered query ` +
+          `spans every indexed branch at once.`);
+      }
+      const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))];
+      return text([
+        `${rows.length} row(s):`,
+        cols.join("  |  "),
+        ...trim(rows.map((r) => cols.map((c) => String(r[c] ?? "")).join("  |  ")), 100, "row(s)"),
+      ].join("\n"));
+    } catch (err) {
+      // The query's own error, verbatim: an agent correcting its Cypher needs the parser's
+      // message, not a summary of it.
+      return text(`That query did not run:\n  ${(err as Error).message.split("\n")[0]}`);
+    }
   }
 
   if (name === "strata_deploy" || name === "strata_env"
@@ -677,7 +778,9 @@ export function serve(cfg: GraphConfig): void {
           reply({ ...text(`strata ${p.name}: missing required argument(s) ${missing.join(", ")}. ` +
             `This tool takes: ${acceptedArgs(String(p.name)).join(", ")}.`), isError: true });
         } else {
-          reply(call(cfg, String(p.name), args));
+          void call(cfg, String(p.name), args).then(reply, (err: Error) => reply({
+            ...text(`strata error: ${err.message}`), isError: true,
+          }));
         }
       } else if (req.id !== undefined) {
         send({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: `unknown method ${req.method}` } });
