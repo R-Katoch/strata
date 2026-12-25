@@ -643,8 +643,13 @@ function clauses(sql: string): Array<{ kind: Kind; text: string; at: number }> {
   const push = (kind: Kind, text?: string, at = 0) => {
     if (text && text.trim()) out.push({ kind, text, at });
   };
+  // `expr AS name` names an OUTPUT column in every clause, not just the select list — and a
+  // RETURNING or an ORDER BY carries them too. Blanked rather than removed so the offsets of
+  // everything before them still point at the right line.
+  const unalias = (t: string): string =>
+    t.replace(/\bas\s+[A-Za-z_][A-Za-z0-9_]*/gi, (m) => m.replace(/[^\n]/g, " "));
   const all = (kind: Kind, start: string, ends: string[]) => {
-    for (const t of segments(sql, start, ends)) push(kind, t.text, t.at);
+    for (const t of segments(sql, start, ends)) push(kind, unalias(t.text), t.at);
   };
 
   // `expr AS name` names an OUTPUT column, not a stored one. Dropping the alias keeps invented
@@ -656,7 +661,13 @@ function clauses(sql: string): Array<{ kind: Kind; text: string; at: number }> {
   all("FILTERS", "where", ["group", "order", "limit", "returning"]);
   all("FILTERS", "group", ["order", "limit", "having"]);
   all("FILTERS", "order", ["limit"]);
+  // A join's ON condition — but NOT Postgres's `DISTINCT ON (…)`, which is part of the
+  // select list and has nothing to do with a join. Reading it as one made the whole SELECT
+  // list a filter clause, so every `expr AS alias` in it was recorded as a bare column and
+  // every table alias as a column too: three invented gaps from one ordinary query.
   for (const m of sql.matchAll(/\bon\b([\s\S]*?)(?=\b(?:join|where|group|order|limit)\b|$)/gi)) {
+    const before = sql.slice(Math.max(0, m.index - 24), m.index);
+    if (/\bdistinct\s*$/i.test(before)) continue;
     push("FILTERS", m[1], m.index + 2);
   }
   all("WRITES", "set", ["where", "returning"]);
