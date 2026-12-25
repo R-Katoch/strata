@@ -6,6 +6,7 @@ import { endpoints as apiEndpoints, serviceGraph, endpointCallers, didYouMean, l
 import { loadTicket, applyTicket, ticketImpact, listTickets } from "./overlay.js";
 import { staleness } from "./index-model.js";
 import { affects } from "./affects.js";
+import { environmentLabel } from "./query-deploy.js";
 import { ask as askGraphDb } from "./graphdb.js";
 import { loadDispatch } from "./dispatch.js";
 import { existsSync } from "node:fs";
@@ -581,9 +582,10 @@ async function call(cfg: GraphConfig, name: string, args: Record<string, unknown
 
     if (name === "strata_environments") {
       const a = environments(ix);
+      const label = environmentLabel(ix);
       return text((a.result.length
         ? [`${a.result.length} environment(s):`,
-           ...a.result.map((e) => `  ${e.name}@${e.ref} — runs as ${e.runsAs}` +
+           ...a.result.map((e) => `  ${label(e.name, e.ref)} — runs as ${e.runsAs}` +
              `${e.cluster ? ` on ${e.cluster}` : ""}, ${e.apps} app(s) on, ${e.disabled} off` +
              `${e.enabled ? "" : " [this overlay is itself switched OFF]"}`)]
         : [`No environment is described by any indexed repo.`]).join("\n") + footer(a));
@@ -602,9 +604,10 @@ async function call(cfg: GraphConfig, name: string, args: Record<string, unknown
 
     if (name === "strata_env") {
       const a = envValue(ix, String(args.name ?? ""));
+      const label = environmentLabel(ix);
       const body = a.result.length
         ? [`${args.name} is set in ${a.result.length} place(s):`,
-           ...trim(a.result.map((r) => `  ${r.environment}@${r.ref}  ${r.app}  ` +
+           ...trim(a.result.map((r) => `  ${label(r.environment, r.ref)}  ${r.app}  ` +
              `${r.value !== undefined ? `= ${r.value}` : `-- ${r.unresolved}`}` +
              `${r.conditional ? `  [only when ${r.conditional}]` : ""}  (${r.where})`),
              120, "setting(s)")].join("\n")

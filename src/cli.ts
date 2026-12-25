@@ -12,6 +12,7 @@ import { project, build as buildGraphDb, ask as askGraphDb } from "./graphdb.js"
 import { affects, type AffectRow } from "./affects.js";
 import {
   deployOf, envValue, environments, envDiff, servicesByEnvironment, appDirsOf, syncWarnings,
+  environmentLabel,
 } from "./query-deploy.js";
 import { runInit, loadState } from "./init.js";
 import {
@@ -1182,9 +1183,10 @@ async function main(): Promise<number> {
   if (cmd === "deploy" || cmd === "env" || cmd === "environments" || cmd === "env-diff") {
     if (cmd === "environments") {
       const a = environments(ix);
+      const label = environmentLabel(ix);
       show(a, a.result.length
         ? [`${a.result.length} environment(s):`, ``,
-           ...a.result.map((e) => `  ${`${e.name}@${e.ref}`.padEnd(30)} runs as ${e.runsAs.padEnd(12)}` +
+           ...a.result.map((e) => `  ${label(e.name, e.ref).padEnd(26)} runs as ${e.runsAs.padEnd(12)}` +
              `${e.cluster ? ` on ${e.cluster.padEnd(16)}` : ""}` +
              `${e.apps} app(s) on, ${e.disabled} off` +
              `${e.enabled ? "" : "   [this overlay is itself switched OFF]"}`)]
@@ -1213,9 +1215,10 @@ async function main(): Promise<number> {
     if (cmd === "env") {
       if (!requireArg(argv, "env", "variable")) return 2;
       const a = envValue(ix, argv[1]!);
+      const label = environmentLabel(ix);
       show(a, a.result.length
         ? [`${argv[1]} is set in ${a.result.length} place(s):`, ``,
-           ...cut(a.result.map((r) => `  ${`${r.environment}@${r.ref}`.padEnd(30)} ${r.app.padEnd(28)} ` +
+           ...cut(a.result.map((r) => `  ${label(r.environment, r.ref).padEnd(26)} ${r.app.padEnd(28)} ` +
              `${r.value !== undefined ? `= ${r.value}` : `-- ${r.unresolved}`}` +
              `${r.conditional ? `   [only when ${r.conditional}]` : ""}`), limit, "setting(s)")]
         : [`${argv[1]} is not set by any indexed deployment.`], json);

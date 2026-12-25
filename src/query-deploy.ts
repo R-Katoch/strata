@@ -568,3 +568,21 @@ export function clusterService(url: string): string | undefined {
   if (/^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(host)) return undefined;
   return host;
 }
+
+/**
+ * How to label an environment, given everything else in the index.
+ *
+ * Most organisations keep one branch of one deploy repository, and `production@main` is then
+ * noise on every row — a detail that only means something here. The branch is shown when it
+ * DISTINGUISHES something: when two branches describe the same environment and can disagree
+ * about what it runs. Otherwise the environment's own name is the whole answer.
+ */
+export function environmentLabel(ix: Index): (name: string, ref: string) => string {
+  const refsPerName = new Map<string, Set<string>>();
+  for (const e of ix.deploy?.environments ?? []) {
+    const set = refsPerName.get(e.name) ?? new Set<string>();
+    set.add(e.ref);
+    refsPerName.set(e.name, set);
+  }
+  return (name, ref) => ((refsPerName.get(name)?.size ?? 1) > 1 ? `${name}@${ref}` : name);
+}

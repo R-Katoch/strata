@@ -1941,6 +1941,9 @@ function boot(P) {
       sel.appendChild(anywhere);
       // Several branches of a deploy repo each describe every environment, and they drift.
       // The branch is part of the label whenever more than one describes the same one.
+      // The branch is shown only where it DISTINGUISHES something. Most estates keep one
+      // branch of one deploy repository, and "production@main" is then a detail that means
+      // nothing to the reader on every single row.
       const perName = {};
       for (const e of ENVS) perName[e.n] = (perName[e.n] || 0) + 1;
       for (const e of ENVS) {
