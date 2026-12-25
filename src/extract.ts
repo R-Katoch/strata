@@ -1200,10 +1200,59 @@ export function extractDefinitions(src: string, path: string): Hit[] {
     }
   }
   // ALTER TABLE x ADD COLUMN y
-  for (const m of src.matchAll(new RegExp(`alter\\s+table\\s+(${QUOTED}(?:\\.${QUOTED})?)[\\s\\S]{0,80}?add\\s+(?:column\\s+)?(${IDENT})`, "gi"))) {
-    const table = bare(m[1] ?? "");
+  // `IF NOT EXISTS` is part of the statement, not the column's name — and it is how every
+  // idempotent migration in this estate is written, so the column it guards was recorded 184
+  // times across the estate as a column called `if`.
+  /**
+   * The column name may be QUOTED, and one ALTER may add several.
+   *
+   * ClickHouse migrations here write `ADD COLUMN IF NOT EXISTS \`a__b__c\` ... , ADD COLUMN
+   * IF NOT EXISTS \`d__e\``. A bare-identifier pattern cannot match a quoted name, so the
+   * optional IF NOT EXISTS group backtracked and matched the word "if" as the column — and
+   * only ever the first of the several being added. The table is found once, then every ADD
+   * COLUMN in that statement is read.
+   */
+  const ALTER_HEAD = new RegExp(
+    `alter\\s+table\\s+(?:if\\s+exists\\s+)?(${QUOTED}(?:\\.${QUOTED})?)`, "gi");
+  const ADD_COL = new RegExp(
+    `add\\s+(?:column\\s+)?(?:if\\s+not\\s+exists\\s+)?(${QUOTED})`, "gi");
+  /**
+   * Scanned over text with the string VALUES blanked out.
+   *
+   * A quoted default is data, not schema, and reading it as schema invents columns out of
+   * prose: `ADD COLUMN note TEXT DEFAULT 'add column y'` recorded a column called `y`, and a
+   * semicolon inside a default (`DEFAULT 'a;b'`) ended the statement early and lost every
+   * column after it. Blanked character-for-character so every offset, and therefore every
+   * line number, still points at the real text. Only single quotes: in SQL double quotes and
+   * backticks are identifiers, and those ARE the column names.
+   */
+  const masked = src.replace(/'(?:[^']|'')*'/g, (m) => m.replace(/[^\n]/g, "?"));
+  const heads = [...masked.matchAll(ALTER_HEAD)];
+  for (let hi = 0; hi < heads.length; hi++) {
+    const head = heads[hi]!;
+    const table = bare(head[1] ?? "");
     if (!known(table)) continue;
-    hits.push({ table, column: (m[2] ?? "").toLowerCase(), kind: "DEFINES", line: line(m.index ?? 0), evidence: (m[0] ?? "").trim().slice(0, 120) });
+    const from = head.index + head[0].length;
+    // The statement ends at its semicolon — or at the next ALTER TABLE, because a script
+    // without terminators would otherwise hand this table the NEXT table's columns.
+    const semi = masked.indexOf(";", from);
+    const nextHead = heads[hi + 1]?.index ?? -1;
+    const ends = [semi, nextHead].filter((x) => x >= 0);
+    const stop = ends.length ? Math.min(...ends) : from + 400;
+    const body = masked.slice(from, stop);
+    for (const m of body.matchAll(ADD_COL)) {
+      const col = bare(m[1] ?? "");
+      // NOT a general SQL-word filter. `count`, `date`, `text`, `timestamp`, `age` and
+      // `order` are all legal unquoted column names in Postgres and all sit in SQL_WORDS, so
+      // screening against it silently deleted real columns — the same failure as the `if`
+      // this fix was written to stop, just spread wider. Only names that cannot be a column
+      // in this position are excluded, the same list the CREATE TABLE reader uses.
+      if (/^(primary|foreign|unique|constraint|check|index|key)$/i.test(col)) continue;
+      // The COLUMN's line. A multi-line ALTER adding four columns pointed all four at the
+      // ALTER, which sends a reader to the wrong line for three of them.
+      hits.push({ table, column: col, kind: "DEFINES", line: line(from + (m.index ?? 0)),
+        evidence: (head[0] + " " + m[0]).trim().slice(0, 120) });
+    }
   }
   // Sequelize / TypeORM: tableName: 'x' — maps a model file to a table even with no SQL in it.
   for (const m of src.matchAll(/tableName\s*:\s*["'`]([A-Za-z0-9_]+)["'`]/g)) {

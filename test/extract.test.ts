@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { extractSql, cteProjections } from "../src/extract.js";
+import { extractSql, cteProjections, extractDefinitions } from "../src/extract.js";
 import { impliedTables } from "../src/build.js";
 
 /**
@@ -469,4 +469,76 @@ test("a derived table's alias does not leak into another statement", () => {
   // rather than borrowing q2's answer.
   assert.ok(r.unsure.some((u) => /`u` names a subquery/.test(u.why) && /`bar`/.test(u.why)),
     "q1's u.bar must be reported as unresolved, not resolved through q2's u");
+});
+
+test("IF NOT EXISTS is not the name of the column it guards", () => {
+  // Every idempotent migration in this estate is written this way, so `if` was recorded as a
+  // column 184 times — and it showed up in the UI, listed under the table like a real field.
+  assert.deepEqual(
+    extractDefinitions("ALTER TABLE public.rider_shifts ADD COLUMN IF NOT EXISTS hub_id integer;", "m.sql")
+      .map((h) => `${h.table}.${h.column}`),
+    ["rider_shifts.hub_id"]);
+  assert.deepEqual(
+    extractDefinitions("ALTER TABLE IF EXISTS rider_shifts ADD COLUMN IF NOT EXISTS gig_shift_id int;", "m.sql")
+      .map((h) => `${h.table}.${h.column}`),
+    ["rider_shifts.gig_shift_id"]);
+  // The plain form still reads.
+  assert.deepEqual(
+    extractDefinitions("ALTER TABLE rider_shifts ADD COLUMN fleet_shift_id integer;", "m.sql")
+      .map((h) => `${h.table}.${h.column}`),
+    ["rider_shifts.fleet_shift_id"]);
+});
+
+test("a column whose name is an ordinary SQL word is still a column", () => {
+  // The IF NOT EXISTS fix first screened the name against SQL_WORDS, which silently deleted
+  // `count`, `date`, `text`, `timestamp`, `age` and `order` — all legal unquoted Postgres
+  // identifiers. That is the same failure it was written to stop, spread wider.
+  for (const col of ["count", "date", "text", "timestamp", "age", "order", "status"]) {
+    assert.deepEqual(
+      extractDefinitions(`ALTER TABLE orders ADD COLUMN ${col} integer;`, "m.sql")
+        .map((h) => h.column), [col], `${col} was dropped`);
+  }
+  // What cannot be a column in that position still is not one.
+  assert.deepEqual(
+    extractDefinitions("ALTER TABLE orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id);", "m.sql")
+      .map((h) => h.column).filter((c) => c === "constraint"), []);
+});
+
+test("a quoted column name, and every column one ALTER adds", () => {
+  // ClickHouse migrations here write backtick-quoted names and add several at once. A
+  // bare-identifier pattern could not match a quoted name, so the optional IF NOT EXISTS
+  // backtracked and recorded the word "if" — and only ever the first of the columns added.
+  const ch = "ALTER TABLE pidge_dwh.demand_orderentities\n"
+    + "ADD COLUMN IF NOT EXISTS `customer_detail__address__geohash` Nullable(String) AFTER `customer_detail__address__state`,\n"
+    + "ADD COLUMN IF NOT EXISTS `sender_detail__address__geohash` Nullable(String);";
+  assert.deepEqual(
+    extractDefinitions(ch, "m.sql").map((h) => `${h.table}.${h.column}`),
+    ["demand_orderentities.customer_detail__address__geohash",
+     "demand_orderentities.sender_detail__address__geohash"]);
+});
+
+test("a quoted value in an ALTER is data, not schema", () => {
+  // Each of these was verified broken before the fix: a default containing the words "add
+  // column" invented a column, a semicolon inside a default truncated the statement and lost
+  // every column after it, and a statement with no terminator took the NEXT table's columns.
+  assert.deepEqual(
+    extractDefinitions("ALTER TABLE orders ADD COLUMN note TEXT DEFAULT 'add column y', ADD COLUMN bar INT;", "m.sql")
+      .map((h) => `${h.table}.${h.column}`),
+    ["orders.note", "orders.bar"]);
+  assert.deepEqual(
+    extractDefinitions("ALTER TABLE orders ADD COLUMN note TEXT DEFAULT 'a;b', ADD COLUMN bar INT;", "m.sql")
+      .map((h) => `${h.table}.${h.column}`),
+    ["orders.note", "orders.bar"]);
+  assert.deepEqual(
+    extractDefinitions("ALTER TABLE orders ADD COLUMN a INT\nALTER TABLE riders ADD COLUMN b INT;", "m.sql")
+      .map((h) => `${h.table}.${h.column}`),
+    ["orders.a", "riders.b"]);
+});
+
+test("each added column reports its own line", () => {
+  // All four columns of a multi-line ALTER used to point at the ALTER's line.
+  assert.deepEqual(
+    extractDefinitions("ALTER TABLE orders\nADD COLUMN a INT,\nADD COLUMN b INT;", "m.sql")
+      .map((h) => `${h.column}:${h.line}`),
+    ["a:2", "b:3"]);
 });

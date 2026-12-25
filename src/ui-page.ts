@@ -115,12 +115,15 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 .gn.sel circle{stroke-width:4}
 .gn.sel text{font-weight:700}
 .gn:hover circle{stroke-width:4}
-.gn.faded{opacity:.18}
+/* Dimmed, not erased. At .18 a deliberate "Expand all" rendered ten nodes the viewer had
+   just asked for as unreadable grey smudges — the emphasis was fighting the request. These
+   read as clearly secondary while staying legible, which is what a focus state is for. */
+.gn.faded{opacity:.45}
 .gn.offenv{opacity:.13}
 .gn.offenv circle{stroke-dasharray:3 3}
 .ge{stroke:var(--line);stroke-width:1.5;fill:none;opacity:.75}
 .ge.hot{stroke:var(--accent);stroke-width:2.5;opacity:1}
-.ge.faded{opacity:.08}
+.ge.faded{opacity:.28}
 .ge.offenv{opacity:.06}
 .ge-lab{font-size:9px;fill:var(--muted);pointer-events:none;paint-order:stroke;
   stroke:var(--panel);stroke-width:3px}
@@ -218,7 +221,10 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 .rel:hover,.rel:focus-visible{background:var(--accent-soft);border-left-color:var(--accent);outline:none}
 .rel .ev{display:block;color:var(--muted);font:11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.more{background:none;border:0;color:var(--accent);cursor:pointer;font:inherit;font-size:12px;
+/* Scoped to the BUTTON. A details.more (the estate summary) carries the same class, so this
+   underline cascaded into every number, label, heading and paragraph inside it — a page of
+   body text drawn as though all of it were a link. Two components, one class name. */
+button.more{background:none;border:0;color:var(--accent);cursor:pointer;font:inherit;font-size:12px;
   padding:3px 8px;text-decoration:underline;text-underline-offset:2px}
 .kind{display:inline-block;padding:0 6px;border-radius:999px;font-size:10.5px;font-weight:700;
   letter-spacing:.03em;text-transform:uppercase;border:1px solid currentColor;margin-right:6px;
@@ -917,9 +923,23 @@ function boot(P) {
       x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y);
       x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y);
     }
-    const pad = 70;
-    const w = Math.max(360, x1 - x0 + pad * 2), h = Math.max(240, y1 - y0 + pad * 2);
-    view = { x: x0 - pad, y: y0 - pad, w: w, h: h };
+    /**
+     * The padding has to clear the LABELS, not the dots.
+     *
+     * Bounds were taken from node centres and padded by a fixed 70, so a node near the edge
+     * carrying a long name (PerformanceController.onRiderLogin) had its text cut in half
+     * by the canvas edge. A clipped label is worse than no label: it reads as a different,
+     * shorter name. The widest name on the canvas decides the side padding, and the top gets
+     * enough room for the text that sits above each circle.
+     */
+    // Measured against what is DRAWN. A label is capped at 26 characters plus an ellipsis,
+    // so measuring the raw name let one very long symbol inflate the padding far past
+    // anything on screen and shrink every other node for nothing.
+    let widest = 0;
+    for (const id of live.keys()) widest = Math.max(widest, Math.min(27, (P.L[id] || "").length));
+    const padX = Math.max(70, widest * 3.6), padY = 70;
+    const w = Math.max(360, x1 - x0 + padX * 2), h = Math.max(240, y1 - y0 + padY * 2);
+    view = { x: x0 - padX, y: y0 - padY, w: w, h: h };
     apply();
   }
   function apply() {
@@ -944,6 +964,51 @@ function boot(P) {
         if (e.b === selected) near.add(e.a);
       }
     }
+    /**
+     * Two nodes with the same name on one canvas are indistinguishable.
+     *
+     * A service or a function indexed on both master and a dev branch draws twice, and both
+     * circles read "pidge_backend" — so the canvas silently shows the same thing twice and
+     * the viewer has no way to tell which is which. The branch is what differs, so where a
+     * name repeats, the branch is what gets shown. Names that appear once stay clean.
+     */
+    /**
+     * Object.create(null), not {}.
+     *
+     * A node whose label is "__proto__" writes straight onto Object.prototype through a
+     * plain object literal, and every other plain-object lookup on the page is corrupted for
+     * the rest of the session. This tool indexes whatever an organisation's code contains,
+     * so "a symbol will never be called that" is not an assumption it may make.
+     */
+    const labelCount = Object.create(null), labelRepos = Object.create(null),
+      labelRefs = Object.create(null);
+    for (const id of live.keys()) {
+      const n = P.L[id];
+      labelCount[n] = (labelCount[n] || 0) + 1;
+      (labelRepos[n] = labelRepos[n] || Object.create(null))[repoOf(id) || ""] = 1;
+      (labelRefs[n] = labelRefs[n] || Object.create(null))[refOf(id) || ""] = 1;
+    }
+    /**
+     * Say whichever of repo and branch actually tells the two apart.
+     *
+     * The branch alone does not: "master" exists in every repository, so two different
+     * functions of the same name in two different services both came back "@master" and
+     * stayed identical — now reading as one thing drawn twice, which is worse than the
+     * ambiguity it replaced. Where the repos differ, the repo is the answer; where only the
+     * branches differ, the branch is; where both do, both.
+     */
+    const tellApart = function (id) {
+      const n = P.L[id];
+      if (labelCount[n] < 2) return "";
+      const repo = repoOf(id) || "", ref = refOf(id) || "";
+      const manyRepos = Object.keys(labelRepos[n]).length > 1;
+      const manyRefs = Object.keys(labelRefs[n]).length > 1;
+      if (manyRepos && manyRefs && repo && ref) return "  @" + repo + "@" + ref;
+      if (manyRepos && repo) return "  @" + repo;
+      if (manyRefs && ref) return "  @" + ref;
+      return "";
+    };
+
     const gEdges = mk("g", {}), gLabels = mk("g", {}), gNodes = mk("g", {});
     for (const e of es) {
       const A = live.get(e.a), B = live.get(e.b);
@@ -973,7 +1038,8 @@ function boot(P) {
         fill: id === selected ? "var(--accent-soft)" : "var(--panel)" }));
       const label = P.L[id];
       const t = mk("text", { x: p.x, y: p.y - r - 5, "text-anchor": "middle" });
-      t.textContent = label.length > 26 ? label.slice(0, 25) + "…" : label;
+      const shown = label.length > 26 ? label.slice(0, 25) + "…" : label;
+      t.textContent = shown + tellApart(id);
       g.appendChild(t);
       const title = document.createElementNS(NS, "title");
       title.textContent = k + "  " + label + (where(id) ? "  -  " + where(id) : "");
@@ -1026,14 +1092,33 @@ function boot(P) {
 
   // How wide the viewBox has to be before a level of detail is dropped. Wider means further
   // away, so bigger numbers are coarser.
-  const ZOOM_TABLES = 2600;
-  const ZOOM_COLUMNS = 900;
-  const ZOOM_FUNCTIONS = 420;
+  /**
+   * How far in you have zoomed, as a FRACTION of the whole estate — not in pixels.
+   *
+   * These were absolute widths (2600, 900, 420), which said that every organisation's map
+   * happens to be the size of this one. An estate of five services lays out in a small span
+   * and would have opened already zoomed into its tables; one of five hundred spans a huge
+   * area and could never have reached them. Worse, the fit had to hold the view DELIBERATELY
+   * wider than the content so the level would not change underneath it, which is why the map
+   * opened as an unreadable cluster in the middle of an empty canvas.
+   *
+   * A fraction of the fitted width has neither problem: it means the same thing on any
+   * estate, and the fit is then free to actually fit.
+   */
+  // The same thresholds the absolute widths encoded (2600, 900 and 420 against the 2704 the
+  // old fit was forced to), expressed as the fractions they always were.
+  const ZOOM_TABLES = 0.96;
+  const ZOOM_COLUMNS = 0.333;
+  const ZOOM_FUNCTIONS = 0.155;
+  /** The width at which the whole estate is on screen. Set by the first fit. */
+  let mapBaseW = 0;
 
   function mapLevel() {
-    if (view.w > ZOOM_TABLES) return 0;
-    if (view.w > ZOOM_COLUMNS) return 1;
-    if (view.w > ZOOM_FUNCTIONS) return 2;
+    if (!mapBaseW) return 0;
+    const seen = view.w / mapBaseW;
+    if (seen > ZOOM_TABLES) return 0;
+    if (seen > ZOOM_COLUMNS) return 1;
+    if (seen > ZOOM_FUNCTIONS) return 2;
     return 3;
   }
 
@@ -1409,6 +1494,9 @@ function boot(P) {
     mapSel = null;
     selected = null;
     if (!mapPos.size) seedMap();
+    // Forget the previous baseline. Carried over from a session that drilled into functions,
+    // it made the map re-open already zoomed in, under a message promising the overview.
+    mapBaseW = 0;
     view = { x: -1500, y: -1500, w: 3000, h: 3000 };
     apply();
     settleMap();
@@ -1659,23 +1747,47 @@ function boot(P) {
 
   function fitMap() {
     const v = mapView();
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (const nd of v.nodes) {
-      const p = mapPos.get(mapKey(nd.k, nd.i));
-      if (!p) continue;
-      x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y);
-      x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y);
-    }
-    if (!isFinite(x0)) return;
+    /**
+     * Measured from the SERVICES, whatever level is on screen.
+     *
+     * Measuring the drawn node set made the baseline depend on the level, and the level
+     * depend on the baseline: zooming in added tables, the tables widened the extent, the
+     * wider extent made the view look more zoomed in still, and one scroll notch ratcheted
+     * through two levels. The services are the estate, they are present at every level, and
+     * their extent is therefore a constant of the layout rather than of the view.
+     */
+    const bounds = function (onlyServices) {
+      let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
+      for (const nd of v.nodes) {
+        if (onlyServices && nd.k !== "sv") continue;
+        const p = mapPos.get(mapKey(nd.k, nd.i));
+        if (!p) continue;
+        a = Math.min(a, p.x); b = Math.min(b, p.y);
+        c = Math.max(c, p.x); d = Math.max(d, p.y);
+      }
+      return { x0: a, y0: b, x1: c, y1: d };
+    };
+    // Services first, because their extent does not move when the level changes. If a filter
+    // leaves none on screen, fall back to whatever IS drawn — a fit that silently does
+    // nothing while content sits off-screen is worse than one measured from the wrong set.
+    let bb = bounds(true);
+    if (!isFinite(bb.x0)) bb = bounds(false);
+    if (!isFinite(bb.x0)) return;
+    const x0 = bb.x0, y0 = bb.y0, x1 = bb.x1, y1 = bb.y1;
     const pad = 110;
-    // Only fit while zoomed OUT. Once a reader has zoomed in to see tables, refitting would
-    // pull them straight back out again, and the zoom control would feel broken.
-    if (view.w <= ZOOM_TABLES) return;
-    // Fitting must not CHANGE the level. Shrinking the view to hug the services dropped it
-    // below the tables threshold, so the map opened one level in and the first scroll looked
-    // like it did nothing.
-    const w = Math.max(ZOOM_TABLES * 1.04, x1 - x0 + pad * 2);
-    const h = Math.max(420, (y1 - y0 + pad * 2) * (w / Math.max(1, x1 - x0 + pad * 2)));
+    const w = Math.max(360, x1 - x0 + pad * 2);
+    const h = Math.max(420, y1 - y0 + pad * 2);
+    /**
+     * The estate's extent and the reader's viewport are two different things.
+     *
+     * mapBaseW is a property of the LAYOUT — how wide the whole estate is — so it tracks
+     * the layout as it settles, zoomed in or not. The view is only moved when the reader has
+     * not zoomed in, because refitting under them would undo the zoom. Updating both together
+     * made the ratio snap back to 1 after every refit, so zooming never reached the tables.
+     */
+    const zoomedIn = mapBaseW > 0 && view.w <= mapBaseW * ZOOM_TABLES;
+    mapBaseW = w;
+    if (zoomedIn) return;
     const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
     view = { x: cx - w / 2, y: cy - h / 2, w: w, h: h };
     apply();
@@ -1957,17 +2069,20 @@ function boot(P) {
       anywhere.value = "";
       anywhere.textContent = "show everything";
       sel.appendChild(anywhere);
-      // Several branches of a deploy repo each describe every environment, and they drift.
-      // The branch is part of the label whenever more than one describes the same one.
-      // The branch is shown only where it DISTINGUISHES something. Most estates keep one
-      // branch of one deploy repository, and "production@main" is then a detail that means
-      // nothing to the reader on every single row.
-      const perName = {};
-      for (const e of ENVS) perName[e.n] = (perName[e.n] || 0) + 1;
+      // One entry per ENVIRONMENT, not per environment-and-branch.
+      //
+      // Several branches of a deploy repository each describe every environment, so the rows
+      // arrive as a cross product and the menu read "gcp-dev @ argo-master", "gcp-dev @
+      // argo-dev", "gcp-production @ argo-dev" — as if those were six more environments than
+      // exist. They are one environment described twice. The reader picks a place things run;
+      // which branch the description was read from is not a choice they can make sense of,
+      // and on an estate with one deploy branch it is noise on every row. Where the branches
+      // disagree, the detail panel says so.
       for (const e of ENVS) {
+        if (!e.p) continue;
         const o = document.createElement("option");
         o.value = e.n + "@" + e.ref;
-        o.textContent = perName[e.n] > 1 ? e.n + " @ " + e.ref : e.n;
+        o.textContent = e.n;
         if (envFilter === o.value) o.selected = true;
         sel.appendChild(o);
       }

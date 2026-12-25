@@ -102,7 +102,7 @@ interface Packed {
      * `u` counts the apps that could not be matched to an indexed repository, so a sparse
      * environment reads as "the index does not cover these" rather than "nothing runs here".
      */
-    ev: Array<{ n: string; ref: string; cluster?: string; sv: number[]; u: number }>;
+    ev: Array<{ n: string; ref: string; p?: 1; cluster?: string; sv: number[]; u: number }>;
   };
   /**
    * Unreferenced constants left out, per repository.
@@ -205,8 +205,29 @@ function buildMap(
   // counted, so a thin environment is readably "not covered" rather than "not running".
   const envs = servicesByEnvironment(ix, appDirsOf(g), aliases);
   const unmatched = Number(/^(\d+) app/.exec(envs.blindSpots[0] ?? "")?.[1] ?? 0);
+  /**
+   * Which branch's description of an environment is the one to show.
+   *
+   * Several branches of a deploy repository each describe every environment, so the rows
+   * come as a cross product — "gcp-dev @ argo-master", "gcp-dev @ argo-dev" — which reads as
+   * though those were different environments. They are not: they are one environment, written
+   * down twice. The reader's first-declared branch wins, the same rule `strata environments`
+   * follows, and the others stay in the data so the detail panel can still show where they
+   * disagree.
+   */
+  const refOrder = ix.refs.map((r) => r.ref);
+  const rank = (ref: string): number => {
+    const i = refOrder.indexOf(ref);
+    return i < 0 ? Number.MAX_SAFE_INTEGER : i;
+  };
+  const primary = new Map<string, string>();
+  for (const e of envs.result) {
+    const held = primary.get(e.environment);
+    if (held === undefined || rank(e.ref) < rank(held)) primary.set(e.environment, e.ref);
+  }
   const ev = envs.result.map((e) => ({
     n: e.environment, ref: e.ref,
+    ...(primary.get(e.environment) === e.ref ? { p: 1 as const } : {}),
     ...(e.cluster ? { cluster: e.cluster } : {}),
     sv: e.repos.map((r) => svIndex.get(r)).filter((i): i is number => i !== undefined).sort((a, b) => a - b),
     u: unmatched,
