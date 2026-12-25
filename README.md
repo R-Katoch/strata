@@ -49,9 +49,11 @@ out; every relationship in the panel carries the file and line it was read from.
 |---|:--:|:--:|:--:|:--:|:--:|
 | TypeScript / JavaScript | yes | yes | **yes** | yes | yes |
 | Python | yes | yes | — | yes | yes |
-| Java · Kotlin · Scala | yes | yes | — | — | — |
-| Go · C# · Rust | yes | yes | — | — | — |
-| Ruby · PHP | yes | yes | — | — | — |
+| Java · Kotlin · Scala · Groovy | yes | yes | — | — | — |
+| Go · C# · Rust · C/C++ | yes | yes | — | — | — |
+| Ruby · PHP · Elixir · Perl | yes | yes | — | — | — |
+| Swift · Dart · Lua | yes | yes | — | — | — |
+| Shell | yes | yes | — | — | — |
 | SQL files | yes | — | — | — | — |
 
 A dash is a capability that is **absent, not partial**. A half-right call graph reports a blast
@@ -64,8 +66,14 @@ text.
 |---|:--:|:--:|
 | PostgreSQL | yes | yes |
 | MySQL / MariaDB | yes | yes |
-| MongoDB | yes | yes, including nested fields |
+| MongoDB | yes, sampled | yes, including nested fields |
 | ClickHouse | yes | yes |
+| SQL Server / Azure SQL | yes | — |
+| SQLite | yes, no driver to install | — |
+| Elasticsearch / OpenSearch | yes, mappings as dotted fields | — |
+
+An engine with no adapter is **named** rather than skipped: its code facts are still indexed,
+and only the schema that would settle an ambiguous column name is missing.
 
 Schema reads touch `information_schema` only. `strata dispatch` is the single command that
 reads values, and only from columns whose name says they hold a route. Both are read-only at
@@ -148,11 +156,32 @@ each service makes, and which calls reach which service.
 **Pipeline** — Kafka topics produced and consumed, which services those topics join, the
 warehouse tables they land in, and the source table a change-data-capture topic mirrors. This
 is how "where does this data come from" becomes answerable.
+**Deployment** — what each service is actually given to run with, per environment: every
+environment variable resolved to its value, the image, the secrets it mounts, and which apps
+each environment enables. Read from Helm charts and ArgoCD, Kustomize overlays, plain
+Kubernetes manifests or Compose files, whichever the estate uses.
 
 The data layer covers **Mongo as well as SQL**: `this.orderModel.findOne({ reference_id })` is a
 fact about the `order` collection and its fields, indexed beside the SQL ones so one question
 covers both. Model names normalise (`orderModel`, `OrderEntity` → `order`) so the same
 collection named two ways in two repositories is one entity.
+
+The deployment layer is what finishes the other three. Code says `process.env.ORDER_TOPIC`
+and stops; only the deploy repository knows that in production the variable carries
+`prod.public.orders`. With it resolved, a Kafka topic the code never named becomes a real
+topic, a `*_URL` variable becomes the service it reaches, and the stream and service graphs
+join across a gap that no amount of reading the code can cross:
+
+```
+strata env ORDER_TOPIC
+  dev@main         orders-api  = dev.public.orders
+  production@main  orders-api  = prod.public.orders
+```
+
+A value is never invented. A template expression this cannot evaluate exactly is reported
+unresolved **with the values path it wanted**; a variable behind a `{{ if }}` the values
+cannot settle is reported with its condition rather than claimed present; and an environment
+that syncs from a branch the index did not read says so on every answer it appears in.
 
 They are joined: every data fact is attributed to the function containing it. That is the
 difference between an answer you can act on and one you have to go and investigate —
@@ -179,6 +208,11 @@ strata lineage rider_shifts                        # source -> topic -> consumer
 strata pipeline                                    # every topic and warehouse sink
 strata streams                                     # which services a Kafka topic joins
 strata branches smart_allocation                   # what runs only when a config value is set
+strata environments                                # every environment, and what each runs
+strata deploy rider-performance                    # one app's variables, across environments
+strata env KAFKA_BROKERS                           # what a variable is set to, wherever it is
+strata env-diff dev production                     # which apps are on in one and not the other
+strata dispatch                                    # read config VALUES that name a route
 strata catalog                                     # read schema, settling ambiguous columns
 strata status                                      # what is indexed, and how stale
 ```
