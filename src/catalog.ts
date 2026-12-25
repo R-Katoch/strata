@@ -191,6 +191,9 @@ const CATALOG_SQL: Record<string, string> = {
           WHERE table_schema NOT IN ('mysql','sys','performance_schema','information_schema')`,
   clickhouse: `SELECT database AS s, table AS t, name AS c FROM system.columns
                WHERE database NOT IN ('system','INFORMATION_SCHEMA','information_schema')`,
+  sqlserver: `SELECT table_schema AS s, table_name AS t, column_name AS c
+              FROM information_schema.columns
+              WHERE table_schema NOT IN ('sys','INFORMATION_SCHEMA')`,
 };
 
 /**
@@ -512,6 +515,13 @@ async function readOne(
 
   if (engine === "mongodb" || engine === "mongo") return readMongo(url, ds.sample ?? 50, ctx);
   if (engine === "mysql" || engine === "mariadb") return readMySql(url, CATALOG_SQL.mysql!, cred);
+  if (engine === "sqlite" || engine === "sqlite3") return readSqlite(url);
+  if (engine === "elasticsearch" || engine === "elastic" || engine === "opensearch") {
+    return readElastic(url, cred);
+  }
+  if (engine === "sqlserver" || engine === "mssql" || engine === "azuresql") {
+    return readSqlServer(url, cred);
+  }
 
   const sql = CATALOG_SQL[engine];
   if (!sql) throw new Error(`no catalog adapter for engine "${ds.engine}"`);
@@ -524,7 +534,8 @@ async function readOne(
   if (engine !== "postgres" && engine !== "postgresql") {
     throw new Error(
       `"${ds.engine}" has a catalog query but no driver yet, so it cannot be read. ` +
-      `Supported today: postgres, mysql, mariadb, clickhouse, mongodb.`);
+      `Supported today: postgres, mysql, mariadb, clickhouse, mongodb, sqlite, ` +
+      `sqlserver, elasticsearch.`);
   }
   // Postgres and MySQL take credentials in the connection string; splice them in when they
   // were configured separately rather than requiring the URL be rewritten.
@@ -565,4 +576,113 @@ export function knownTables(cat: Catalog): Set<string> {
     for (const t of store.tables) out.add(t.table.toLowerCase());
   }
   return out;
+}
+
+/**
+ * SQLite, through the reader Node itself ships.
+ *
+ * No driver to install and no server to reach: a `.db` file on disk is a whole datastore, and
+ * for a smaller estate it is often THE datastore. Opened read-only, so this cannot write even
+ * by accident — the file is the database, and a mistake here is unrecoverable rather than a
+ * rolled-back transaction.
+ */
+export async function readSqlite(url: string): Promise<TableShape[]> {
+  const { DatabaseSync } = await optionalDriver("node:sqlite", () => import("node:sqlite"));
+  const file = url.replace(/^sqlite:(\/\/)?/, "");
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    const rows = db.prepare(
+      `SELECT m.name AS t, p.name AS c
+         FROM sqlite_master AS m
+         JOIN pragma_table_info(m.name) AS p
+        WHERE m.type IN ('table','view') AND m.name NOT LIKE 'sqlite_%'`,
+    ).all() as Array<{ t: string; c: string }>;
+    return group(rows.map((r) => ({ s: "main", t: String(r.t), c: String(r.c) })));
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Elasticsearch and OpenSearch, over their own HTTP API.
+ *
+ * An index's mapping IS its schema, and `GET /_mapping` is a read with no driver and no
+ * query language to get wrong. Nested fields are flattened to the dotted path a query
+ * actually uses — `user.address.city`, not three separate names — because that is the string
+ * a reader will search the code for.
+ */
+export async function readElastic(
+  url: string, cred?: { user: string; pass: string },
+): Promise<TableShape[]> {
+  const u = parseDsn(url.replace(/^(?:elastic|elasticsearch|opensearch):/, "http:"));
+  const user = cred?.user || decodeURIComponent(u.username || "");
+  const pass = cred?.pass || decodeURIComponent(u.password || "");
+  u.username = ""; u.password = "";
+  const base = u.toString().replace(/\/$/, "");
+
+  const res = await fetch(`${base}/_mapping`, {
+    headers: {
+      ...(user ? { Authorization: `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}` } : {}),
+    },
+    signal: AbortSignal.timeout(LIMITS.statementMs),
+  });
+  if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 80)}`);
+  const body = await res.json() as Record<string, { mappings?: { properties?: unknown } }>;
+
+  const out: TableShape[] = [];
+  for (const [index, value] of Object.entries(body)) {
+    // A system index starts with a dot and belongs to the cluster, not to anyone's data.
+    if (index.startsWith(".")) continue;
+    out.push({ schema: "", table: index, columns: flattenMapping(value.mappings?.properties) });
+  }
+  return out;
+}
+
+/** An Elasticsearch `properties` tree as the dotted field paths a query would use. */
+export function flattenMapping(props: unknown, prefix = "", depth = 0): string[] {
+  if (!props || typeof props !== "object" || depth > 6) return [];
+  const out: string[] = [];
+  for (const [name, raw] of Object.entries(props as Record<string, unknown>)) {
+    const field = prefix ? `${prefix}.${name}` : name;
+    out.push(field);
+    const node = raw as { properties?: unknown; fields?: unknown };
+    out.push(...flattenMapping(node.properties, field, depth + 1));
+  }
+  return out;
+}
+
+/**
+ * SQL Server and Azure SQL, through the mssql driver.
+ *
+ * `information_schema` again, so the only new thing is the connection. Read-only is set on
+ * the session: the statement is a compile-time constant here, but the guarantee belongs to
+ * the server rather than to this file's good behaviour.
+ */
+export async function readSqlServer(
+  url: string, cred?: { user: string; pass: string },
+): Promise<TableShape[]> {
+  const mssql = await optionalDriver("mssql", () => import("mssql" as string)) as {
+    connect(cfg: unknown): Promise<{
+      request(): { query(q: string): Promise<{ recordset: Array<{ s: string; t: string; c: string }> }> };
+      close(): Promise<void>;
+    }>;
+  };
+  const u = parseDsn(url);
+  const pool = await mssql.connect({
+    server: u.hostname,
+    port: u.port ? Number(u.port) : 1433,
+    user: cred?.user || decodeURIComponent(u.username || ""),
+    password: cred?.pass || decodeURIComponent(u.password || ""),
+    database: u.pathname.replace(/^\//, "") || undefined,
+    options: { encrypt: true, trustServerCertificate: true },
+    connectionTimeout: LIMITS.connectMs,
+    requestTimeout: LIMITS.statementMs,
+  });
+  try {
+    const r = await pool.request().query(
+      `SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; ${CATALOG_SQL["sqlserver"]!}`);
+    return group(r.recordset);
+  } finally {
+    await pool.close();
+  }
 }

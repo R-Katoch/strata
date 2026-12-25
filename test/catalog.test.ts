@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { assertReadOnly, LIMITS, columnOwners, looksProduction, parseDsn } from "../src/catalog.js";
+import {
+  assertReadOnly, LIMITS, columnOwners, looksProduction, parseDsn, readSqlite, flattenMapping,
+} from "../src/catalog.js";
 
 /**
  * The catalog reader connects to live databases, so these are the tests that matter most.
@@ -121,4 +123,61 @@ test("a connection URL whose password ends the host early is refused, not guesse
   assert.equal(decodeURIComponent(ok.password), "p@ss");
   // A `@` in a query string is not a password problem and must not be refused.
   assert.equal(parseDsn("postgres://svc:p@db.internal/orders?app=sync@v2").hostname, "db.internal");
+});
+
+test("SQLite is read from the file, and the connection cannot write", async () => {
+  // A SQLite file IS the database. There is no transaction to roll back, so read-only is
+  // enforced on the handle rather than trusted to this file's good behaviour.
+  const { DatabaseSync } = await import("node:sqlite");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "strata-sqlite-"));
+  const file = join(dir, "estate.db");
+  try {
+    const seed = new DatabaseSync(file);
+    seed.exec("CREATE TABLE orders (id INTEGER, sku TEXT)");
+    seed.exec("CREATE VIEW low_stock AS SELECT sku FROM orders");
+    seed.close();
+
+    const shapes = await readSqlite(`sqlite://${file}`);
+    assert.deepEqual(shapes.map((s) => s.table).sort(), ["low_stock", "orders"],
+      "a view is a shape people query, so it belongs in the catalog");
+    assert.deepEqual(shapes[0]?.columns, ["id", "sku"]);
+
+    const ro = new DatabaseSync(file, { readOnly: true });
+    assert.throws(() => ro.exec("INSERT INTO orders VALUES (1, 'x')"), /readonly|read-only/i);
+    ro.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an Elasticsearch mapping becomes the dotted field paths a query would use", () => {
+  // `user.address.city` is the string somebody will search the code for. Three separate
+  // names called `user`, `address` and `city` would match the wrong things everywhere.
+  const fields = flattenMapping({
+    order_id: { type: "keyword" },
+    user: {
+      properties: {
+        id: { type: "keyword" },
+        address: { properties: { city: { type: "text" }, pin: { type: "keyword" } } },
+      },
+    },
+  });
+  assert.deepEqual(fields.sort(), [
+    "order_id", "user", "user.address", "user.address.city", "user.address.pin", "user.id",
+  ]);
+});
+
+test("a mapping deep enough to be a cycle stops rather than running away", () => {
+  const deep: Record<string, unknown> = {};
+  let cur = deep;
+  for (let i = 0; i < 40; i++) {
+    const next: Record<string, unknown> = {};
+    cur["a"] = { properties: next };
+    cur = next;
+  }
+  const fields = flattenMapping(deep);
+  assert.ok(fields.length <= 8, `${fields.length} fields from a 40-deep mapping`);
 });

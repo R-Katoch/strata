@@ -76,6 +76,11 @@ const ENGINES: Array<[RegExp, string]> = [
   [/\b(REDIS)/, "redis"],
   [/\b(ELASTIC|OPENSEARCH)/, "elasticsearch"],
   [/\b(TIMESCALE|TSDB)/, "postgres"],
+  [/\b(SQLITE|SQLITE3)/, "sqlite"],
+  [/\b(SQLSERVER|MSSQL|AZURESQL)/, "sqlserver"],
+  [/\b(CASSANDRA|SCYLLA)/, "cassandra"],
+  [/\b(DYNAMO|DYNAMODB)/, "dynamodb"],
+  [/\b(ORACLE)/, "oracle"],
 ];
 /**
  * A connection variable ENDS with a connection word.
