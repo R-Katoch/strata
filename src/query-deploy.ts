@@ -19,6 +19,8 @@ export interface DeployRow {
   name: string;
   value?: string;
   unresolved?: string;
+  /** The guard around it, when the template made it conditional. */
+  conditional?: string;
   where: string;
 }
 
@@ -174,6 +176,7 @@ function toRow(r: ResolvedEnvVar): DeployRow {
     repo: r.repo, ref: r.ref, app: r.app, environment: r.environment, name: r.name,
     ...(r.value !== undefined ? { value: r.value } : {}),
     ...(r.unresolved ? { unresolved: r.unresolved } : {}),
+    ...(r.conditional ? { conditional: r.conditional } : {}),
     where: `${r.path}:${r.line}`,
   };
 }
@@ -282,6 +285,16 @@ export function appOfFile(repo: string, file: string): string[] {
   return [...names];
 }
 
+/**
+ * Variable names that plausibly carry a topic or a queue.
+ *
+ * The stream layer records an ALL-CAPS token when the code names its topic by a variable.
+ * Substituting ANY variable of that name risks joining two services through something that
+ * is not a topic at all — a region, a log level — so a substitution has to come from a name
+ * that is at least about messaging.
+ */
+export const MESSAGING_VAR = /(?:TOPIC|QUEUE|STREAM|SUBJECT|CHANNEL|EXCHANGE|SQS|KAFKA|PUBSUB)/;
+
 export function resolveEnvFor(ix: Index, repo: string, file: string, name: string): EnvResolution {
   const d = ix.deploy;
   if (!d) return { how: "unset", byEnv: {}, apps: [] };
@@ -336,12 +349,19 @@ function byEnvOf(rows: ResolvedEnvVar[]): Record<string, string> {
  */
 export function attributeWorkloads(
   ix: Index, appDirs: Map<string, Set<string>>, aliases: Record<string, string> = {},
-): { repoOf: Map<string, string>; unattributed: string[]; suggestions: Array<[string, string]> } {
+): {
+  repoOf: Map<string, string>;
+  unattributed: string[];
+  suggestions: Array<[string, string]>;
+  conflicts: Array<[string, string[]]>;
+} {
   const repoOf = new Map<string, string>();
   const unattributed = new Set<string>();
   const suggestions: Array<[string, string]> = [];
+  /** Apps more than one rule claims, for different repos. Reported, never resolved by order. */
+  const conflicts: Array<[string, string[]]> = [];
   const d = ix.deploy;
-  if (!d) return { repoOf, unattributed: [], suggestions: [] };
+  if (!d) return { repoOf, unattributed: [], suggestions: [], conflicts: [] };
 
   const repos = [...new Set(ix.refs.map((r) => r.repo))];
   for (const w of d.workloads) {
@@ -362,8 +382,20 @@ export function attributeWorkloads(
     const declared = names.map((n) => aliases[n]).find(Boolean)
       ?? (w.image ? aliases[w.image.split("/").pop()!.split(":")[0]!] : undefined);
 
-    const hit = declared ?? bySegment ?? byName ?? byDir;
-    if (hit) { repoOf.set(key, hit); continue; }
+    if (declared) { repoOf.set(key, declared); continue; }
+
+    // Where the rules DISAGREE there is no answer, only two candidates. Taking the first in
+    // rule order would silently prefer one repo over another on nothing but ordering — and a
+    // workload put in the wrong repo lands a service in an environment it does not run in.
+    // Sorted so the report is the same on every run — a list that reorders between builds
+    // reads as a change when nothing changed.
+    const voted = ([...new Set([bySegment, byName, byDir].filter(Boolean))] as string[]).sort();
+    if (voted.length === 1) { repoOf.set(key, voted[0]!); continue; }
+    if (voted.length > 1) {
+      for (const n of names) unattributed.add(n);
+      conflicts.push([key, voted]);
+      continue;
+    }
 
     for (const n of names) unattributed.add(n);
     // A near-miss is OFFERED, never applied. `data-pipeline` is almost certainly
@@ -375,6 +407,7 @@ export function attributeWorkloads(
     repoOf,
     unattributed: [...unattributed].sort(),
     suggestions: [...new Map(suggestions).entries()].sort((a, b) => a[0].localeCompare(b[0])),
+    conflicts,
   };
 }
 
@@ -404,7 +437,7 @@ export function servicesByEnvironment(
       blindSpots: ["no deployment repo is indexed — add it to graph.yml and run `strata build`"],
     };
   }
-  const { repoOf, unattributed, suggestions } = attributeWorkloads(ix, appDirs, aliases);
+  const { repoOf, unattributed, suggestions, conflicts } = attributeWorkloads(ix, appDirs, aliases);
   const byEnv = new Map<string, { ref: string; cluster?: string; repos: Set<string> }>();
   for (const e of d.environments) {
     const k = `${e.name}@${e.ref}`;
@@ -439,7 +472,14 @@ export function servicesByEnvironment(
     blindSpots.push(`${suggestions.length} of those look like an indexed repository under ` +
       `another name. Declare them under \`patterns.deployAliases\` in graph.yml and they ` +
       `join the graph — nothing is matched on a resemblance: ` +
-      suggestions.slice(0, 6).map(([a, r]) => `${a}: ${r}`).join(", "));
+      suggestions.slice(0, 6).map(([a, r]) => `${a}: ${r}`).join(", ") +
+      `${suggestions.length > 6 ? `, and ${suggestions.length - 6} more` : ""}`);
+  }
+  if (conflicts.length) {
+    blindSpots.push(`${conflicts.length} app(s) could belong to more than one indexed ` +
+      `repository and none was chosen — declare them under \`patterns.deployAliases\`: ` +
+      conflicts.slice(0, 6).map(([a, rs]) => `${a} (${rs.join(" or ")})`).join(", ") +
+      `${conflicts.length > 6 ? `, and ${conflicts.length - 6} more` : ""}`);
   }
   return { result, freshness: [], blindSpots };
 }

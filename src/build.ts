@@ -11,7 +11,7 @@ import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symb
 import { extractApi, linkCalls, type Endpoint, type Outbound, type Link } from "./api.js";
 import { extractMongo } from "./mongo.js";
 import { extractDeploy, isDeployPath, type DeployFacts } from "./deploy.js";
-import { resolveEnvFor } from "./query-deploy.js";
+import { resolveEnvFor, MESSAGING_VAR } from "./query-deploy.js";
 import { extractPipeline, type Topic, type Sink, type Source } from "./pipeline.js";
 import { loadCatalog, columnOwners, type Catalog } from "./catalog.js";
 import { redact, findsSecret } from "./redact.js";
@@ -604,6 +604,11 @@ function resolveTopicVars(ix: Index, topics: Topic[]): Topic[] {
     if (!/^[A-Z][A-Z0-9_]{2,}$/.test(t.topic)) continue;
     const r = resolveEnvFor(ix, t.repo, t.file, t.topic);
     if (r.how !== "app" && r.how !== "unambiguous") continue;
+    // The file's OWN deployment is evidence enough. A value that merely happens to agree
+    // across every other app is weaker, so it additionally has to come from a variable whose
+    // name is about messaging — otherwise an unrelated setting could join two services that
+    // never speak.
+    if (r.how === "unambiguous" && !MESSAGING_VAR.test(t.topic)) continue;
     for (const [envRef, value] of Object.entries(r.byEnv)) {
       const environment = envRef.slice(0, envRef.indexOf("@"));
       const key = `${t.repo}|${t.file}|${t.line}|${t.role}|${value}`;

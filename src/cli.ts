@@ -1106,7 +1106,8 @@ async function main(): Promise<number> {
       show(a, a.result.length
         ? [`${argv[1]} is set in ${a.result.length} place(s):`, ``,
            ...cut(a.result.map((r) => `  ${`${r.environment}@${r.ref}`.padEnd(30)} ${r.app.padEnd(28)} ` +
-             `${r.value !== undefined ? `= ${r.value}` : `-- ${r.unresolved}`}`), limit, "setting(s)")]
+             `${r.value !== undefined ? `= ${r.value}` : `-- ${r.unresolved}`}` +
+             `${r.conditional ? `   [only when ${r.conditional}]` : ""}`), limit, "setting(s)")]
         : [`${argv[1]} is not set by any indexed deployment.`], json);
       return 0;
     }

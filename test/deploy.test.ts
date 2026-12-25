@@ -248,8 +248,11 @@ test("every fact carries the deploy branch it came from", () => {
   assert.equal(f.environments.every((e) => e.ref === "argo-dev"), true);
 });
 
-test("a template is scanned, not parsed — its control flow is not YAML", () => {
-  const w = readTemplate("gitops", "main", "t.yaml", `kind: Deployment
+test("a guarded variable is dropped where its guard is false", () => {
+  // `{{- if .Values.debug }}` means the variable exists in SOME environments. Reporting it
+  // present everywhere is a claim about the running container that is simply false, and the
+  // reader cannot see the guard from the answer.
+  const body = `kind: Deployment
 metadata:
   name: api
 spec:
@@ -263,8 +266,84 @@ spec:
               value: "on"
             {{- end }}
             - name: PORT
+              value: "8080"`;
+  assert.deepEqual(readTemplate("g", "m", "t.yaml", body, {})[0]?.env.map((e) => e.name),
+    ["PORT"]);
+  assert.deepEqual(
+    readTemplate("g", "m", "t.yaml", body, { debug: true })[0]?.env.map((e) => e.name),
+    ["DEBUG", "PORT"]);
+});
+
+test("a guard the values cannot settle keeps the variable, marked conditional", () => {
+  // Never dropped and never claimed: the variable is reported WITH the condition around it,
+  // so the reader knows to go and look rather than being told it is simply present.
+  const w = readTemplate("g", "m", "t.yaml", `kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          env:
+            {{- if hasKey .Values.flags "beta" }}
+            - name: BETA
+              value: "on"
+            {{- end }}
+            - name: PORT
               value: "8080"`, {});
-  assert.deepEqual(w[0]?.env.map((e) => e.name), ["DEBUG", "PORT"]);
+  const beta = w[0]?.env.find((e) => e.name === "BETA");
+  assert.ok(beta, "a variable behind an unjudgeable guard must not vanish");
+  assert.match(beta.conditional ?? "", /hasKey/);
+  assert.equal(w[0]?.env.find((e) => e.name === "PORT")?.conditional, undefined);
+});
+
+test("an if/else takes the branch the values choose", () => {
+  const body = `kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          env:
+            {{- if eq .Values.env "production" }}
+            - name: LOG_LEVEL
+              value: "warn"
+            {{- else }}
+            - name: LOG_LEVEL
+              value: "debug"
+            {{- end }}`;
+  assert.equal(readTemplate("g", "m", "t.yaml", body, { env: "production" })[0]?.env[0]?.value,
+    "warn");
+  assert.equal(readTemplate("g", "m", "t.yaml", body, { env: "dev" })[0]?.env[0]?.value,
+    "debug");
+});
+
+test("`not` and an empty collection follow Helm's own idea of false", () => {
+  const body = `kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          env:
+            {{- if not .Values.disabled }}
+            - name: ON
+              value: "1"
+            {{- end }}
+            {{- if .Values.extras }}
+            - name: EXTRA
+              value: "1"
+            {{- end }}`;
+  assert.deepEqual(readTemplate("g", "m", "t.yaml", body, { extras: [] })[0]?.env.map((e) => e.name),
+    ["ON"]);
+  assert.deepEqual(
+    readTemplate("g", "m", "t.yaml", body, { disabled: true, extras: ["a"] })[0]?.env.map((e) => e.name),
+    ["EXTRA"]);
 });
 
 test("leaving the env list stops it collecting unrelated names", () => {
@@ -641,4 +720,78 @@ test("an environment that syncs from another branch says so on every answer", ()
   assert.equal(f.gaps.some((g) => /prod syncs from "master", not "argo-dev"/.test(g.why)), true);
   // `dev` syncs from the branch that was read, so it has nothing to warn about.
   assert.equal(f.gaps.some((g) => /^dev syncs/.test(g.why)), false);
+});
+
+test("a test fixture that looks like a manifest claims no environment", () => {
+  // `src/test/fixtures/pod.yaml` exists in plenty of repos. Reading "test" out of the path
+  // turned a fixture's values into deployment fact about a cluster.
+  assert.equal(environmentOfPath("src/test/fixtures/pod.yaml"), undefined);
+  assert.equal(environmentOfPath("apps/api/__tests__/dev/manifest.yaml"), undefined);
+  // A conventional name on its own is not enough either — it has to be under a deploy tree.
+  assert.equal(environmentOfPath("packages/local/config.yaml"), undefined);
+  assert.equal(environmentOfPath("k8s/prod/api.yaml"), "prod");
+  assert.equal(environmentOfPath("deploy/overlays/blue/kustomization.yaml"), "blue");
+});
+
+test("a ConfigMap's data block is read — it is the plainest configuration there is", () => {
+  const w = readTemplate("g", "m", "t.yaml", `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-config
+data:
+  ORDER_TOPIC: "prod.public.orders"
+  TIMEOUT_MS: "1000"
+  REGION: "{{ .Values.region }}"`, { region: "eu" });
+  const cm = w.find((x) => x.kind === "ConfigMap");
+  assert.equal(cm?.name, "api-config");
+  assert.deepEqual(cm?.env.map((e) => `${e.name}=${e.value ?? "?"}`),
+    ["ORDER_TOPIC=prod.public.orders", "TIMEOUT_MS=1000", "REGION=eu"]);
+});
+
+test("a probe's port is not reported as a port the container listens on", () => {
+  const w = readTemplate("g", "m", "t.yaml", `kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 3008
+          ports:
+            - containerPort: 9090`, {});
+  assert.deepEqual(w[0]?.ports, [9090]);
+});
+
+test("two rules claiming different repositories is not an answer", () => {
+  // Taking the first in rule order would prefer one repository over another on nothing but
+  // ordering, and a workload in the wrong repository lands a service in an environment it
+  // does not run in.
+  const ix = indexWith([
+    {
+      kind: "Deployment", name: "cron", app: "cron", repo: "g", ref: "m", path: "p",
+      env: [], secrets: [], envFrom: [], ports: [],
+      image: "reg.example/scheduler/cron:1",
+    },
+  ], ["cron", "scheduler"]);
+  const { repoOf, unattributed, conflicts } = attributeWorkloads(
+    ix, new Map([["scheduler", new Set(["cron"])]]));
+  assert.equal(repoOf.get("cron"), undefined);
+  assert.deepEqual(unattributed, ["cron"]);
+  assert.deepEqual(conflicts, [["cron", ["cron", "scheduler"]]]);
+});
+
+test("rules that agree still settle it", () => {
+  const ix = indexWith([
+    {
+      kind: "Deployment", name: "orders", app: "orders", repo: "g", ref: "m", path: "p",
+      env: [], secrets: [], envFrom: [], ports: [], image: "reg.example/orders/orders:1",
+    },
+  ], ["orders"]);
+  const { repoOf, conflicts } = attributeWorkloads(ix, new Map());
+  assert.equal(repoOf.get("orders"), "orders");
+  assert.deepEqual(conflicts, []);
 });

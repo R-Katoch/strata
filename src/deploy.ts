@@ -21,6 +21,14 @@ import { parse } from "yaml";
 export interface DeployEnvVar {
   /** The variable the container sees. */
   name: string;
+  /**
+   * The condition the template puts around it, when one could not be settled.
+   *
+   * A `{{- if .Values.featureX }}` guard means the variable is present in some environments
+   * and absent in others. Reporting it as simply present is a claim about the running
+   * container that may be false — and a reader cannot see the guard from the answer.
+   */
+  conditional?: string;
   /** The literal, when the template resolved. */
   value?: string;
   /** The values path it referenced, present whether or not it resolved. */
@@ -139,6 +147,8 @@ export interface ResolvedEnvVar {
   from?: string;
   /** Why it did not resolve, when it did not. */
   unresolved?: string;
+  /** The guard around it, when the template made it conditional — see DeployEnvVar. */
+  conditional?: string;
   path: string;
   line: number;
 }
@@ -359,6 +369,14 @@ function unquote(s: string): string {
   return s.trim().replace(/^["']|["']$/g, "");
 }
 
+/**
+ * How far ahead a block's `{{ end }}` is looked for.
+ *
+ * Generous for any real template and finite for a malformed one: without it, a file of
+ * unclosed `range` openers scans to EOF once per opener.
+ */
+const MAX_BLOCK_LINES = 4000;
+
 /** Helm actions that open a block an `{{ end }}` closes. */
 const BLOCK_OPENERS = /^(range|if|with|define|block)\b/;
 
@@ -383,9 +401,12 @@ export function expandRanges(text: string, values: Values, depth = 0): string {
     const open = /\{\{-?\s*range\s+(\$\w+)(?:\s*,\s*(\$\w+))?\s*:=\s*([^}]+?)\s*-?\}\}/.exec(line);
     if (!open) { out.push(line); continue; }
 
-    // Find this range's own `end`, counting every block that opens inside it.
+    // Find this range's own `end`, counting every block that opens inside it. Bounded: an
+    // unclosed `range` would otherwise scan to the end of the file, once per unclosed range,
+    // which is quadratic in a malformed template.
     let level = 1, close = -1;
-    for (let j = i + 1; j < lines.length; j++) {
+    const limit = Math.min(lines.length, i + 1 + MAX_BLOCK_LINES);
+    for (let j = i + 1; j < limit; j++) {
       for (const m of lines[j]!.matchAll(TEMPLATE)) {
         const action = String(m[1]).trim();
         if (BLOCK_OPENERS.test(action)) level++;
@@ -517,6 +538,95 @@ function bindVars(line: string, bound: Record<string, unknown>): string {
 }
 
 /**
+ * `{{ if … }}` branches the values settle, removed.
+ *
+ * A guarded `- name: DEBUG` is present in some environments and absent in others. Scanning
+ * the block as written reported it present in ALL of them. Conditions this can evaluate are
+ * resolved and the dead branch dropped; conditions it cannot are LEFT IN PLACE, and the
+ * variables inside them are marked conditional rather than claimed.
+ */
+export function pruneConditionals(text: string, values: Values): string {
+  const lines = text.split("\n");
+  const out: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const open = /^\s*\{\{-?\s*if\s+(.+?)\s*-?\}\}\s*$/.exec(line);
+    if (!open) { out.push(line); continue; }
+
+    const verdict = truthOf(open[1]!, values);
+    if (verdict === undefined) { out.push(line); continue; }
+
+    // Find this `if`'s own `else` and `end`, counting every block opened inside it.
+    let level = 1, elseAt = -1, close = -1;
+    const stop = Math.min(lines.length, i + 1 + MAX_BLOCK_LINES);
+    for (let j = i + 1; j < stop && close < 0; j++) {
+      for (const m of lines[j]!.matchAll(TEMPLATE)) {
+        const action = String(m[1]).trim();
+        if (BLOCK_OPENERS.test(action)) level++;
+        else if (/^end\b/.test(action)) { level--; if (level === 0) { close = j; break; } }
+        else if (level === 1 && /^else\b/.test(action) && elseAt < 0) elseAt = j;
+      }
+    }
+    if (close < 0) { out.push(line); continue; }
+
+    // An `else if` chain is one block with one `end`; keeping the `else` branch whole and
+    // letting the next pass judge it is correct and much simpler than unrolling the chain.
+    const taken = verdict
+      ? lines.slice(i + 1, elseAt >= 0 ? elseAt : close)
+      : (elseAt >= 0 ? lines.slice(elseAt + 1, close) : []);
+    const elseLine = elseAt >= 0 ? lines[elseAt]!.trim() : "";
+    if (!verdict && /^\{\{-?\s*else\s+if\b/.test(elseLine)) {
+      // `{{ else if X }}` becomes `{{ if X }}` so the next pass can settle it on its own.
+      out.push(elseLine.replace(/else\s+if/, "if"), ...lines.slice(elseAt + 1, close), lines[close]!);
+    } else {
+      out.push(...taken);
+    }
+    i = close;
+  }
+
+  const joined = out.join("\n");
+  return joined === text ? text : pruneConditionals(joined, values);
+}
+
+/**
+ * Is this `if` condition true, false, or not something we can judge?
+ *
+ * Only the forms a chart really uses for a feature flag. Everything else is `undefined`,
+ * which keeps the branch and marks what is inside it as conditional.
+ */
+function truthOf(cond: string, values: Values): boolean | undefined {
+  const t = cond.trim();
+
+  const not = /^not\s+(.+)$/.exec(t);
+  if (not) {
+    const inner = truthOf(not[1]!, values);
+    return inner === undefined ? undefined : !inner;
+  }
+
+  const eq = /^(eq|ne)\s+(.+)$/.exec(t);
+  if (eq) {
+    const args = splitArgs(eq[2]!);
+    if (args.length !== 2) return undefined;
+    const a = resolveExpression(args[0]!, values).value;
+    const b = resolveExpression(args[1]!, values).value;
+    if (a === undefined || b === undefined) return undefined;
+    return eq[1] === "eq" ? a === b : a !== b;
+  }
+
+  const bare = /^\$?\.Values\.([\w.]+)$/.exec(t);
+  if (bare) {
+    const v = dig(values, bare[1]!);
+    // Helm's own emptiness: absent, null, false, 0, "" and an empty list/map are all false.
+    if (v === undefined || v === null || v === false || v === 0 || v === "") return false;
+    if (Array.isArray(v)) return v.length > 0;
+    if (typeof v === "object") return Object.keys(v).length > 0;
+    return true;
+  }
+  return undefined;
+}
+
+/**
  * The workloads a Helm template declares, read line by line.
  *
  * A template is scanned, not parsed: the control flow (`{{- if }}`, `{{- range }}`) is not
@@ -527,14 +637,16 @@ function bindVars(line: string, bound: Record<string, unknown>): string {
 export function readTemplate(
   repo: string, ref: string, path: string, text: string, values: Values,
 ): DeployWorkload[] {
-  const lines = expandRanges(text, values).split("\n");
+  const lines = pruneConditionals(expandRanges(text, values), values).split("\n");
   const out: DeployWorkload[] = [];
   let cur: DeployWorkload | undefined;
   /** Which list we are inside: the container's `env`, its `envFrom`, or a secret's `data`. */
-  let section: "" | "env" | "envFrom" | "secretData" = "";
+  let section: "" | "env" | "envFrom" | "secretData" | "configData" = "";
   let sectionIndent = -1;
   let pendingEnv: DeployEnvVar | undefined;
   let pendingSecret: DeploySecretRef | undefined;
+  /** `if` conditions still open here — the ones `pruneConditionals` could not settle. */
+  const guards: string[] = [];
 
   const flush = (): void => {
     if (pendingEnv && cur) cur.env.push(pendingEnv);
@@ -549,13 +661,21 @@ export function readTemplate(
     if (!t || t.startsWith("#")) return;
     const ind = indentOf(raw);
 
+    // Guards left standing by `pruneConditionals` are the ones it could not judge. What sits
+    // inside them is present in some environments and absent in others.
+    const ifHere = /^\{\{-?\s*if\s+(.+?)\s*-?\}\}$/.exec(t);
+    if (ifHere) { guards.push(ifHere[1]!); return; }
+    if (/^\{\{-?\s*end\s*-?\}\}$/.test(t)) { guards.pop(); return; }
+
     // A new `kind:` starts a new object, whatever document it is in.
     const kind = /^kind:\s*(\w+)/.exec(t);
     if (kind) {
       flush();
       section = "";
       const k = kind[1]!;
-      cur = WORKLOAD_KINDS.has(k) || k === "ExternalSecret" || k === "Secret"
+      // A ConfigMap's `data:` is plain, fully-resolved configuration that a container mounts
+      // with `envFrom`. Skipping it meant those keys existed nowhere, with no gap to say so.
+      cur = WORKLOAD_KINDS.has(k) || k === "ExternalSecret" || k === "Secret" || k === "ConfigMap"
         ? { repo, ref, path, kind: k, name: "", envFrom: [], env: [], secrets: [], ports: [] }
         : undefined;
       if (cur) out.push(cur);
@@ -577,12 +697,17 @@ export function readTemplate(
       if (r.value) cur.image = r.value;
     }
 
-    const port = /^(?:containerPort|port):\s*(\d+)\s*$/.exec(t);
+    // `containerPort` is unambiguous. A bare `port:` is also written by a readinessProbe and
+    // by a Service, and folding those in gave workloads ports no container listens on.
+    const port = /^-?\s*containerPort:\s*(\d+)\s*$/.exec(t);
     if (port) cur.ports.push(Number(port[1]));
 
     if (/^env:\s*$/.test(t)) { flush(); section = "env"; sectionIndent = ind; return; }
     if (/^envFrom:\s*$/.test(t)) { flush(); section = "envFrom"; sectionIndent = ind; return; }
-    if (/^data:\s*$/.test(t) && cur.kind !== "Deployment") {
+    if (/^data:\s*$/.test(t) && cur.kind === "ConfigMap") {
+      flush(); section = "configData"; sectionIndent = ind; return;
+    }
+    if (/^data:\s*$/.test(t) && (cur.kind === "Secret" || cur.kind === "ExternalSecret")) {
       flush(); section = "secretData"; sectionIndent = ind; return;
     }
     // Leaving the list ends the section — otherwise a `name:` three keys later is read as
@@ -593,7 +718,14 @@ export function readTemplate(
 
     if (section === "env") {
       const n = /^-\s*name:\s*(.+)$/.exec(t);
-      if (n) { flush(); pendingEnv = { name: unquote(n[1]!), line }; return; }
+      if (n) {
+        flush();
+        pendingEnv = {
+          name: unquote(n[1]!), line,
+          ...(guards.length ? { conditional: guards[guards.length - 1]! } : {}),
+        };
+        return;
+      }
       const v = /^value:\s*(.*)$/.exec(t);
       if (v && pendingEnv) {
         const r = resolveTemplate(unquote(v[1]!), values);
@@ -610,6 +742,21 @@ export function readTemplate(
       if (n) {
         const r = resolveTemplate(unquote(n[1]!), values);
         cur.envFrom.push(r.value ?? unquote(n[1]!));
+      }
+      return;
+    }
+
+    if (section === "configData") {
+      // `KEY: value` at one level under `data:` — the shape of every ConfigMap.
+      const kv = /^([A-Za-z_][\w.-]*):\s*(.*)$/.exec(t);
+      if (kv && ind > sectionIndent) {
+        const r = resolveTemplate(unquote(kv[2]!), values);
+        cur.env.push({
+          name: kv[1]!, line,
+          ...(r.value !== undefined && r.value !== "" ? { value: r.value } : {}),
+          ...(r.from ? { from: r.from } : {}),
+          ...(guards.length ? { conditional: guards[guards.length - 1]! } : {}),
+        });
       }
       return;
     }
@@ -730,6 +877,11 @@ const ENV_DIRS = new Set([
  */
 export function environmentOfPath(path: string): string | undefined {
   const parts = path.split("/");
+  // A manifest under a test or fixture directory describes nothing a cluster runs. Without
+  // this, `src/test/fixtures/pod.yaml` in ANY repo claimed the "test" environment, and a
+  // fixture's values were reported as deployment fact.
+  if (parts.some((p) => /^(?:__)?(?:tests?|fixtures?|testdata|mocks?|examples?|samples?)(?:__)?$/i
+    .test(p))) return undefined;
   // `overlays/<env>/…` and `envs/<env>/…` are explicit; a bare `<env>/…` is only trusted when
   // the segment is one of the conventional names.
   for (let i = 0; i < parts.length - 1; i++) {
@@ -737,11 +889,21 @@ export function environmentOfPath(path: string): string | undefined {
     if ((p === "overlays" || p === "overlay" || p === "envs" || p === "environments")
       && parts[i + 1]) return parts[i + 1]!;
   }
+  // A conventional name is only trusted under a directory that is about deployment. On its
+  // own, `test/` and `local/` occur all over a codebase and mean nothing about a cluster.
+  if (!parts.some((p) => DEPLOY_DIRS.has(p.toLowerCase()))) return undefined;
   for (const p of parts.slice(0, -1)) {
     if (ENV_DIRS.has(p.toLowerCase())) return p;
   }
   return undefined;
 }
+
+/** Directory names that say a tree is about deploying, not about building or testing. */
+const DEPLOY_DIRS = new Set([
+  "deploy", "deploys", "deployment", "deployments", "k8s", "kube", "kubernetes",
+  "manifests", "overlays", "overlay", "envs", "environments", "enviroments", "charts",
+  "helm", "infra", "infrastructure", "gitops", "argocd", "kustomize", "config", "configs",
+]);
 
 /**
  * A Kustomize overlay: the image tags it pins and the literals it generates.
@@ -934,14 +1096,33 @@ export function extractDeploy(repo: string, ref: string, files: Map<string, stri
   }
 
   // 2. The value-file chain, from the Application template that declares it.
+  //
+  // Taken from the app-of-apps Application — the one whose chart path is itself templated
+  // over a list of apps. A vendored chart can ship its own `kind: Application` with a longer
+  // `valueFiles:` list, and "the longest list anywhere in the tree" would then be applied to
+  // every app in the estate.
   let chain: ValueFileRef[] = [];
-  for (const p of paths) {
+  const appOfApps = paths.filter((p) => {
+    const text = files.get(p)!;
+    return /kind:\s*Application\b/.test(text)
+      && /path:\s*.*\{\{/.test(text)
+      && /\{\{-?\s*range\b/.test(text);
+  });
+  for (const p of (appOfApps.length ? appOfApps : paths)) {
     const text = files.get(p)!;
     if (!/kind:\s*Application\b/.test(text)) continue;
     const c = readValueFileChain(text);
     if (c.length > chain.length) chain = c;
   }
   if (!chain.length) chain = [{ path: "values.yaml", root: "chart" }];
+  if (appOfApps.length > 1) {
+    facts.gaps.push({
+      path: appOfApps[0]!, line: 1,
+      why: `${appOfApps.length} app-of-apps templates declare a value-file chain; the longest ` +
+        `was used for every app. If they differ, some apps were resolved through the wrong ` +
+        `chain: ${appOfApps.slice(0, 4).join(", ")}`,
+    });
+  }
 
   // 3. Charts. A directory holding `Chart.yaml` is one; its templates are the workloads.
   const chartDirs = new Set<string>();
@@ -1007,6 +1188,7 @@ export function extractDeploy(repo: string, ref: string, files: Map<string, stri
               environment: env.name, app: app.name, name: e.name, path: p, line: e.line,
               ...(e.value !== undefined ? { value: e.value } : {}),
               ...(e.from ? { from: e.from } : {}),
+              ...(e.conditional ? { conditional: e.conditional } : {}),
               ...(e.value === undefined
                 ? {
                   unresolved: e.from
@@ -1070,6 +1252,7 @@ export function extractDeploy(repo: string, ref: string, files: Map<string, stri
           repo, ref, workload: w.name, app, environment: environment ?? "",
           name: e.name, path: p, line: e.line,
           ...(e.value !== undefined ? { value: e.value } : {}),
+          ...(e.conditional ? { conditional: e.conditional } : {}),
           ...(e.value === undefined
             ? { unresolved: "the manifest names the variable but not its value" }
             : {}),

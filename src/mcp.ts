@@ -504,7 +504,8 @@ function call(cfg: GraphConfig, name: string, args: Record<string, unknown>) {
       const body = a.result.length
         ? [`${args.name} is set in ${a.result.length} place(s):`,
            ...trim(a.result.map((r) => `  ${r.environment}@${r.ref}  ${r.app}  ` +
-             `${r.value !== undefined ? `= ${r.value}` : `-- ${r.unresolved}`}  (${r.where})`),
+             `${r.value !== undefined ? `= ${r.value}` : `-- ${r.unresolved}`}` +
+             `${r.conditional ? `  [only when ${r.conditional}]` : ""}  (${r.where})`),
              120, "setting(s)")].join("\n")
         : `${args.name} is not set by any indexed deployment.`;
       return text(body + footer(a));
