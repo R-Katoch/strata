@@ -248,3 +248,31 @@ test("a dollar-quoted function body is not split into statements", () => {
   assert.ok(!tables.has("rider_shifts"), "a table inside the function body was read as a statement");
   assert.ok(tables.has("orders"), "the real statement after the function was lost");
 });
+
+test("an alias declared in another fragment of the same file still resolves", () => {
+  // Half the reporting queries in this estate are assembled from constants: one holds the
+  // FROM clause, another uses its alias. The alias IS written down — just not in the same
+  // string — and reporting it unresolved lost the column every time.
+  const src = [
+    "const JOINS = `FROM flat_trips ft JOIN trip_legs tl ON tl.trip_id = ft.trip_id`;",
+    "const Q = `SELECT ft.distance, r.name FROM riders r WHERE ft.rider_id = r.id`;",
+  ].join("\n");
+  const { hits, unsure } = extractSql(src, "report.ts");
+  const by = (c: string): string | undefined => hits.find((h) => h.column === c)?.table;
+  assert.equal(by("distance"), "flat_trips");
+  assert.equal(by("name"), "riders");
+  assert.equal(unsure.some((u) => /qualifier `ft`/.test(u.why)), false,
+    `still unresolved: ${unsure.map((u) => u.why).join("; ")}`);
+});
+
+test("an alias meaning two different tables in one file resolves to neither", () => {
+  // Then it genuinely does not say which, and picking one would attribute columns to the
+  // wrong table — the thing this extractor exists to avoid.
+  const src = [
+    "const A = `SELECT t.id FROM trips t JOIN legs l ON l.trip_id = t.id`;",
+    "const B = `SELECT t.id FROM tasks t JOIN steps s ON s.task_id = t.id`;",
+    "const C = `SELECT t.label FROM labels lb WHERE lb.id = t.label_id`;",
+  ].join("\n");
+  const { unsure } = extractSql(src, "two.ts");
+  assert.equal(unsure.some((u) => /qualifier `t` is not declared/.test(u.why)), true);
+});

@@ -367,6 +367,7 @@ function tablesIn(sql: string, extraCtes?: Set<string>): Array<{ table: string; 
  */
 function owner(
   qualifier: string, tables: Array<{ table: string; alias: string }>,
+  fileAliases?: Map<string, string>,
 ): { table: string; sure: boolean } {
   if (qualifier) {
     const q = qualifier.toLowerCase();
@@ -374,6 +375,12 @@ function owner(
     if (byAlias) return { table: byAlias.table, sure: true };
     const byName = tables.find((t) => t.table === bare(q));
     if (byName) return { table: byName.table, sure: true };
+    // Declared by ANOTHER fragment of the same file. Half the queries in this estate are
+    // composed from constants — one holds `FROM flat_trips ft`, another uses `ft.trip_id` —
+    // so the alias is written down, just not here. Same reasoning as the file-wide CTE pass
+    // above, and only where the alias means one table across the whole file.
+    const inFile = fileAliases?.get(q);
+    if (inFile) return { table: inFile, sure: true };
     return { table: bare(q), sure: false };
   }
   if (tables.length === 1 && tables[0]) return { table: tables[0].table, sure: true };
@@ -387,6 +394,8 @@ function scanClause(
   /** Offset of this clause within the fragment, and the fragment's text, so each fact can
    *  report the line it is ACTUALLY on rather than the line the query opened on. */
   clauseAt = 0, fragText = "",
+  /** Aliases declared anywhere in this file — see `owner`. */
+  fileAliases?: Map<string, string>,
 ): void {
   // Newlines before an offset, counted once per call rather than per match.
   const lineAt = (offsetInClause: number): number => {
@@ -407,7 +416,7 @@ function scanClause(
     if (clause[re.lastIndex] === "(") continue;
     // A bare identifier that is itself a table name is the table, not a column.
     if (!m[1] && tables.some((t) => t.table === col)) continue;
-    const o = owner(m[1] ?? "", tables);
+    const o = owner(m[1] ?? "", tables, fileAliases);
     if (!o.table) {
       unsure.push({
         line: hitLine, why: `\`${col}\` is not qualified and the statement names ${tables.length} tables`,
@@ -698,6 +707,27 @@ export function extractSql(src: string, path: string): Extraction {
     for (const n of derivedAliases(frag.sql)) fileCtes.add(n);
   }
 
+  /**
+   * Every table alias declared anywhere in this file, where it means ONE table.
+   *
+   * A query assembled from several constants declares `FROM flat_trips ft` in one and uses
+   * `ft.trip_id` in another, and the qualifier was reported unresolved — thousands of times
+   * in this estate. The alias IS written down; it is simply not in the same fragment. An
+   * alias that names two different tables in one file is dropped, because then it genuinely
+   * does not say which.
+   */
+  const fileAliases = new Map<string, string>();
+  const contested = new Set<string>();
+  for (const frag of frags) {
+    for (const t of tablesIn(frag.sql, fileCtes)) {
+      if (!t.alias || !t.table || fileCtes.has(t.alias)) continue;
+      const prior = fileAliases.get(t.alias);
+      if (prior && prior !== t.table) contested.add(t.alias);
+      else fileAliases.set(t.alias, t.table);
+    }
+  }
+  for (const a of contested) fileAliases.delete(a);
+
   for (const frag of frags) {
     const sql = frag.sql;
     const tables = tablesIn(sql, fileCtes);
@@ -720,7 +750,7 @@ export function extractSql(src: string, path: string): Extraction {
     }
     const before = hits.length;
     for (const c of clauses(sql)) {
-      scanClause(c.text, c.kind, tables, frag.line, hits, unsure, fileCtes, c.at, sql);
+      scanClause(c.text, c.kind, tables, frag.line, hits, unsure, fileCtes, c.at, sql, fileAliases);
     }
     if (hits.length - before > MAX_HITS_PER_STATEMENT) {
       const dropped = hits.length - before - MAX_HITS_PER_STATEMENT;
