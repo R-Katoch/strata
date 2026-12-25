@@ -164,8 +164,20 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 
 
 [hidden]{display:none !important}
-.exp{display:grid;grid-template-columns:300px 1fr;gap:0;border:1px solid var(--line);
-  border-radius:10px;background:var(--panel);overflow:hidden;min-height:540px}
+.filters{display:inline-block}
+.filters>summary{cursor:pointer;font-size:12px;color:var(--muted);list-style:none;
+  border:1px solid var(--line);border-radius:7px;padding:4px 10px;background:var(--panel)}
+.filters>summary:hover{color:var(--ink);border-color:var(--accent)}
+.filters[open]>summary{color:var(--accent);border-color:var(--accent)}
+.filters[open]{display:block;flex-basis:100%;margin-top:6px}
+.exp{display:block;border:1px solid var(--line);
+  border-radius:10px;background:var(--panel);overflow:hidden;min-height:560px}
+/* The canvas and the details beside it, which is what the space is for. */
+.exp-main{display:grid;grid-template-rows:auto minmax(420px,1fr);min-width:0}
+.exp-split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,330px);min-height:0}
+.exp-split .canvas-wrap{border-right:1px solid var(--line);min-width:0}
+.exp-split .exp-detail{overflow:auto;min-width:0;max-height:none}
+@media (max-width:980px){ .exp-split{grid-template-columns:1fr} }
 .exp-side{border-right:1px solid var(--line);display:flex;flex-direction:column;min-width:0}
 .exp-side .pad{padding:12px 12px 0}
 .exp-side input[type=search]{margin-bottom:8px}
@@ -177,7 +189,7 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 .hit .nm{display:block;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hit .sub{display:block;color:var(--muted);font-size:11.5px;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
-.exp-main{display:flex;flex-direction:column;min-width:0}
+
 .exp-head{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;gap:12px;
   align-items:flex-start;flex-wrap:wrap;justify-content:space-between}
 .exp-head h3{margin:0;font-size:17px;letter-spacing:-.01em;word-break:break-word}
@@ -307,12 +319,14 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
   <div class="exp" id="exp" hidden>
     <div class="exp-main">
       <div class="exp-bar" id="bar"></div>
-      <div class="canvas-wrap">
-        <svg id="canvas" role="img" aria-label="Diagram of the selected thing and what connects to it"></svg>
-        <div class="canvas-hint" id="hint"></div>
-        <div class="canvas-legend" id="legend"></div>
+      <div class="exp-split">
+        <div class="canvas-wrap">
+          <svg id="canvas" role="img" aria-label="Diagram of the selected thing and what connects to it"></svg>
+          <div class="canvas-hint" id="hint"></div>
+          <div class="canvas-legend" id="legend"></div>
+        </div>
+        <div class="exp-detail" id="expMain"></div>
       </div>
-      <div class="exp-detail" id="expMain"></div>
     </div>
   </div>
 
@@ -1965,19 +1979,12 @@ function boot(P) {
       bar.appendChild(sel);
     }
 
+    bar.appendChild(btn("← back to the answer", "Leave the diagram and read the answer again",
+      function () { if (selected !== null) openAnswer(selected); else showAsk(); }));
     bar.appendChild(el("span", "sep"));
-    bar.appendChild(el("span", "lbl", "Ask"));
-    bar.appendChild(btn("What breaks?", "Everything two hops out that would feel a change here",
-      function () { if (has) blastRadius(selected); }, false, has));
-    bar.appendChild(btn("Who calls this?", "Callers, transitively, up to three hops",
-      function () { if (has) callersOf(selected); }, false, has));
-    bar.appendChild(btn("What data?", "Every column this touches, with its table",
-      function () { if (has) dataOf(selected); }, false, has));
     bar.appendChild(btn(pathStart === null ? "Path from here" : "Path to here",
-      "Pick two nodes and see the shortest chain of real relationships between them",
+      "Pick two things and see the shortest chain of real relationships between them",
       function () { if (has) pathTo(selected); }, pathStart !== null, has));
-    bar.appendChild(el("span", "sep"));
-    bar.appendChild(el("span", "lbl", "Canvas"));
     bar.appendChild(btn("Expand", "Pull in this node's neighbours",
       function () { if (has) grow(selected); }, false, has));
     bar.appendChild(btn("Expand all", "One more hop from everything on the canvas",
@@ -2001,8 +2008,13 @@ function boot(P) {
       pathStart = null;
       toMap();
     }));
-    bar.appendChild(el("span", "sep"));
-    bar.appendChild(el("span", "lbl", "Show"));
+    // Eleven edge-kind chips, permanently on screen, were a filter nobody opened the page
+    // to use. Behind one control they are still there for whoever wants them.
+    const hiddenCount = hiddenKinds.size;
+    const filters = el("details", "filters");
+    const sum = el("summary", null,
+      hiddenCount ? "Edges  (" + hiddenCount + " hidden)" : "Edges");
+    filters.appendChild(sum);
     for (const k of EDGE_KINDS) {
       const on = !hiddenKinds.has(k);
       const c = el("button", "chip" + (on ? "" : " off"));
@@ -2016,8 +2028,10 @@ function boot(P) {
         if (hiddenKinds.has(k)) hiddenKinds.delete(k); else hiddenKinds.add(k);
         settle(20); drawBar();
       };
-      bar.appendChild(c);
+      filters.appendChild(c);
     }
+    bar.appendChild(el("span", "sep"));
+    bar.appendChild(filters);
     if (note) {
       const p = el("p", "note", note);
       p.style.cssText = "flex-basis:100%;margin:6px 0 0;font-size:12.5px";
@@ -2357,14 +2371,24 @@ function boot(P) {
       const parts = key.split("|"), dir = parts[0], kind = parts[1];
       const v = VERB[kind] || [kind, kind];
       const grp = el("div", "relgrp");
+      // One row per THING, with how many places. Eleven rows all reading "pidge_backend"
+      // and differing only in a path were the reader doing the grouping by eye — and the
+      // count in the heading has to be the number of ROWS, or it contradicts the list.
+      const byTarget = new Map();
+      for (const e of g) {
+        const cur = byTarget.get(e.j) || { j: e.j, n: 0, where: e.where || where(e.j) };
+        cur.n++;
+        byTarget.set(e.j, cur);
+      }
+      const uniq = [...byTarget.values()]
+        .sort(function (a, b) { return b.n - a.n || degree(b.j) - degree(a.j); });
       const hd = el("h4", "");
       hd.appendChild(document.createTextNode(dir === "out" ? v[0] : v[1]));
-      hd.appendChild(el("b", "", String(g.length)));
+      hd.appendChild(el("b", "", String(uniq.length)));
       grp.appendChild(hd);
-      g.sort(function (a, b) { return degree(b.j) - degree(a.j) || P.L[a.j].localeCompare(P.L[b.j]); });
-      const cap = expanded[key] ? g.length : Math.min(g.length, 10);
+      const cap = expanded[key] ? uniq.length : Math.min(uniq.length, 10);
       for (let x = 0; x < cap; x++) {
-        const e = g[x];
+        const e = uniq[x];
         const b = el("button", "rel");
         b.type = "button";
         const line = el("span", "");
@@ -2372,8 +2396,8 @@ function boot(P) {
         line.appendChild(document.createTextNode(P.L[e.j]));
         if (live.has(e.j)) line.appendChild(el("span", "ev", " on the canvas"));
         b.appendChild(line);
-        const ev = e.where || where(e.j);
-        if (ev) b.appendChild(el("span", "ev", ev));
+        const ev = (e.n > 1 ? e.n + " places  ·  " : "") + (e.where || "");
+        if (ev.trim()) b.appendChild(el("span", "ev", ev));
         b.onclick = function () {
           add(e.j, selected);
           if (selected !== e.j) expanded = {};
@@ -2382,8 +2406,8 @@ function boot(P) {
         };
         grp.appendChild(b);
       }
-      if (g.length > cap) {
-        const m = el("button", "more", "show all " + g.length);
+      if (uniq.length > cap) {
+        const m = el("button", "more", "show all " + uniq.length);
         m.type = "button";
         m.onclick = function () { expanded[key] = true; drawDetail(); };
         grp.appendChild(m);
