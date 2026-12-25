@@ -594,7 +594,7 @@ async function main(): Promise<number> {
     // character aborts the load silently, taking every variable after it.
     const cat = await readCatalog(cfg, {
       env: {
-        ...envFor(configPath),
+        ...envFor(configPath, cfg.envFile),
         ...(arg(argv, "env") ? envFile(resolve(arg(argv, "env")!)) : {}),
         ...process.env,
       } as Record<string, string>,
@@ -604,15 +604,24 @@ async function main(): Promise<number> {
     });
     // A store this run could not reach keeps what the last good read learned, marked stale.
     // Deleting it would silently drop every column attribution the schema was settling.
+    const attempted = new Set(Object.keys(cat.stores));
     const merged = keepPriorTables(cat, loadCatalog(cfg));
     const f = saveCatalog(cfg, merged);
     const ok = Object.values(merged.stores).filter((s) => !s.error).length;
     const stale = Object.entries(merged.stores).filter((e) => e[1].staleSince);
     console.error(`\n${ok}/${Object.keys(merged.stores).length} datastore(s) read · ${f}`);
-    if (stale.length) {
-      console.error(`${stale.length} kept the schema from an earlier read because this one ` +
-        `could not reach them: ${stale.map(([n, s]) =>
-          `${n} (${s.staleSince!.slice(0, 10)})`).join(", ")}`);
+    // Not asked for and could not be reached are different facts, and only one of them is a
+    // problem. Reporting a `--store` run's untouched stores as unreachable reads as breakage.
+    const unread = stale.filter((e) => !attempted.has(e[0]));
+    const failed = stale.filter((e) => attempted.has(e[0]));
+    if (failed.length) {
+      console.error(`${failed.length} kept the schema from an earlier read because this run ` +
+        `could not reach them: ` +
+        failed.map((e) => `${e[0]} (${e[1].staleSince!.slice(0, 10)})`).join(", "));
+    }
+    if (unread.length) {
+      console.error(`${unread.length} were not read this run and keep the schema they had: ` +
+        unread.map((e) => e[0]).join(", "));
     }
     console.error(`\nRe-run \`strata build\` to apply it — the schema settles column ambiguity.`);
     return 0;
@@ -751,7 +760,7 @@ async function main(): Promise<number> {
       // The same places the schema reader looks, in the same order — a command that cannot
       // find the credentials its sibling just used is a confusing kind of broken.
       env: {
-        ...envFor(configPath),
+        ...envFor(configPath, cfg.envFile),
         ...(arg(argv, "env") ? envFile(resolve(arg(argv, "env")!)) : {}),
         ...process.env,
       } as Record<string, string>,
@@ -851,7 +860,11 @@ async function main(): Promise<number> {
       console.log(`\n  catalog read ${cat.readAt.slice(0, 16).replace("T", " ")}:`);
       for (const [name, st] of Object.entries(cat.stores)) {
         console.log(`    ${name} (${st.engine}/${st.env}): ` +
-          (st.error ? `UNREADABLE — ${st.error}` : `${st.tables.length} tables`));
+          (st.error && !st.tables.length ? `UNREADABLE — ${st.error}`
+            : st.staleSince
+              ? `${st.tables.length} tables, LAST READ ${st.staleSince.slice(0, 10)} — the ` +
+                `latest attempt failed (${st.error ?? "unknown"}), so this schema is old`
+              : `${st.tables.length} tables`));
       }
     } else {
       console.log(`\n  no catalog read — \`strata catalog\` resolves ambiguous columns`);

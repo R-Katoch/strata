@@ -107,6 +107,14 @@ export interface GraphConfig {
      */
     deployAliases?: Record<string, string>;
   };
+  /**
+   * Where the datastore credentials live, when they are not in a `.env` beside this file.
+   *
+   * Without it, `strata catalog` has to be given `--env` every time, and a run that forgets
+   * reads nothing — which previously overwrote a complete schema with an empty one.
+   * Relative to this config file.
+   */
+  envFile?: string;
   /** Where the index is written. Relative to `root`. */
   out: string;
   /**
@@ -224,6 +232,7 @@ export function loadConfig(file: string): GraphConfig {
         : {}),
       exclude: [...DEFAULT_EXCLUDE, ...asStrings(p.exclude)],
     },
+    ...(typeof raw.envFile === "string" ? { envFile: raw.envFile } : {}),
     out: typeof raw.out === "string" ? raw.out : ".strata",
     ...(raw.branchPatterns && typeof raw.branchPatterns === "object"
       ? { branchPatterns: {

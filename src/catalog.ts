@@ -74,6 +74,13 @@ export function keepPriorTables(fresh: Catalog, prior: Catalog | null): Catalog 
     st.tables = old.tables;
     st.staleSince = old.staleSince ?? prior.readAt;
   }
+  // A store this run did not ATTEMPT — `--store` names one and the rest are skipped — keeps
+  // everything it had. Writing only what was read deleted seven schemas to refresh one, which
+  // is the same silent loss as a failed read, reached by a different route.
+  for (const [name, old] of Object.entries(prior.stores)) {
+    if (fresh.stores[name] || !old.tables.length) continue;
+    fresh.stores[name] = { ...old, staleSince: old.staleSince ?? prior.readAt };
+  }
   return fresh;
 }
 
@@ -105,8 +112,11 @@ export function envFile(p: string): Record<string, string> {
 }
 
 /** Read `.env` beside the config. */
-export function envFor(configPath: string): Record<string, string> {
-  return envFile(join(dirname(resolve(configPath)), ".env"));
+export function envFor(configPath: string, declared?: string): Record<string, string> {
+  const dir = dirname(resolve(configPath));
+  // The declared file wins, then a `.env` beside the config. Both are read: a declared file
+  // of shared credentials plus a local `.env` of overrides is an ordinary arrangement.
+  return { ...(declared ? envFile(resolve(dir, declared)) : {}), ...envFile(join(dir, ".env")) };
 }
 
 /**

@@ -210,3 +210,26 @@ test("a failed read keeps the schema the last good read learned, marked stale", 
   assert.deepEqual(merged.stores["ch"]?.tables[0]?.columns, ["id", "km"]);
   assert.equal(merged.stores["ch"]?.staleSince, undefined);
 });
+
+test("a store this run did not even attempt keeps everything it had", () => {
+  // `strata catalog --store one` reads one and writes the file. Writing only what was read
+  // deleted seven schemas to refresh one — the same silent loss as a failed read, reached by
+  // a different route.
+  const prior: Catalog = {
+    version: 1, readAt: "2026-12-21T20:53:00.000Z",
+    stores: {
+      pg: { engine: "postgres", env: "dev", tables: [{ schema: "public", table: "orders", columns: ["id"] }] },
+      ch: { engine: "clickhouse", env: "dev", tables: [{ schema: "dwh", table: "trips", columns: ["id"] }] },
+    },
+  };
+  const oneStore: Catalog = {
+    version: 1, readAt: "2026-12-25T10:00:00.000Z",
+    stores: { ch: { engine: "clickhouse", env: "dev", tables: [{ schema: "dwh", table: "trips", columns: ["id", "km"] }] } },
+  };
+  const merged = keepPriorTables(oneStore, prior);
+  assert.deepEqual(Object.keys(merged.stores).sort(), ["ch", "pg"]);
+  assert.deepEqual(merged.stores["pg"]?.tables.map((t) => t.table), ["orders"]);
+  assert.equal(merged.stores["pg"]?.staleSince, "2026-12-21T20:53:00.000Z");
+  assert.equal(merged.stores["pg"]?.error, undefined,
+    "it was not read, which is not a failure to read it");
+});
