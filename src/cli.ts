@@ -10,6 +10,7 @@ import { staleness, type Index } from "./index-model.js";
 import { serve } from "./mcp.js";
 import { project, build as buildGraphDb, ask as askGraphDb } from "./graphdb.js";
 import { affects, type AffectRow } from "./affects.js";
+import { coverage } from "./coverage.js";
 import {
   deployOf, envValue, environments, envDiff, servicesByEnvironment, appDirsOf, syncWarnings,
   environmentLabel,
@@ -50,6 +51,7 @@ const HELP = `strata — one index of an organisation's code and data, per branc
   Keeping it current
     strata build [--fetch]          index the repos in graph.yml
     strata status                   what is indexed, and how far behind each branch is
+    strata coverage                 how much of the estate actually mapped, and what did not
     strata check                    re-run the golden queries in graph.yml
     strata dispatch [--allow-prod]  read config VALUES that name a route, so a row becomes an edge
 
@@ -282,7 +284,13 @@ async function main(): Promise<number> {
   warnIfStaleBuild();
   const argv = process.argv.slice(2);
   const cmd = argv[0];
-  if (!cmd || cmd === "help" || cmd === "--help") { console.log(HELP); return 0; }
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") { console.log(HELP); return 0; }
+  // The first thing anyone types about a tool they have just installed, and it answered
+  // "unknown command".
+  if (cmd === "--version" || cmd === "-v" || cmd === "version") {
+    console.log(strataVersion());
+    return 0;
+  }
 
   // `init` is the one command that may CREATE a config, so it falls back to the current
   // directory; everything else searches (see findConfig) and fails with guidance.
@@ -1109,6 +1117,20 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  if (cmd === "coverage") {
+    const rows = coverage(cfg, ix, loadGraph(cfg));
+    if (json) { console.log(JSON.stringify(rows, null, 2)); return 0; }
+    let group = "";
+    for (const r of rows) {
+      if (r.group !== group) { group = r.group; console.log(`\n${group.toUpperCase()}`); }
+      const share = r.of ? `${Math.round((r.value / r.of) * 100)}%`.padStart(5) : "     ";
+      console.log(`  ${r.label.padEnd(48)} ${r.value.toLocaleString().padStart(10)}  ${share}` +
+        `${r.note ? `   ${r.note}` : ""}`);
+    }
+    console.log("");
+    return 0;
+  }
+
   if (cmd === "affects") {
     if (!requireArg(argv, "affects", "table[.column]")) return 2;
     const g = loadGraph(cfg);
@@ -1161,7 +1183,9 @@ async function main(): Promise<number> {
         `index — it is rebuilt from the same files, so it costs nothing to throw away.`);
       return 2;
     }
-    const rows = await askGraphDb(dir, argv.slice(1).filter((a) => !a.startsWith("--")).join(" "));
+    // The query is ONE argument. Joining every non-flag word appended the VALUE of
+    // `--config /path/graph.yml` to the query, and the parser then failed on a file path.
+    const rows = await askGraphDb(dir, argv[1]!);
     if (json) { console.log(JSON.stringify(rows, null, 2)); return 0; }
     if (!rows.length) { console.log(`No rows.`); return 0; }
     // Printed as a table: a property graph answers with records, and a list of JSON blobs is

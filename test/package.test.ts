@@ -204,3 +204,30 @@ test("the CLI flushes stdout before exiting", async () => {
   const parsed: unknown = JSON.parse(stdout);
   assert.ok(parsed, "the answer did not survive the pipe as valid JSON");
 });
+
+test("the first things anyone types work", async () => {
+  // `--version` answered "unknown command" on a freshly installed binary, which is the very
+  // first thing a stranger types. Found by running the install end to end rather than by a
+  // unit test, which is the point of doing that.
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const run = promisify(execFile);
+  const cli = new URL("../dist/cli.js", import.meta.url).pathname;
+  for (const flag of ["--version", "-v", "version"]) {
+    const { stdout } = await run(process.execPath, [cli, flag]);
+    assert.match(stdout.trim(), /^\d+\.\d+\.\d+/, `${flag} did not print a version`);
+  }
+  for (const flag of ["--help", "-h", "help"]) {
+    const { stdout } = await run(process.execPath, [cli, flag]);
+    assert.match(stdout, /strata —/, `${flag} did not print the help`);
+  }
+});
+
+test("a quoted argument is not merged with the value of a flag after it", () => {
+  // `strata cypher "MATCH …" --config /path/graph.yml` joined every non-flag word, so the
+  // config PATH was appended to the query and the parser failed on a file path. A command
+  // that takes one quoted argument must read argv[1] and nothing else.
+  const src = readFileSync(new URL("../src/cli.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /argv\.slice\(1\)\.filter\(\(a\) => !a\.startsWith\("--"\)\)\.join/,
+    "a command is still rebuilding an argument by joining the rest of the command line");
+});

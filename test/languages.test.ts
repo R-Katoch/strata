@@ -95,8 +95,10 @@ test("every question-shaped command is reachable from a skill", () => {
 
   // `demo` is housekeeping by this test's own rule: a person runs it once to satisfy
   // themselves the install works, and an agent mid-task has no use for a sample estate.
+  // Commands about the INDEX rather than about the code. An agent asking a question about
+  // the estate never needs them, so a skill that mentioned them would be noise.
   const housekeeping = new Set(["init", "build", "mcp", "skills", "check", "catalog",
-    "tickets", "ticket", "demo", "dispatch"]);
+    "tickets", "ticket", "demo", "dispatch", "coverage", "graphdb"]);
   const commands = [...new Set(
     [...cli.matchAll(/^\s+strata ([a-z-]+)/gm)].map((m) => m[1]!),
   )].filter((c) => !housekeeping.has(c));
