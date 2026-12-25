@@ -45,7 +45,12 @@ export function coverage(cfg: GraphConfig, ix: Index, g: SymbolGraph | null): Co
   add("Repositories", "contributed code symbols", withSymbols.size, indexed.length);
   add("Repositories", "contributed data facts", withFacts.size, indexed.length,
     "a repo with no SQL and no ORM is not a failure");
-  const silent = indexed.filter((r) => !withFacts.has(r) && !withSymbols.has(r));
+  // A deploy repository has no SQL and no call graph and is the most informative repo in the
+  // estate — flagging it as silent is the same mistake as reporting `.sql 0/310`.
+  const withDeploy = new Set((ix.deploy?.workloads ?? []).map((w) => w.repo));
+  add("Repositories", "describe the deployment", withDeploy.size, indexed.length);
+  const silent = indexed.filter((r) =>
+    !withFacts.has(r) && !withSymbols.has(r) && !withDeploy.has(r));
   if (silent.length) {
     add("Repositories", "answered NOTHING AT ALL", silent.length, indexed.length,
       silent.join(", "));
