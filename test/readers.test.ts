@@ -201,3 +201,23 @@ test("observed span names parse into comparable routes", async () => {
     { method: "RPC", path: "zone.ZoneService/GetZoneInfo" });
   assert.equal(parseSpanName("GET"), null, "a bare verb carries no route to compare");
 });
+
+test("a library on two branches projects each call to a consumer exactly once", async () => {
+  const { projectLibFacts } = await import("../src/packages.js");
+  const calls = [
+    { repo: "alerts", ref: "master", file: "libs/alert-client/src/http.ts", line: 5 },
+    { repo: "alerts", ref: "dev_v1", file: "libs/alert-client/src/http.ts", line: 5 },
+  ];
+  const libs = [
+    { pkg: "@pidge/alert-client", repo: "alerts", ref: "master", dir: "libs/alert-client/" },
+    { pkg: "@pidge/alert-client", repo: "alerts", ref: "dev_v1", dir: "libs/alert-client/" },
+  ];
+  const consumers = new Map([["@pidge/alert-client", [
+    { repo: "dd-int-backbone", ref: "master" },
+    { repo: "dd-int-backbone", ref: "dev_v2" },     // a ref the library never had
+  ]]]);
+  const r = projectLibFacts(calls as never[], libs, consumers, (f: never) => f);
+  const got = (r.added as Array<{ repo: string; ref: string }>).map((f) => `${f.repo}@${f.ref}`).sort();
+  // master pairs with master; dev_v2 has no lib counterpart so it takes the primary — once.
+  assert.deepEqual(got, ["dd-int-backbone@dev_v2", "dd-int-backbone@master"]);
+});

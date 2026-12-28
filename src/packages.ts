@@ -79,12 +79,19 @@ export function projectLibFacts<T extends { repo: string; ref: string; file: str
     if (!lib) { kept.push(f); continue; }
     const who = consumers.get(lib.pkg) ?? [];
     if (!who.length) { unconsumed++; kept.push(f); continue; }
+    const libRefs = new Set(libs.filter((l) => l.pkg === lib.pkg).map((l) => l.ref));
+    const primary = libs.find((l) => l.pkg === lib.pkg)!.ref;
     for (const c of who) {
-      // The consumer's own ref: its master runs the library it pinned at master. Where the
-      // consumer has a ref the host never had, the fact still projects — the pinned package
-      // is a snapshot of the library, and the nearest truth the index can offer is the
-      // library's source. That approximation is the one thing this projection assumes, and
-      // the link's `via` discloses it.
+      /**
+       * Refs pair up, or the projection double-counts.
+       *
+       * A library on master AND dev_v2 extracts its call twice — once per ref — and each
+       * consumer must receive exactly ONE copy: the same-ref one when the library has that
+       * ref, else the primary ref's. Projecting every lib-ref copy to every consumer ref
+       * handed each consumer the identical call once per library branch.
+       */
+      const want = libRefs.has(c.ref) ? c.ref : primary;
+      if (f.ref !== want) continue;
       added.push(mark({ ...f, repo: c.repo, ref: c.ref, app: "" }, lib.pkg, f.repo));
     }
   }
