@@ -22,6 +22,10 @@ import type { SymbolGraph } from "./graph.js";
 
 export type NodeKind =
   | "service" | "function" | "method" | "class" | "interface" | "type" | "enum" | "const"
+  // A parameter, a destructured binding and a field are NOT functions. They used to be
+  // mapped to "function" by an else-branch, which made 116,000 of them answer to "which
+  // functions does this service contain" — a list headed `id, input, nativeId`.
+  | "param" | "binding" | "field"
   | "table" | "column" | "endpoint" | "topic" | "external";
 
 export type EdgeKind =
@@ -114,10 +118,15 @@ export function projectGraph(
   // ── symbols, and what contains them ────────────────────────────────────────────────
   if (g) {
     for (const n of g.nodes) {
-      const kind: NodeKind =
-        n.kind === "method" ? "method" : n.kind === "class" ? "class" :
-        n.kind === "interface" ? "interface" : n.kind === "type" ? "type" :
-        n.kind === "enum" ? "enum" : n.kind === "const" ? "const" : "function";
+      // Carried through as it is, so a kind the symbol layer knows is not flattened into a
+      // kind it never was. Anything genuinely unrecognised is still a function, which is what
+      // an unnamed callable in these languages almost always is.
+      const KNOWN: Record<string, NodeKind> = {
+        method: "method", class: "class", interface: "interface", type: "type",
+        enum: "enum", const: "const", param: "param", binding: "binding", field: "field",
+        function: "function",
+      };
+      const kind: NodeKind = KNOWN[n.kind] ?? "function";
       const id = addNode({
         id: nodeId.symbol(n.id, n.ref), kind, label: n.name,
         repo: n.repo, ref: n.ref, file: n.path, line: n.line,

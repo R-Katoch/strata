@@ -2427,10 +2427,83 @@ function boot(P) {
         all.length > CAP ? all.length - CAP + " more, not shown" : "");
     };
 
+    /**
+     * The FUNCTIONS that touch this thing — by name, not by file and line.
+     *
+     * A table's readers hang off its COLUMNS, not off the table, so a table's page could show
+     * services and a list of file:line sites and never once name a function. Nobody remembers
+     * code by line number; they remember the handler name. Descend one step into
+     * the columns, collect the callables on the other side, and name them.
+     *
+     * For a service, the same section answers a different question — what it contains — so it
+     * is built from what the service holds rather than from what it reads.
+     */
+    const CALLABLE_KINDS = { "function": 1, "method": 1 };
+    const touchers = function () {
+      const by = Object.create(null);
+      const note = function (j, via) {
+        if (!CALLABLE_KINDS[kindOf(j)]) return;
+        const k = P.L[j] + "|" + (repoOf(j) || "");
+        const got = by[k] || (by[k] = { j: j, n: 0, kinds: Object.create(null), via: Object.create(null) });
+        got.n++;
+        got.kinds[via] = 1;
+      };
+      if (kindOf(i) === "service") {
+        for (const e of links(i)) if (e.kind === "contains") note(e.j, "in it");
+      } else {
+        for (const e of links(i)) {
+          if (e.kind === "contains") { for (const e2 of links(e.j)) note(e2.j, e2.kind); }
+          else note(e.j, e.kind);
+        }
+      }
+      return Object.keys(by).map(function (k) { return by[k]; })
+        .sort(function (a, b) { return b.n - a.n; });
+    };
+    const fnRows = touchers().map(function (t) {
+      const kinds = Object.keys(t.kinds).join(", ");
+      return row(P.L[t.j], kinds, (repoOf(t.j) || "") + "  ·  " + t.n
+        + (t.n === 1 ? " place" : " places"),
+        (function (j) { return function () { openAnswer(j); }; })(t.j),
+        /write|define/.test(kinds));
+    });
+    /**
+     * What a service holds, by kind, before any list of it.
+     *
+     * "674 functions" is a list; "674 functions, 71 classes, 12 enums" is an answer to what
+     * this service IS. The breakdown goes above the names so the shape is read first.
+     */
+    if (kindOf(i) === "service") {
+      const byKind = Object.create(null);
+      for (const e of links(i)) {
+        if (e.kind !== "contains") continue;
+        const k = kindOf(e.j);
+        byKind[k] = (byKind[k] || 0) + 1;
+      }
+      const parts2 = Object.keys(byKind)
+        .filter(function (k) { return k !== "param" && k !== "binding"; })
+        .sort(function (a, b) { return byKind[b] - byKind[a]; })
+        .map(function (k) {
+          const n = byKind[k];
+          // "classs". A word ending in s, x or z takes -es, not -s.
+          const plural = /[sxz]$/.test(k) ? k + "es" : k + "s";
+          return n.toLocaleString() + " " + (n === 1 ? k : plural);
+        });
+      if (parts2.length) {
+        const p2 = el("p", "a-lede", "It holds " + parts2.join(" · ") + ".");
+        answerEl.appendChild(p2);
+      }
+    }
+
+    const fnSection = fnRows.length
+      ? section((kindOf(i) === "service" ? "Functions it contains" : "Functions that touch it")
+          + "  (" + fnRows.length + ")", fnRows.slice(0, CAP),
+          fnRows.length > CAP ? fnRows.length - CAP + " more — search for one by name" : "")
+      : null;
+
     // A service "contains" every symbol in its repository — two thousand rows that answer
     // nothing. What it USES and what USES it are the questions; its parts are reached by
     // searching for one.
-    const secs2 = [sect("It uses", outs), sect("Used by", ins),
+    const secs2 = [fnSection, sect("It uses", outs), sect("Used by", ins),
       kindOf(i) === "service" ? null : sect("What it contains", parts)];
     for (const sc of secs2) if (sc) answerEl.appendChild(sc);
 
