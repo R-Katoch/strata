@@ -35,9 +35,15 @@ const DETECTORS: AppDetector[] = [
     // Nx / turborepo / plain workspaces: apps/<name>/ with a manifest per app.
     name: "apps-dir",
     detect(files) {
+      // An app is an apps/<name>/ that HOLDS SOURCE, at any depth. The first rule here
+      // required a project.json or package.json, and newer Nx infers projects — eight of
+      // misc-services' fourteen apps carry neither, so the manifest rule silently halved the
+      // estate; demand's repeat-order then nests its source another level down
+      // (apps/repeat-order/worker/src/), so "a direct src/" missed it too. Scaffolding
+      // directories hold no source, which is exactly what separates them.
       const names = new Set<string>();
       for (const f of files) {
-        const m = /^apps\/([^/]+)\/(?:project\.json|package\.json)$/.exec(f);
+        const m = /^apps\/([^/]+)\/.+\.(ts|tsx|js|jsx|mjs|cjs|py|java|kt|go|cs|rb|php)$/.exec(f);
         if (m?.[1]) names.add(m[1]);
       }
       return [...names].sort().map((n) => ({ name: n, dir: `apps/${n}/` }));

@@ -175,3 +175,26 @@ test("an internal library's calls run in its consumers' processes", async () => 
     ["apps/watchtower/src/a.ts"]);
   assert.equal(r.unconsumed, 0);
 });
+
+test("a dependency directory is root-anchored; a domain directory named vendor is code", async () => {
+  const { isExcluded } = await import("../src/build.js");
+  const { loadConfig } = await import("../src/config.js");
+  const cfg = loadConfig("graph.yml");
+  // Go/PHP vendoring at the root is dependencies.
+  assert.equal(isExcluded("vendor/github.com/x/y.go", cfg, []), true);
+  assert.equal(isExcluded("target/classes/A.class", cfg, []), true);
+  // dd-int-backbone's src/vendor/ is application code — deleting it hid every /channel/vendor
+  // route production serves, found by strata observed against real span metrics.
+  assert.equal(isExcluded("src/vendor/vendor.controller.ts", cfg, []), false);
+  assert.equal(isExcluded("apps/x/node_modules/y.js", cfg, []), true,
+    "node_modules nests anywhere and is always dependencies");
+});
+
+test("observed span names parse into comparable routes", async () => {
+  const { parseSpanName } = await import("../src/observed.js");
+  assert.deepEqual(parseSpanName("GET /v1.0/store/bop/orders/:id"),
+    { method: "GET", path: "/v1.0/store/bop/orders/{param}" });
+  assert.deepEqual(parseSpanName("grpc.notification.NotificationService/getEvent"),
+    { method: "POST", path: "notification.NotificationService/getEvent" });
+  assert.equal(parseSpanName("GET"), null, "a bare verb carries no route to compare");
+});

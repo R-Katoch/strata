@@ -359,6 +359,7 @@ strata blast <table>              # which services would feel it
 strata touches <table>.<column>   # which FUNCTIONS touch it, with file and line
 strata where-used <table>.<column>  # the actual call sites, strongest first
 strata notes                      # what PEOPLE know about these things, that the code does not say
+strata observed                   # what PRODUCTION served in the last day, compared with this graph
 \`\`\`
 
 Work in that order. \`blast\` tells you who to talk to; \`touches\` tells them where to look.

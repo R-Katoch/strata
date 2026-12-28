@@ -88,6 +88,14 @@ export interface GraphConfig {
    * config itself.
    */
   notes?: string;
+  /**
+   * Where production's own account of itself can be asked — any Prometheus-compatible API
+   * serving OpenTelemetry span metrics. `strata observed` compares it with the graph: a
+   * service or route production ran that the index does not know is a blind spot found by
+   * evidence rather than imagination. Header values may name env vars ($GRAFANA_TOKEN); a
+   * token never belongs in this file.
+   */
+  telemetry?: { prometheus: string; headers?: Record<string, string> };
   repos: RepoConfig[];
   datastores: DatastoreConfig[];
   patterns: {
@@ -163,7 +171,12 @@ export interface Check {
 
 const DEFAULT_EXCLUDE = [
   "node_modules/", "dist/", "build/", ".next/", "coverage/",
-  "vendor/", "__pycache__/", ".venv/", "target/",
+  // Root-anchored (the leading slash): Go and PHP vendor their dependencies into a top-level
+  // vendor/, and Rust/Maven build into a top-level target/ — but "vendor" is also an ordinary
+  // DOMAIN word, and matching it anywhere deleted dd-int-backbone's src/vendor/ controllers:
+  // every /channel/vendor route production serves read as a blind spot because the reader had
+  // silently never seen the file.
+  "/vendor/", "__pycache__/", ".venv/", "/target/",
   // Minified and generated output parses slowly and tells you nothing.
   ".min.js", ".bundle.js", ".d.ts", ".pb.go",
 ];
@@ -247,6 +260,19 @@ export function loadConfig(file: string): GraphConfig {
       exclude: [...DEFAULT_EXCLUDE, ...asStrings(p.exclude)],
     },
     ...(typeof raw.envFile === "string" ? { envFile: raw.envFile } : {}),
+    ...(typeof raw.notes === "string" ? { notes: raw.notes } : {}),
+    ...(raw.telemetry && typeof raw.telemetry === "object"
+      && typeof (raw.telemetry as Record<string, unknown>).prometheus === "string"
+      ? { telemetry: {
+          prometheus: String((raw.telemetry as Record<string, unknown>).prometheus),
+          ...(((raw.telemetry as Record<string, unknown>).headers
+              && typeof (raw.telemetry as Record<string, unknown>).headers === "object")
+            ? { headers: Object.fromEntries(Object.entries(
+                (raw.telemetry as Record<string, unknown>).headers as Record<string, unknown>)
+                .map(([k, v]) => [k, String(v)])) }
+            : {}),
+        } }
+      : {}),
     out: typeof raw.out === "string" ? raw.out : ".strata",
     ...(raw.branchPatterns && typeof raw.branchPatterns === "object"
       ? { branchPatterns: {

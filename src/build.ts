@@ -852,6 +852,12 @@ export function keep(path: string, cfg: GraphConfig, repoExclude: string[]): boo
 /** The configured exclusions alone, without the extension test. */
 export function isExcluded(path: string, cfg: GraphConfig, repoExclude: string[]): boolean {
   for (const ex of [...cfg.patterns.exclude, ...repoExclude]) {
+    // A leading slash anchors the rule to the repository root: "/vendor/" is Go's dependency
+    // directory, while src/vendor/ is somebody's application code about vendors.
+    if (ex.startsWith("/")) {
+      if (path.startsWith(ex.slice(1))) return true;
+      continue;
+    }
     if (ex.endsWith("/") ? path.includes(ex) : path.endsWith(ex) || path.includes(`/${ex}`)) return true;
   }
   return false;

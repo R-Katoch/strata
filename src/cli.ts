@@ -12,6 +12,7 @@ import { project, build as buildGraphDb, ask as askGraphDb } from "./graphdb.js"
 import { affects, type AffectRow } from "./affects.js";
 import { coverage } from "./coverage.js";
 import { addNote, parseKey } from "./notes.js";
+import { fetchObserved, compareObserved } from "./observed.js";
 import {
   deployOf, envValue, environments, envDiff, servicesByEnvironment, appDirsOf, syncWarnings,
   environmentLabel,
@@ -54,6 +55,7 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     strata status                   what is indexed, and how far behind each branch is
     strata coverage                 how much of the estate actually mapped, and what did not
     strata notes                    what people know about these things, and what no longer matches
+    strata observed [--range 24h]   compare the graph with production's own span metrics
     strata note <key> "<text>"      write one down — survives every rebuild
     strata check                    re-run the golden queries in graph.yml
     strata dispatch [--allow-prod]  read config VALUES that name a route, so a row becomes an edge
@@ -1176,6 +1178,47 @@ async function main(): Promise<number> {
     });
     console.log(`Written to ${where}.`);
     console.log(`It attaches on the next build — run: strata build`);
+    return 0;
+  }
+
+  if (cmd === "observed") {
+    if (!cfg.telemetry?.prometheus) {
+      console.error(`No telemetry configured. Add to graph.yml:\n`
+        + `  telemetry:\n    prometheus: https://<your-prometheus-or-grafana-proxy>\n`
+        + `    headers:\n      Authorization: "Bearer $TOKEN_ENV_VAR"`);
+      return 2;
+    }
+    const range = arg(argv, "range") ?? "24h";
+    const rows = await fetchObserved(cfg.telemetry.prometheus, cfg.telemetry.headers ?? {}, range);
+    const rep = compareObserved(ix, loadGraph(cfg), rows, range,
+      cfg.patterns.deployAliases ?? {});
+    if (json) { console.log(JSON.stringify(rep, null, 2)); return 0; }
+    console.log(`Production's last ${range}, compared with this graph:\n`);
+    console.log(`  services emitting traffic   ${rep.observedServices}`
+      + `   (${rep.matchedServices} matched to the index)`);
+    console.log(`  routes observed             ${rep.observedRoutes}`
+      + `   (${rep.matchedRoutes} the index already knew)`);
+    if (rep.unknownServices.length) {
+      console.log(`\n  running in production, UNKNOWN to this index:`);
+      for (const u of rep.unknownServices) {
+        console.log(`    ${u.service.padEnd(36)} ${u.calls.toLocaleString()} call(s), `
+          + `${u.routes} route(s) — a repo nobody configured, or a rename for `
+          + `patterns.deployAliases`);
+      }
+    }
+    if (rep.missingRoutes.length) {
+      console.log(`\n  served in production, NOT in the index — reader blind spots, `
+        + `busiest first:`);
+      for (const m of rep.missingRoutes.slice(0, 20)) {
+        console.log(`    ${m.service.padEnd(28)} ${m.route.padEnd(52)} `
+          + `${m.calls.toLocaleString()} call(s)`);
+      }
+      if (rep.missingRoutes.length > 20) {
+        console.log(`    … ${rep.missingRoutes.length - 20} more — use --json for all`);
+      }
+    } else {
+      console.log(`\n  every observed route is in the index.`);
+    }
     return 0;
   }
 
