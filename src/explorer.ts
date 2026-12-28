@@ -2,7 +2,7 @@ import { gzipSync } from "node:zlib";
 import type { Index } from "./index-model.js";
 import { servicesByEnvironment, appDirsOf } from "./query-deploy.js";
 import type { SymbolGraph } from "./graph.js";
-import { projectGraph, type GraphView, type NodeKind } from "./graph-view.js";
+import { projectGraph, nodeId, type GraphView, type NodeKind } from "./graph-view.js";
 import { findRegions, findFlows, type Region, type Flow } from "./regions.js";
 import type { DispatchEdge } from "./dispatch.js";
 
@@ -60,6 +60,14 @@ interface Packed {
   kt: string[]; rt: string[]; ft: string[]; xt: string[]; et: string[];
   /** Parallel node arrays. */
   L: string[]; K: number[]; R: number[]; F: number[]; N: number[]; X: number[];
+  /**
+   * What a PERSON knows about a node, carried into the page beside it.
+   *
+   * The graph says what the code does. A note says what somebody decided — "a negative tip
+   * cancels surge" is nowhere in the code and changes what a correct change looks like, so it
+   * belongs on the thing itself, not in a document nobody opens.
+   */
+  nt: Array<{ i: number; note: string; tags?: string[]; by?: string; source?: string }>;
   /** Edges as [from, to, kind] triples, flattened. */
   E: number[];
   /** Per-edge evidence, `repo/path:line`, interned; 0 means none. */
@@ -283,7 +291,7 @@ export function packExplorer(
 
   const p: Packed = {
     kt, rt, ft, xt, et, wt, drop,
-    L: [], K: [], R: [], F: [], N: [], X: [], E: [], W: [], rg: [], fl: [],
+    L: [], K: [], R: [], F: [], N: [], X: [], E: [], W: [], rg: [], fl: [], nt: [],
     mp: { sv: [], ca: [], tb: [], tc: [], tp: [], ev: [] },
   };
 
@@ -296,6 +304,46 @@ export function packExplorer(
     p.N.push(n.line ?? 0);
     p.X.push(id(xm, xt, n.ref ?? ""));
   }
+
+  /**
+   * Resolve each note's key to the node it is about.
+   *
+   * A key that resolves to nothing is NOT reported here — the build already did that, loudly,
+   * and saying it twice in two places invites the two to disagree.
+   */
+  for (const n of ix.knowledge?.notes ?? []) {
+    const at = n.key.indexOf(":");
+    const kind = n.key.slice(0, at).toLowerCase();
+    const subject = n.key.slice(at + 1).trim();
+    let nid = "";
+    if (kind === "table") nid = nodeId.table(subject);
+    else if (kind === "column") {
+      const dot = subject.lastIndexOf(".");
+      nid = dot > 0 ? nodeId.column(subject.slice(0, dot), subject.slice(dot + 1)) : "";
+    } else if (kind === "repo" || kind === "service") nid = nodeId.service(subject);
+    else if (kind === "topic") nid = nodeId.topic(subject);
+    else if (kind === "symbol") {
+      // `repo/path:name` is how a person writes it; the view keys symbols per ref, so the
+      // note lands on every branch that still declares it.
+      const slash = subject.indexOf("/"), colon = subject.lastIndexOf(":");
+      if (slash > 0 && colon > slash) {
+        const want = `${subject.slice(0, slash)}:${subject.slice(slash + 1, colon)}:${subject.slice(colon + 1)}`;
+        for (const [id2, i2] of slot) {
+          if (id2.startsWith("sym:") && id2.endsWith(`:${want}`)) {
+            p.nt.push({ i: i2, note: n.note, ...(n.tags ? { tags: n.tags } : {}),
+              ...(n.by ? { by: n.by } : {}), ...(n.source ? { source: n.source } : {}) });
+          }
+        }
+        continue;
+      }
+    }
+    const i3 = nid ? slot.get(nid) : undefined;
+    if (i3 !== undefined) {
+      p.nt.push({ i: i3, note: n.note, ...(n.tags ? { tags: n.tags } : {}),
+        ...(n.by ? { by: n.by } : {}), ...(n.source ? { source: n.source } : {}) });
+    }
+  }
+
 
   for (const list of v.out.values()) {
     for (const e of list) {

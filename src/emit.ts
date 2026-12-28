@@ -358,9 +358,16 @@ these datastores, and a column one service renames is a column another service r
 strata blast <table>              # which services would feel it
 strata touches <table>.<column>   # which FUNCTIONS touch it, with file and line
 strata where-used <table>.<column>  # the actual call sites, strongest first
+strata notes                      # what PEOPLE know about these things, that the code does not say
 \`\`\`
 
 Work in that order. \`blast\` tells you who to talk to; \`touches\` tells them where to look.
+
+Read \`strata notes\` before concluding anything about behaviour. The graph says what the code
+does; a note says what somebody DECIDED — "a negative tip cancels surge" is not derivable from
+reading \`applySurge\`, and acting without it produces a correct-looking change that breaks a
+rule nobody wrote down. Found something of that kind? Write it back:
+\`strata note symbol:<repo>/<path>:<name> "<what the next person needs to know>"\`.
 
 ${worked}
 

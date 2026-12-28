@@ -11,6 +11,7 @@ import { serve } from "./mcp.js";
 import { project, build as buildGraphDb, ask as askGraphDb } from "./graphdb.js";
 import { affects, type AffectRow } from "./affects.js";
 import { coverage } from "./coverage.js";
+import { addNote, parseKey } from "./notes.js";
 import {
   deployOf, envValue, environments, envDiff, servicesByEnvironment, appDirsOf, syncWarnings,
   environmentLabel,
@@ -52,6 +53,8 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     strata build [--fetch]          index the repos in graph.yml
     strata status                   what is indexed, and how far behind each branch is
     strata coverage                 how much of the estate actually mapped, and what did not
+    strata notes                    what people know about these things, and what no longer matches
+    strata note <key> "<text>"      write one down — survives every rebuild
     strata check                    re-run the golden queries in graph.yml
     strata dispatch [--allow-prod]  read config VALUES that name a route, so a row becomes an edge
 
@@ -1114,6 +1117,65 @@ async function main(): Promise<number> {
          ...a.result.map((e) => `  ${e.from} ~> ${e.to}   ${e.transport} ${e.topic}\n` +
            `      produced ${e.producedAt}\n      consumed ${e.consumedAt}`)]
       : [`no topic is both produced and consumed by indexed services.`], json);
+    return 0;
+  }
+
+  /**
+   * What people know, kept beside the graph rather than inside it.
+   *
+   * `strata notes` reads them back with whatever each is attached to; `strata note <key>
+   * "<text>"` writes one down. Orphans are printed first and loudly: a note whose key no
+   * longer matches is the one most worth rescuing.
+   */
+  if (cmd === "notes") {
+    const k = ix.knowledge;
+    if (json) { console.log(JSON.stringify(k ?? { notes: [], orphans: [] }, null, 2)); return 0; }
+    if (!k || (!k.notes.length && !k.orphans.length)) {
+      console.log(`No notes yet. Write one with:\n`
+        + `  strata note table:<name> "what a person needs to know"\n`
+        + `They live in strata-notes.yml beside graph.yml, and are re-attached on every build.`);
+      return 0;
+    }
+    if (k.orphans.length) {
+      console.log(`${k.orphans.length} note(s) match NOTHING in this index:\n`);
+      for (const o of k.orphans) {
+        console.log(`  ${o.key}`);
+        console.log(`    ${o.note}`);
+        console.log(`    ${o.why}\n`);
+      }
+    }
+    console.log(`${k.notes.length} note(s) attached, from ${k.file}:\n`);
+    for (const n of k.notes) {
+      console.log(`  ${n.key}`);
+      console.log(`    ${n.note}`);
+      const tail = [n.tags?.length ? n.tags.join(", ") : "", n.source ?? "", n.by ?? ""]
+        .filter(Boolean).join("  ·  ");
+      if (tail) console.log(`    ${tail}`);
+      console.log("");
+    }
+    return 0;
+  }
+
+  if (cmd === "note") {
+    const key = argv[1] ?? "";
+    const text = argv[2] ?? "";
+    if (!parseKey(key) || !text) {
+      console.error(`Usage: strata note <key> "<what a person needs to know>" `
+        + `[--tags a,b] [--source <url>] [--by <name>]\n`
+        + `  key is one of: table:<name>  column:<table>.<col>  repo:<name>  topic:<name>\n`
+        + `                 symbol:<repo>/<path>:<name>  endpoint:<METHOD> <path>`);
+      return 2;
+    }
+    const where = resolve(cfg.root, cfg.notes ?? "strata-notes.yml");
+    const tags = arg(argv, "tags");
+    addNote(where, {
+      key, note: text,
+      ...(tags ? { tags: tags.split(",").map((t) => t.trim()).filter(Boolean) } : {}),
+      ...(arg(argv, "source") ? { source: arg(argv, "source")! } : {}),
+      ...(arg(argv, "by") ? { by: arg(argv, "by")! } : {}),
+    });
+    console.log(`Written to ${where}.`);
+    console.log(`It attaches on the next build — run: strata build`);
     return 0;
   }
 

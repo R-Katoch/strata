@@ -74,6 +74,14 @@ export interface GraphConfig {
    * confidently about code nobody runs.
    */
   branchPatterns?: { production?: string; integration?: string };
+  /**
+   * Where the team's own notes live. Defaults to `strata-notes.yml` beside this config.
+   *
+   * Configurable because the knowledge belongs to the organisation, not to the tool: some
+   * teams will want it in a docs repository or behind different review rules than the graph
+   * config itself.
+   */
+  notes?: string;
   repos: RepoConfig[];
   datastores: DatastoreConfig[];
   patterns: {

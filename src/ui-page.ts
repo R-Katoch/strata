@@ -255,6 +255,14 @@ button.more{background:none;border:0;color:var(--accent);cursor:pointer;font:inh
    The page opens on ONE thing to do. Everything that used to be on screen at once —
    six panels, a twelve-button toolbar, a node list nobody could reach the bottom of —
    is either part of an answer now or folded away under "More about this estate". */
+/* What a PERSON wrote down. Deliberately the loudest thing on the page after the name: it is
+   the one fact here that reading the code cannot give you back. */
+.known{border:1px solid var(--accent);border-left-width:3px;border-radius:8px;
+  background:var(--accent-soft);padding:11px 14px;margin:0 0 14px}
+.known h4{margin:0 0 5px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;
+  color:var(--accent)}
+.known p{margin:0 0 4px;font-size:14px;line-height:1.5}
+.known .who{font-size:11.5px;color:var(--muted)}
 .ask{max-width:760px;margin:40px auto 0;text-align:center}
 /* Compact: the search stays on the page WITH the graph instead of replacing it. A page
    called "the estate graph" that opens on a search box and no graph is not that page. */
@@ -2331,6 +2339,23 @@ function boot(P) {
     answerEl.appendChild(head);
 
     // The headline: what happens if you change it. Said in a sentence, before any list.
+    /**
+     * What somebody KNOWS about this, before anything the code says about it.
+     *
+     * A reader who misses this makes a change that looks right and breaks a rule nobody wrote
+     * down, so it goes above the lede rather than in a panel further down.
+     */
+    for (const n of (P.nt || [])) {
+      if (n.i !== i) continue;
+      const box = el("div", "known");
+      box.appendChild(el("h4", null, "What the team knows"));
+      box.appendChild(el("p", null, n.note));
+      const who = [n.tags && n.tags.length ? n.tags.join(", ") : "", n.by || "", n.source || ""]
+        .filter(Boolean).join("  ·  ");
+      if (who) box.appendChild(el("div", "who", who));
+      answerEl.appendChild(box);
+    }
+
     const r = reach(i);
     // A service does not "feel" its own change — saying so put the thing you asked about at
     // the top of the list of things it affects, which answers nothing.

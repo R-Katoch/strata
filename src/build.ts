@@ -7,6 +7,7 @@ import { isRepo, resolveRefs, listTree, readBlobs, remoteSha, behindBy, fetchRem
 import { extractSql, extractDefinitions, MAX_SOURCE_BYTES } from "./extract.js";
 import { extractOrm, type ModelDecl, type OrmSite } from "./orm.js";
 import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
+import { readNotes, parseKey } from "./notes.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
 import { extractApi, linkCalls, joinProto, globalPrefix, normalisePath,
   type Endpoint, type Outbound, type Link } from "./api.js";
@@ -135,6 +136,9 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
   let edges: Edge[] = [];
   /** Secret shapes seen and removed, counted so a build can report them. */
   const secrets = new Map<string, number>();
+  // Read before anything else so a malformed notes file is a loud failure at the start of a
+  // build rather than a surprise at the end of one.
+  const notes = readNotes(resolve(cfg.root, "graph.yml"), cfg.notes);
   let endpoints: Endpoint[] = [];
   /** Per application directory, the prefix its bootstrap mounts every route under. */
   const prefixes: Array<{ repo: string; ref: string; dir: string; prefix: string }> = [];
@@ -475,6 +479,42 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
   const { links, unlinked } = wantSymbols
     ? linkCalls(endpoints, outbound, hints)
     : { links: [], unlinked: [] };
+
+  /**
+   * Re-attach what people wrote down, and say loudly what no longer matches.
+   *
+   * Matching is by what the key names, not by where it sits: a table key matches if the
+   * estate has that table, a symbol key if that file still declares that name. A key that
+   * matches nothing is kept and reported — a note orphaned by a rename is the one most worth
+   * rescuing, and silently dropping it is how this kind of knowledge dies.
+   */
+  {
+    const known: Record<string, Set<string>> = {
+      table: new Set(ix.usages.map((u) => u.table)),
+      column: new Set(ix.usages.filter((u) => u.column).map((u) => `${u.table}.${u.column}`)),
+      repo: new Set(cfg.repos.map((r) => r.name)),
+      symbol: new Set(nodes.map((n) => `${n.repo}/${n.path}:${n.name}`)),
+      endpoint: new Set(endpoints.map((e) => `${e.method} ${e.path}`)),
+      topic: new Set(topics.map((t) => t.topic)),
+    };
+    const attached: NonNullable<Index["knowledge"]>["notes"] = [];
+    const orphans: NonNullable<Index["knowledge"]>["orphans"] = [];
+    for (const n of notes.notes) {
+      const k = parseKey(n.key);
+      if (k && known[k.kind]?.has(k.subject)) { attached.push(n); continue; }
+      orphans.push({ key: n.key, note: n.note,
+        why: k ? `nothing in this index is ${k.kind} "${k.subject}" — renamed, removed, or `
+          + `in a repository this index does not cover`
+          : `"${n.key}" is not an addressable key` });
+    }
+    if (notes.notes.length) {
+      say(`  ${attached.length} note(s) re-attached from ${notes.path}`
+        + (orphans.length ? ` — ${orphans.length} match nothing and are reported, not dropped` : ``));
+    }
+    if (attached.length || orphans.length) {
+      ix.knowledge = { file: notes.path, notes: attached, orphans };
+    }
+  }
 
   return {
     index: ix,

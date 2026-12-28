@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { extractSql, cteProjections, extractDefinitions } from "../src/extract.js";
+import { parseKey } from "../src/notes.js";
 import { impliedTables } from "../src/build.js";
 
 /**
@@ -541,4 +542,17 @@ test("each added column reports its own line", () => {
     extractDefinitions("ALTER TABLE orders\nADD COLUMN a INT,\nADD COLUMN b INT;", "m.sql")
       .map((h) => `${h.column}:${h.line}`),
     ["a:2", "b:3"]);
+});
+
+test("a note is addressable, and a key that is not addressable is refused", () => {
+  // The key is what survives a rebuild, so it has to be checked when it is written, not
+  // discovered to be meaningless later.
+  assert.deepEqual(parseKey("table:rider_shifts"), { kind: "table", subject: "rider_shifts" });
+  assert.deepEqual(parseKey("column:rider_shifts.rider_id"),
+    { kind: "column", subject: "rider_shifts.rider_id" });
+  // `service:` and `repo:` name the same thing from two directions.
+  assert.deepEqual(parseKey("service:fulfillment"), { kind: "repo", subject: "fulfillment" });
+  assert.equal(parseKey("rider_shifts"), null, "a bare name says nothing about what it is");
+  assert.equal(parseKey("wobble:x"), null, "an unknown kind is refused, not assumed");
+  assert.equal(parseKey("table:"), null);
 });

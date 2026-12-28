@@ -125,6 +125,19 @@ export interface Index {
   /** Refs that were configured but are not in the clone — a finding, not a silent skip. */
   missing: Array<{ repo: string; ref: string }>;
   /**
+   * What people know that the code does not say, attached to the thing it is about.
+   *
+   * Written by hand in a file the team owns and re-attached on every build, because the graph
+   * itself is rebuilt from scratch and would otherwise erase it. `orphans` are notes whose
+   * key matches nothing — usually a rename, which is exactly when a note is most valuable and
+   * most easily lost, so they are reported rather than dropped.
+   */
+  knowledge?: {
+    file: string;
+    notes: Array<{ key: string; note: string; tags?: string[]; source?: string; by?: string }>;
+    orphans: Array<{ key: string; note: string; why: string }>;
+  };
+  /**
    * Repos that were read but yielded no parseable file at all.
    *
    * The most dangerous result this tool can produce, because it looks exactly like success: a
