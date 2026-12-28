@@ -391,20 +391,23 @@ test("the page gives somewhere to start without knowing a name", async () => {
   assert.ok(egs.every((b: any) => b.textContent.length > 1));
 });
 
-test("the page opens on a question, with real things to try", async () => {
-  // It used to open on a settled cloud of every service at once, beside a node list nobody
-  // could reach the bottom of, and a toolbar whose every button was disabled because it
-  // acted on a selection that view could not make. "What do I do with it" had no answer.
+test("the page opens ON the graph, with search above it", async () => {
+  // It opened on a search box with the graph hidden behind it, and the first thing a reader
+  // said was "there is no graph". The page IS the estate graph; the search is a bar on top of
+  // it, not a door in front of it. (It opened on a settled cloud of everything at once long
+  // before that, which is the opposite failure — the map is levelled, not a hairball.)
   const { dom } = await openPage(...Object.values(fixture()) as [Index, SymbolGraph]);
-  assert.equal(dom.ids.get("ask")!.hidden, false, "the question is not on screen");
+  assert.equal(dom.ids.get("exp")!.hidden, false, "the graph is not on screen");
+  assert.equal(dom.ids.get("ask")!.hidden, false, "there is no way to search");
   assert.equal(dom.ids.get("answer")!.hidden, true, "an answer is showing before anything was asked");
-  assert.equal(dom.ids.get("exp")!.hidden, true, "the diagram is showing before it was asked for");
 
-  // The examples come from THIS estate, so they are things the reader recognises.
-  const egs = dom.ids.get("egs")!.find((x: any) => x.tag === "button");
-  assert.ok(egs.length >= 2, `only ${egs.length} example(s) offered`);
-  assert.ok(egs.some((b: any) => b.textContent === "orders"),
-    `the examples are not from this estate: ${egs.map((b: any) => b.textContent).join(", ")}`);
+  // And the graph it opens on has this estate's services actually drawn in it.
+  const circles = dom.ids.get("canvas")!.find((x: any) => x.tag === "circle");
+  assert.ok(circles.length >= 2, `the graph drew ${circles.length} node(s)`);
+  // The panel carries `hidden` in the markup, and drawing into a hidden container looks
+  // identical to working from the inside. Assert the ATTRIBUTE is gone, not just the field.
+  assert.ok(!dom.ids.get("exp")!.attrs?.hidden,
+    "the graph panel still carries its hidden attribute, so nothing is on screen");
 });
 
 test("an example opens an answer, with no button to press first", async () => {

@@ -91,7 +91,7 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
   color:var(--muted);font-size:12.5px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .muted{color:var(--muted)}
 /* ── explorer ───────────────────────────────────────────────────────────────── */
-.canvas-wrap{position:relative;flex:1;min-height:420px;background:
+.canvas-wrap{position:relative;flex:1;min-height:0;background:
   radial-gradient(circle at 50% 40%, color-mix(in srgb, var(--accent) 5%, transparent), transparent 70%);
   border-bottom:1px solid var(--line);overflow:hidden}
 #canvas{width:100%;height:100%;display:block;cursor:grab;touch-action:none}
@@ -107,7 +107,7 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
   border-bottom:1px solid var(--line);background:var(--panel)}
 .exp-bar .sep{width:1px;height:18px;background:var(--line);margin:0 3px}
 .exp-bar .lbl{font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin-right:2px}
-.exp-detail{max-height:260px;overflow:auto;padding:12px 16px}
+.exp-detail{min-height:0;max-height:none;overflow:auto;padding:12px 16px}
 .gn{cursor:pointer}
 .gn circle{stroke-width:2;transition:stroke-width .12s}
 .gn text{font-size:10.5px;fill:var(--ink);pointer-events:none;paint-order:stroke;
@@ -173,11 +173,14 @@ footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
 .filters>summary:hover{color:var(--ink);border-color:var(--accent)}
 .filters[open]>summary{color:var(--accent);border-color:var(--accent)}
 .filters[open]{display:block;flex-basis:100%;margin-top:6px}
-.exp{display:block;border:1px solid var(--line);
-  border-radius:10px;background:var(--panel);overflow:hidden;min-height:560px}
+/* Bounded to the WINDOW. Unbounded, the canvas grew to 1326px inside a 913px window, so the
+   graph sat below the fold and the page scrolled — which reads exactly like "there is no
+   graph". The whole point of a map is that you can see all of it at once. */
+.exp{display:block;border:1px solid var(--line);border-radius:10px;background:var(--panel);
+  overflow:hidden;height:calc(100vh - 250px);min-height:440px}
 /* The canvas and the details beside it, which is what the space is for. */
-.exp-main{display:grid;grid-template-rows:auto minmax(420px,1fr);min-width:0}
-.exp-split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,330px);min-height:0}
+.exp-main{display:grid;grid-template-rows:auto 1fr;min-width:0;height:100%;min-height:0}
+.exp-split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,330px);min-height:0;height:100%}
 .exp-split .canvas-wrap{border-right:1px solid var(--line);min-width:0}
 .exp-split .exp-detail{overflow:auto;min-width:0;max-height:none}
 @media (max-width:980px){ .exp-split{grid-template-columns:1fr} }
@@ -253,6 +256,14 @@ button.more{background:none;border:0;color:var(--accent);cursor:pointer;font:inh
    six panels, a twelve-button toolbar, a node list nobody could reach the bottom of —
    is either part of an answer now or folded away under "More about this estate". */
 .ask{max-width:760px;margin:40px auto 0;text-align:center}
+/* Compact: the search stays on the page WITH the graph instead of replacing it. A page
+   called "the estate graph" that opens on a search box and no graph is not that page. */
+.ask.compact{max-width:none;margin:0 0 10px;text-align:left}
+.ask.compact .askq,.ask.compact .egs{display:none}
+.ask.compact .askbox{font-size:14px;padding:9px 14px;border-radius:9px}
+.ask.compact .hits{position:absolute;z-index:40;left:0;right:0;margin-top:6px;max-height:60vh;
+  overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px}
+.ask.compact{position:relative}
 .askq{font-size:20px;font-weight:600;margin:0 0 16px;letter-spacing:-.01em}
 .askbox{width:100%;font-size:17px;padding:14px 18px;border-radius:12px;
   border:1px solid var(--line);background:var(--panel);color:var(--ink);
@@ -1355,11 +1366,49 @@ function boot(P) {
     svg.appendChild(defs());
     mapNodeEls.clear();
     mapEdgeEls = [];
+    /**
+     * The whole chain through the selection, not the one hop touching it.
+     *
+     * Clicking a service used to light only the edges with that service at one end, which
+     * answers "who do I talk to" and stops there. The question a reader is actually asking is
+     * where this thing sits in the flow: everything that reaches it, and everything it
+     * reaches, at the level currently on screen. Both are walked, and everything off those
+     * paths is dimmed rather than removed, so the shape of the estate is still visible around
+     * the answer.
+     */
+    const down = new Set(), up = new Set();
+    if (mapSel) {
+      const out = new Map(), inn = new Map();
+      for (const e of v.edges) {
+        if (!out.has(e.a)) out.set(e.a, []);
+        out.get(e.a).push(e.b);
+        if (!inn.has(e.b)) inn.set(e.b, []);
+        inn.get(e.b).push(e.a);
+      }
+      const walk = function (adj, seen) {
+        const queue = [mapSel];
+        seen.add(mapSel);
+        while (queue.length) {
+          const cur = queue.shift();
+          for (const nxt of adj.get(cur) || []) {
+            if (seen.has(nxt)) continue;
+            seen.add(nxt);
+            queue.push(nxt);
+          }
+        }
+      };
+      walk(out, down);
+      walk(inn, up);
+    }
+    const onPath = function (a, b) {
+      return (down.has(a) && down.has(b)) || (up.has(a) && up.has(b));
+    };
+
     const gE = mk("g", {}), gL = mk("g", {}), gN = mk("g", {});
     for (const e of v.edges) {
       const A = mapPos.get(e.a), B = mapPos.get(e.b);
       if (!A || !B) continue;
-      const hot = mapSel === e.a || mapSel === e.b;
+      const hot = mapSel ? onPath(e.a, e.b) : false;
       // Stop the line short of the target so the arrowhead sits outside the circle rather
       // than under it — an arrow hidden by the node it points at is not a direction.
       const dx = B.x - A.x, dy = B.y - A.y;
@@ -1391,7 +1440,9 @@ function boot(P) {
                      : isFn ? 6
                      : 7 + Math.min(10, Math.round(Math.log2(1 + meta.c) * 1.6));
       const g2 = mk("g", {
-        class: "gn" + (mapSel === id ? " sel" : "") + (isSv && offEnv(nd.i) ? " offenv" : ""),
+        class: "gn" + (mapSel === id ? " sel" : "")
+          + (mapSel && !down.has(id) && !up.has(id) ? " faded" : "")
+          + (isSv && offEnv(nd.i) ? " offenv" : ""),
       });
       const circle = mk("circle", {
         cx: p.x, cy: p.y, r: r,
@@ -1491,6 +1542,11 @@ function boot(P) {
 
   /** Back to the estate map, from wherever the canvas happens to be. */
   function toMap() {
+    // Showing the map is this function's job. Leaving it to the caller meant the page booted
+    // into the map with the panel still carrying its hidden attribute from the markup: the
+    // map was built, laid out and drawn, into a container nobody could see.
+    expEl.hidden = false;
+    answerEl.hidden = true;
     mapSel = null;
     selected = null;
     if (!mapPos.size) seedMap();
@@ -1644,6 +1700,11 @@ function boot(P) {
 
   function selectMap(id, nd) {
     mapSel = id;
+    // Re-fit before drawing. The layout keeps settling after the map opens, so a click a
+    // second later drew the new selection against a view fitted to where the nodes USED to
+    // be — the canvas went blank with the graph pushed off the bottom edge, which reads as
+    // "there is no graph" rather than "the view is stale".
+    fitMap();
     drawMap();
     drawMapDetail(nd);
     const isSv = nd.k === "sv";
@@ -2406,9 +2467,13 @@ function boot(P) {
   }
 
   function showAsk() {
+    // The search bar is always on the page now, so "ask something else" means: put the graph
+    // back and move the cursor to the box. It never leaves the reader on a blank screen.
     answerEl.hidden = true;
-    expEl.hidden = true;
     askEl.hidden = false;
+    askEl.classList.add("compact");
+    if (expEl.hidden) toMap();
+    expEl.hidden = false;
     q.focus();
     q.select();
   }
@@ -2701,9 +2766,18 @@ function boot(P) {
   }
   drawBar();
   drawList();
-  if (mode === "map") drawMapDetail(null); else drawDetail();
-  // The diagram is built and ready; it is simply not what the page opens on.
-  showAsk();
+  /**
+   * Open on the GRAPH.
+   *
+   * The page is the estate graph, and it used to open on a search box with the graph hidden
+   * behind it — "there is no graph" was the first thing a reader said about it, and they were
+   * right. The map is what the page is for; the search sits above it as a bar, so nothing is
+   * one click further away than it was.
+   */
+  askEl.classList.add("compact");
+  askEl.hidden = false;
+  answerEl.hidden = true;
+  toMap();
 }
 
 </script>

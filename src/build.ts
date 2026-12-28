@@ -8,7 +8,8 @@ import { extractSql, extractDefinitions, MAX_SOURCE_BYTES } from "./extract.js";
 import { extractOrm, type ModelDecl, type OrmSite } from "./orm.js";
 import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
-import { extractApi, linkCalls, joinProto, type Endpoint, type Outbound, type Link } from "./api.js";
+import { extractApi, linkCalls, joinProto, globalPrefix, normalisePath,
+  type Endpoint, type Outbound, type Link } from "./api.js";
 import { extractMongo } from "./mongo.js";
 import { extractDeploy, isDeployPath, type DeployFacts } from "./deploy.js";
 import { resolveEnvFor, MESSAGING_VAR, serviceUrlHints, appDirsOf } from "./query-deploy.js";
@@ -69,6 +70,18 @@ export function strataVersion(): string {
 export interface BuildOutput { index: Index; graph: SymbolGraph }
 
 
+/**
+ * The application directory a bootstrap file governs.
+ *
+ * `apps/redis-hooks/src/main.ts` governs `apps/redis-hooks/`; a `src/main.ts` at the root
+ * governs the whole repository. In a monorepo one app may set a prefix and its neighbour not,
+ * so a prefix is never applied repo-wide when the bootstrap sits inside an app.
+ */
+function dirOfApp(path: string): string {
+  const m = /^(.*?\/)src\//.exec(path);
+  return m?.[1] ?? "";
+}
+
 export async function build(cfg: GraphConfig, opts: BuildOptions = {}): Promise<Index> {
   return (await buildAll(cfg, opts)).index;
 }
@@ -123,6 +136,8 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
   /** Secret shapes seen and removed, counted so a build can report them. */
   const secrets = new Map<string, number>();
   let endpoints: Endpoint[] = [];
+  /** Per application directory, the prefix its bootstrap mounts every route under. */
+  const prefixes: Array<{ repo: string; ref: string; dir: string; prefix: string }> = [];
   const outbound: Outbound[] = [];
   const topics: Topic[] = [];
   /**
@@ -250,6 +265,13 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
             }
           }
 
+          // A bootstrap file says what prefix the service it starts mounts everything under.
+          // Collected here and applied after the sweep, because the controllers it governs
+          // are usually read before it.
+          if (/\bmain\.[jt]s$/.test(path)) {
+            const pre = globalPrefix(src);
+            if (pre) prefixes.push({ repo: repo.name, ref, dir: dirOfApp(path), prefix: pre });
+          }
           const api = extractApi(repo.name, ref, path, src);
           endpoints.push(...api.endpoints);
           // An outbound call keeps its raw URL expression so a person can read it; that
@@ -426,6 +448,25 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
         `calls through those variables resolve` +
         (derived.rejected.length ? ` — ${derived.rejected.length} more point somewhere this ` +
           `index does not cover` : ``));
+  }
+
+  /**
+   * Every route of a service that mounts under a prefix actually lives under that prefix.
+   *
+   * Applied to the endpoints whose file sits inside the same application directory as the
+   * bootstrap that declared it — in a monorepo one app may set a prefix and its neighbour
+   * not, so this is never applied repo-wide.
+   */
+  if (prefixes.length) {
+    let moved = 0;
+    endpoints = endpoints.map((e) => {
+      const hit = prefixes.find((p) => p.repo === e.repo && p.ref === e.ref
+        && (p.dir === "" || e.file.startsWith(p.dir)));
+      if (!hit || e.path.startsWith(`${hit.prefix}/`) || e.path === hit.prefix) return e;
+      moved++;
+      return { ...e, path: normalisePath(hit.prefix + e.path) };
+    });
+    say(`  ${moved} route(s) carry a service's global prefix, so calls through it resolve`);
   }
 
   // A gRPC method declared in a proto and implemented in a controller is one endpoint.

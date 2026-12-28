@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { extractApi, linkCalls, normalisePath, type Endpoint, type Outbound , joinProto } from "../src/api.js";
+import { extractApi, linkCalls, normalisePath, globalPrefix, type Endpoint, type Outbound , joinProto } from "../src/api.js";
 import { extractSymbols } from "../src/symbols.js";
 
 /** Framework shapes here were read off a real estate, not invented. */
@@ -492,4 +492,20 @@ test("new URL only takes the base when the first argument is known to be relativ
   assert.equal(out[0]?.host, undefined, "nothing says this call is relative");
   assert.equal(out[0]?.envVar, "DEFAULT_MS.URL", "the name it goes through is still known");
   assert.equal(out[1]?.path, "/account/{param}/balance");
+});
+
+test("a service's global prefix is part of every route it serves", () => {
+  // `app.setGlobalPrefix("api")` means a controller declaring /manual-rider-payouts/:id
+  // actually serves /api/manual-rider-payouts/:id. Reading the controller alone gave the
+  // wrong address, so a caller's perfectly literal POST matched nothing and the dependency
+  // was absent from the graph — 876 routes on this estate were at the wrong address.
+  assert.equal(globalPrefix(`const app = await NestFactory.create(AppModule);
+    app.setGlobalPrefix('api');`), "/api");
+  // The Nx template puts it in a variable first.
+  assert.equal(globalPrefix(`const globalPrefix = 'api';
+    app.setGlobalPrefix(globalPrefix);`), "/api");
+  assert.equal(globalPrefix("app.setGlobalPrefix('api/v2')"), "/api/v2");
+  // A prefix this reader cannot resolve to a literal is NOT guessed at.
+  assert.equal(globalPrefix("app.setGlobalPrefix(cfg.prefix)"), "");
+  assert.equal(globalPrefix("const app = 1"), "");
 });

@@ -153,6 +153,29 @@ export function identifying(path: string): boolean {
   return path.split("/").some((seg) => seg !== "" && seg !== "{param}");
 }
 
+/**
+ * The prefix a service mounts ALL of its routes under.
+ *
+ * `app.setGlobalPrefix("api")` in a NestJS bootstrap means a controller declaring
+ * `/manual-rider-payouts/:id/trigger` actually serves `/api/manual-rider-payouts/:id/trigger`.
+ * Reading the controller alone gives the wrong address, so a caller's perfectly literal
+ * `POST /api/manual-rider-payouts/…` matched nothing and the dependency between those two
+ * services was simply absent from the graph. The prefix is written down once, in the file
+ * that starts the service, and it is part of every route that service serves.
+ *
+ * Returns "" when the file does not set one, or sets one this reader cannot resolve to a
+ * literal — a prefix taken from config is not guessed at.
+ */
+export function globalPrefix(src: string): string {
+  const m = /setGlobalPrefix\s*\(\s*(?:["'`]([^"'`]+)["'`]|([A-Za-z_$][\w$]*))/.exec(src);
+  if (!m) return "";
+  if (m[1]) return normalisePath(m[1]);
+  // `const globalPrefix = "api"; app.setGlobalPrefix(globalPrefix)` — the common Nx template.
+  const name = m[2];
+  const decl = new RegExp(`\\b(?:const|let|var)\\s+${name}\\s*=\\s*["'\`]([^"'\`]+)["'\`]`).exec(src);
+  return decl?.[1] ? normalisePath(decl[1]) : "";
+}
+
 export function normalisePath(p: string): string {
   let out = p.trim();
   if (!out.startsWith("/")) out = `/${out}`;
