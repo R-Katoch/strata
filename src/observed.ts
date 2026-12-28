@@ -1,6 +1,6 @@
 import type { Index } from "./index-model.js";
 import type { SymbolGraph } from "./graph.js";
-import { normalisePath } from "./api.js";
+import { normalisePath, expandOptionalParams } from "./api.js";
 
 /**
  * The graph, checked against what production actually did.
@@ -137,7 +137,11 @@ export function compareObserved(
       // it, so "distance.DistanceService" becomes "distance.distance.DistanceService/…".
       // The collapsed spelling is tried too; nothing is invented, both are the same route.
       const dedup = parsed.path.replace(/^([\w-]+)\.\1\./, "$1.");
-      const keys = dedup === parsed.path ? [key] : [key, `${parsed.method} ${dedup}`];
+      // A span can carry the router's own optional marker (:id? → {param}?): the route is any
+      // of its expansions, exactly as the index expands them.
+      const keys = [...new Set(
+        expandOptionalParams([{ path: parsed.path }, ...(dedup === parsed.path ? [] : [{ path: dedup }])])
+          .map((v) => `${parsed.method} ${v.path}`))];
       // ALL-method endpoints and health probes the platform adds are not blind spots.
       // OPTIONS is CORS plumbing the platform answers, and health/readiness probes live at
       // conventional paths under ANY prefix — neither says anything about the index.
