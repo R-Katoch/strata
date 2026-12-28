@@ -509,3 +509,26 @@ test("a service's global prefix is part of every route it serves", () => {
   assert.equal(globalPrefix("app.setGlobalPrefix(cfg.prefix)"), "");
   assert.equal(globalPrefix("const app = 1"), "");
 });
+
+test("a constant inside a template is a literal wherever it sits", () => {
+  // `${BASE}/${INTERNAL_PREFIX}/${path}` read as "/{param}/{param}" because only the LEADING
+  // hole was followed to its constant. Every one of payout-service's 79 routes lives under
+  // that prefix, so the monolith's whole dependency on it was invisible.
+  const src = `const config = require('./config')
+    const BASE_PATH = config.PAYOUT_SERVICE.URL
+    const INTERNAL_PREFIX = 'v1.0/payout/internal'
+    async function post (path, body) {
+      const cleanPath = path.replace(/^\\//, '')
+      const url = \`\${BASE_PATH}/\${INTERNAL_PREFIX}/\${cleanPath}\`
+      return await fetch(url, { method: 'POST' })
+    }`;
+  const out = extractApi("pidge_backend", "master", "helper/x/index.js", src).outbound;
+  assert.equal(out[0]?.path, "/v1.0/payout/internal/{param}");
+  assert.equal(out[0]?.envVar, "PAYOUT_SERVICE.URL");
+
+  // A hole whose value is NOT written down stays a parameter — nothing is invented.
+  const runtime = `async function go (seg) {
+      await fetch(\`https://api.x.com/\${seg}/items\`, { method: 'GET' })
+    }`;
+  assert.equal(extractApi("r", "master", "a.js", runtime).outbound[0]?.path, "/{param}/items");
+});

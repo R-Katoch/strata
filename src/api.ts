@@ -66,7 +66,7 @@ export interface Link {
   from: { repo: string; ref: string; file: string; line: number; caller?: string };
   to: { repo: string; ref: string; method: string; path: string; file: string; line: number };
   /** How the match was made — shown with every answer, because they are not equally strong. */
-  via: "env-var-and-path" | "path-only";
+  via: "env-var-and-path" | "path-only" | "literal-prefix";
 }
 
 export interface ApiExtract {
@@ -145,7 +145,11 @@ export function absoluteUrl(text: string): { path?: string; host?: string } | nu
   if (!m?.[1]) return null;
   try {
     const u = new URL(m[2] ? m[1] + m[2] : m[1]);
-    return { host: u.host, ...(u.pathname && u.pathname !== "/" ? { path: normalisePath(u.pathname) } : {}) };
+    // `new URL` percent-encodes the braces of our own parameter placeholder, so
+    // `https://api.x.com/${seg}/items` came back as "/%7Bparam%7D/items" and matched no
+    // declared route. The placeholder is ours; it is put back as written.
+    const path = u.pathname.replace(/%7B/gi, "{").replace(/%7D/gi, "}");
+    return { host: u.host, ...(path && path !== "/" ? { path: normalisePath(path) } : {}) };
   } catch { return null; }
 }
 
@@ -166,6 +170,25 @@ export function identifying(path: string): boolean {
  * Returns "" when the file does not set one, or sets one this reader cannot resolve to a
  * literal — a prefix taken from config is not guessed at.
  */
+/**
+ * The string a node IS, when it is plainly one — following a name to its constant.
+ *
+ * Deliberately narrow: a string literal, or an identifier declared equal to one. An
+ * environment read or anything computed returns "" and is left as a parameter, because the
+ * value is not written down.
+ */
+function literalOf(
+  node: ts.Node, consts: Map<string, ts.Expression>, depth: number,
+): string {
+  if (depth > 4) return "";
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
+  if (ts.isIdentifier(node)) {
+    const seen = consts.get(node.text);
+    return seen ? literalOf(seen, consts, depth + 1) : "";
+  }
+  return "";
+}
+
 export function globalPrefix(src: string): string {
   const m = /setGlobalPrefix\s*\(\s*(?:["'`]([^"'`]+)["'`]|([A-Za-z_$][\w$]*))/.exec(src);
   if (!m) return "";
@@ -410,6 +433,7 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
      * literal has been read yet, because that is the one position a base URL can occupy.
      */
     type Parts = { path?: string; host?: string; envVar?: string; conflict?: boolean };
+    const literalText = (n: ts.Node, d: number): string => literalOf(n, constNodes, d);
     const fromNode = (node: ts.Node, depth: number): Parts => {
       if (depth > 4) return {};
       if (ts.isParenthesizedExpression(node)) return fromNode(node.expression, depth);
@@ -438,7 +462,19 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
             if (base.envVar && !out.envVar) out.envVar = base.envVar;
             text = base.path ?? "";
           } else {
-            text += "{param}";
+            /**
+             * A hole that names a plain string constant is a LITERAL, wherever it sits.
+             *
+             * Only the leading hole was followed through the file's constants, so
+             * `${BASE}/${INTERNAL_PREFIX}/${path}` — where INTERNAL_PREFIX is the string
+             * "v1.0/payout/internal" — read as "/{param}/{param}", which identifies nothing.
+             * Every one of payout-service's 79 routes lives under that prefix, so the whole
+             * dependency between the monolith and it was invisible. A constant that resolves
+             * to an actual string literal is substituted; anything else stays a parameter,
+             * because anything else is genuinely chosen at runtime.
+             */
+            const lit = literalText(span.expression, depth + 1);
+            text += lit || "{param}";
           }
           text += span.literal.text;
         }
@@ -967,6 +1003,46 @@ export function linkCalls(
     let candidates = keys.flatMap((k) => byPath.get(k) ?? []);
     // Never match a service to itself: an in-process call is not a service dependency.
     candidates = candidates.filter((e) => e.repo !== call.repo);
+
+    /**
+     * A client wrapper calls a LITERAL PREFIX with the rest chosen by its caller.
+     *
+     * `${BASE}/v1.0/payout/internal/${path}` is how the monolith reaches every one of
+     * payout-service's 79 routes, through one generic `post(path, body)`. The exact route is
+     * genuinely runtime, so no single route matches — but the prefix is written down, and if
+     * exactly one indexed service serves anything under it then the DEPENDENCY is certain
+     * even though the route is not. Recording that is not a guess; recording which route
+     * would be.
+     *
+     * Only when the prefix has real segments of its own, and only when one service owns it.
+     */
+    if (!candidates.length && call.path.includes("{param}")) {
+      const prefix = call.path.slice(0, call.path.indexOf("{param}")).replace(/\/$/, "");
+      if (identifying(prefix)) {
+        const under = endpoints.filter((e) => e.repo !== call.repo
+          && (e.path === prefix || e.path.startsWith(`${prefix}/`)));
+        const repos = [...new Set(under.map((e) => e.repo))];
+        if (repos.length === 1 && under[0]) {
+          const to = under.find((e) => e.ref === call.ref) ?? under[0];
+          links.push({
+            from: { repo: call.repo, ref: call.ref, file: call.file, line: call.line },
+            to: { repo: to.repo, ref: to.ref, method: call.method, path: `${prefix}/…`,
+              file: to.file, line: to.line },
+            via: "literal-prefix",
+          });
+          continue;
+        }
+        if (repos.length > 1) {
+          unlinked.push({
+            call,
+            why: `${call.method} ${call.path} names the prefix ${prefix}, which ` +
+                 `${repos.length} services serve (${repos.join(", ")}) — no link recorded ` +
+                 `rather than a guess`,
+          });
+          continue;
+        }
+      }
+    }
 
     if (!candidates.length) {
       // A call to a named third-party host is fully understood — it simply does not go to
