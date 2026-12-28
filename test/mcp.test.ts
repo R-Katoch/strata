@@ -87,6 +87,7 @@ test("every advertised tool answers without throwing", async () => {
     strata_pipeline: {},
     strata_ref_diff: { repo: "inventory-svc", refA: "master", refB: "master" },
     strata_status: {},
+    strata_notes: { about: "surge" },
     strata_deploy: { app: "inventory-svc" },
     strata_env: { name: "HOLD_TOPIC" },
     strata_environments: {},

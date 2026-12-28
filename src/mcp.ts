@@ -312,6 +312,20 @@ const TOOLS = [
       "wrong, or before relying on an empty result.",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: "strata_notes",
+    description:
+      "What PEOPLE wrote down about tables, columns, services and functions — decisions the " +
+      "code cannot show, like 'a negative tip cancels surge'. Read these before changing " +
+      "anything pricing- or domain-rule-shaped: acting without them produces a correct-looking " +
+      "change that breaks a rule nobody wrote in code. Pass `about` to filter by substring.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        about: { type: "string", description: "Optional substring matched against key and text" },
+      },
+    },
+  },
 ];
 
 /** Freshness and blind spots, appended to every answer so they cannot be skipped. */
@@ -744,6 +758,29 @@ async function call(cfg: GraphConfig, name: string, args: Record<string, unknown
       for (const m of ix.missing) lines.push(`  ${m.repo}@${m.ref}`);
     }
     return text(lines.join("\n"));
+  }
+
+  if (name === "strata_notes") {
+    const about = typeof args["about"] === "string" ? args["about"].toLowerCase() : "";
+    const k = ix.knowledge;
+    if (!k || (!k.notes.length && !k.orphans.length)) {
+      return text("No notes recorded yet. A person writes one with: "
+        + "strata note <key> \"<what the next person needs to know>\"");
+    }
+    const hit = (key: string, note: string): boolean =>
+      !about || key.toLowerCase().includes(about) || note.toLowerCase().includes(about);
+    const lines: string[] = [];
+    for (const n of k.notes.filter((n) => hit(n.key, n.note))) {
+      lines.push(`${n.key}`, `  ${n.note}`);
+      const tail = [n.tags?.join(", ") ?? "", n.by ?? "", n.source ?? ""].filter(Boolean).join(" · ");
+      if (tail) lines.push(`  ${tail}`);
+      lines.push("");
+    }
+    for (const o of k.orphans.filter((o) => hit(o.key, o.note))) {
+      lines.push(`${o.key}  [ORPHAN — ${o.why}]`, `  ${o.note}`, "");
+    }
+    return text(lines.length ? lines.join("\n")
+      : `No note matches "${about}". ${k.notes.length} note(s) exist — call without a filter.`);
   }
 
   throw new Error(`unknown tool ${name}`);
