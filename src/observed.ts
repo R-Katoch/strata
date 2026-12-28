@@ -41,8 +41,11 @@ export interface ObservedReport {
 
 /** `GET /x/:id` → `{method, path}`; `grpc.pkg.Svc/Method` → the proto route shape. */
 export function parseSpanName(span: string): { method: string; path: string } | null {
-  const grpc = /^grpc\.(.+)$/.exec(span);
-  if (grpc?.[1]) return { method: "POST", path: grpc[1] };
+  // gRPC, however the collector spelled it: "grpc.pkg.Svc/M", bare "pkg.Svc/M", or an HTTP
+  // verb in front of either (gRPC rides POST on the wire). The index spells the method RPC,
+  // because the wire verb says nothing a reader wants.
+  const grpc = /^(?:[A-Z]+\s+)?(?:grpc\.)?([\w.-]+\.[\w-]+\/[\w-]+)$/.exec(span);
+  if (grpc?.[1]) return { method: "RPC", path: grpc[1] };
   const m = /^([A-Z]+)\s+(\/\S*)$/.exec(span);
   if (m?.[1] && m[2]) return { method: m[1], path: normalisePath(m[2]) };
   // A bare verb ("GET") or an internal name carries no route to compare — skipped, counted.
@@ -120,15 +123,27 @@ export function compareObserved(
     }
     report.matchedServices++;
     const known = served.get(matched) ?? new Set<string>();
+    // An app also serves what its repo declares OUTSIDE every app directory: the gRPC protos
+    // live in proto/ at the repo root, so zone.ZoneService sat on "misc-services" while the
+    // observed service was misc-services/zone. Shared code is ambiguous across the repo's
+    // apps — which is exactly why it stays repo-level — so the comparison accepts both.
+    const slash = matched.indexOf("/");
+    const repoLevel = slash > 0 ? served.get(matched.slice(0, slash)) : undefined;
     for (const r of its) {
       const parsed = parseSpanName(r.spanName);
       if (!parsed) continue;
       report.observedRoutes++;
       const key = `${parsed.method} ${parsed.path}`;
+      // OTel span names often repeat the package — the rpc.service attribute already carries
+      // it, so "distance.DistanceService" becomes "distance.distance.DistanceService/…".
+      // The collapsed spelling is tried too; nothing is invented, both are the same route.
+      const dedup = parsed.path.replace(/^([\w-]+)\.\1\./, "$1.");
+      const keys = dedup === parsed.path ? [key] : [key, `${parsed.method} ${dedup}`];
       // ALL-method endpoints and health probes the platform adds are not blind spots.
       // OPTIONS is CORS plumbing the platform answers, and health/readiness probes live at
       // conventional paths under ANY prefix — neither says anything about the index.
-      if (known.has(key) || known.has(`ALL ${parsed.path}`)
+      if (keys.some((k) => known.has(k) || repoLevel?.has(k))
+        || known.has(`ALL ${parsed.path}`) || repoLevel?.has(`ALL ${parsed.path}`)
         || parsed.method === "OPTIONS"
         || /\/(health|healthz|ready|live|metrics)$/.test(parsed.path)
         || /(^|\.)health\.v1\.Health\//.test(parsed.path)

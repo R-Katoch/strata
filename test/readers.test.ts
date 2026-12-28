@@ -195,6 +195,9 @@ test("observed span names parse into comparable routes", async () => {
   assert.deepEqual(parseSpanName("GET /v1.0/store/bop/orders/:id"),
     { method: "GET", path: "/v1.0/store/bop/orders/{param}" });
   assert.deepEqual(parseSpanName("grpc.notification.NotificationService/getEvent"),
-    { method: "POST", path: "notification.NotificationService/getEvent" });
+    { method: "RPC", path: "notification.NotificationService/getEvent" });
+  // The wire verb in front of a gRPC path is transport, not meaning.
+  assert.deepEqual(parseSpanName("POST zone.ZoneService/GetZoneInfo"),
+    { method: "RPC", path: "zone.ZoneService/GetZoneInfo" });
   assert.equal(parseSpanName("GET"), null, "a bare verb carries no route to compare");
 });

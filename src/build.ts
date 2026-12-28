@@ -11,7 +11,7 @@ import { readNotes, parseKey } from "./notes.js";
 import { detectApps, appOf, type AppDir } from "./apps.js";
 import { libManifestPaths, libName, consumedLibs, projectLibFacts, type EstateLib } from "./packages.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
-import { linkCalls, joinProto, globalPrefix, normalisePath,
+import { linkCalls, joinProto, globalPrefix, normalisePath, expandOptionalParams,
   type Endpoint, type Outbound, type Link } from "./api.js";
 import { readApi } from "./api-registry.js";
 import { extractMongo } from "./mongo.js";
@@ -534,6 +534,16 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
           `in this index consumes that package)` : ``));
     }
   }
+
+  /**
+   * An OPTIONAL parameter serves two routes.
+   *
+   * Nest and Express spell it `:vendor_id?`, and production proves both spellings are real:
+   * GET /channel/vendor answered 21,618 times in a day while the index knew only
+   * /channel/vendor/{param}. The expansion happens here, once, for every reader — a framework
+   * reader's job is to keep the marker, not to know what the core does with it.
+   */
+  endpoints = expandOptionalParams(endpoints);
 
   // A gRPC method declared in a proto and implemented in a controller is one endpoint.
   endpoints = joinProto(endpoints);

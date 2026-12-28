@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { extractApi, linkCalls, normalisePath, globalPrefix, type Endpoint, type Outbound , joinProto } from "../src/api.js";
+import { extractApi, linkCalls, normalisePath, globalPrefix, expandOptionalParams, type Endpoint, type Outbound , joinProto } from "../src/api.js";
 import { extractSymbols } from "../src/symbols.js";
 
 /** Framework shapes here were read off a real estate, not invented. */
@@ -531,4 +531,17 @@ test("a constant inside a template is a literal wherever it sits", () => {
       await fetch(\`https://api.x.com/\${seg}/items\`, { method: 'GET' })
     }`;
   assert.equal(extractApi("r", "master", "a.js", runtime).outbound[0]?.path, "/{param}/items");
+});
+
+test("an optional parameter serves two routes", () => {
+  // @Get('/:vendor_id?') answers /channel/vendor AND /channel/vendor/{param} — production
+  // served the bare one 21,618 times in a day while the index knew only the long one.
+  assert.deepEqual(
+    expandOptionalParams([{ path: "/channel/vendor/{param}?" }]).map((e) => e.path),
+    ["/channel/vendor/{param}", "/channel/vendor"]);
+  // A REQUIRED parameter stays one route, and an inner optional keeps a sane shape.
+  assert.deepEqual(expandOptionalParams([{ path: "/a/{param}" }]).map((e) => e.path), ["/a/{param}"]);
+  assert.deepEqual(
+    expandOptionalParams([{ path: "/a/{param}?/c" }]).map((e) => e.path),
+    ["/a/{param}/c", "/a/c"]);
 });

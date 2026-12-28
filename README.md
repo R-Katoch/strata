@@ -257,6 +257,39 @@ is never modified. When a branch is already merged, `impact` correctly reports n
 when a branch turns out not to be based on any indexed branch, it says so and **discards the
 overlay** rather than answering confidently about an unrelated line of history.
 
+## What people know: notes
+
+The graph says what the code does. It cannot say what somebody decided — that a negative tip
+is how surge gets cancelled, that a column is deprecated but still written for one consumer,
+that a service must never be called during settlement. That knowledge lives in heads and chat
+threads until it doesn't.
+
+`strata-notes.yml` sits beside `graph.yml` and is owned by the team, not the tool:
+
+```bash
+strata note table:pricing_rules "A NEGATIVE tip cancels surge — the sign is the mechanism."   --tags pricing,gotcha --by rohit
+strata notes          # read them back, with whatever each is attached to
+```
+
+How it evolves and syncs — three rules, all mechanical:
+
+- **The file is the truth and git is the sync.** Notes are YAML in a repo you choose
+  (`notes:` in graph.yml points anywhere), so review, history, blame and merge are the ones
+  you already have. Two people editing notes resolve it the way they resolve any other file.
+- **Every build re-attaches every note by its key** (`table:`, `column:`, `repo:`, `symbol:`,
+  `endpoint:`, `topic:`). The graph is rebuilt from scratch; the notes never are.
+- **A note whose key no longer matches is reported, never dropped.** A rename orphans the
+  note exactly when it matters most; `strata notes` and every build print the orphans first.
+
+Notes surface everywhere the thing does: at the top of its page in the UI, as `Note` nodes in
+Cypher (`MATCH (n:Note)-[:ABOUT_TABLE]->(t) WHERE n.note CONTAINS "surge" RETURN t.name`),
+and in MCP answers — so an agent reads the decision before it re-derives the opposite.
+
+With ticket graphs the two compose: the overlay changes what the code says, the notes still
+say what people know, and `strata blast --ticket X` answers with both. A note written during
+a ticket lands in the same file through the same command, and ships with the ticket's PR like
+any other reviewed change.
+
 ## Use it from Claude
 
 `init` writes three skills into `.claude/skills/` and an `.mcp.json`, generated **from your

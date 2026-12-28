@@ -327,7 +327,9 @@ button.more{background:none;border:0;color:var(--accent);cursor:pointer;font:inh
 <body>
 <div class="wrap">
   <header>
-    <h1>${esc(d.organisation)}<small>estate graph · built ${esc(d.builtAt.slice(0, 16).replace("T", " "))} UTC · strata ${esc(d.strataVersion)}</small></h1>
+    <h1>${esc(d.organisation)}<small>estate graph · built <span id="builtAt"
+      data-at="${esc(d.builtAt)}">${esc(d.builtAt.slice(0, 16).replace("T", " "))} UTC</span>
+      · strata ${esc(d.strataVersion)}</small></h1>
   </header>
 
 <div class="ask" id="ask">
@@ -2130,7 +2132,9 @@ function boot(P) {
       // Named for what it DOES, not for what it is. "Running in" was a label only someone
       // who had read the deployment layer could decode; a control that needs explaining is
       // the wrong control.
-      bar.appendChild(el("span", "lbl", "Dim what is not deployed to"));
+      const envLbl = el("span", "lbl", "Environment");
+      envLbl.title = "Pick one to dim everything that does not run there.";
+      bar.appendChild(envLbl);
       const sel = el("select", "envsel");
       sel.title = "Pick an environment and the services it does not run are dimmed, as that "
         + "branch of the deployment repository describes it. Nothing is hidden.";
@@ -2828,6 +2832,17 @@ function boot(P) {
   //
   // The examples are taken from THIS estate, biggest first, so they are things the reader
   // recognises rather than placeholders.
+  // The reader's own clock. "16:22 UTC" made a fresh build read as hours stale to anyone
+  // not doing timezone arithmetic in their head — including the person who built it.
+  (function () {
+    const elAt = document.getElementById("builtAt");
+    const at = new Date(elAt.getAttribute("data-at"));
+    if (!isNaN(at.getTime())) {
+      elAt.textContent = at.toLocaleString(undefined,
+        { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+    }
+  })();
+
   const egs = document.getElementById("egs");
   function examples() {
     const pick = function (kind, howMany) {

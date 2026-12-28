@@ -211,6 +211,22 @@ export function globalPrefix(src: string): string {
   return decl?.[1] ? normalisePath(decl[1]) : "";
 }
 
+/**
+ * An OPTIONAL parameter serves two routes.
+ *
+ * Nest and Express spell it `:vendor_id?`; production proves both spellings are real — GET
+ * /channel/vendor answered 21,618 times in a day while the index knew only
+ * /channel/vendor/{param}. Readers keep the marker; this expands it once for all of them.
+ */
+export function expandOptionalParams<T extends { path: string }>(endpoints: T[]): T[] {
+  return endpoints.flatMap((e) => {
+    if (!e.path.includes("{param}?")) return [e];
+    const required = { ...e, path: e.path.replace(/\{param\}\?/g, "{param}") };
+    const dropped = normalisePath(e.path.replace(/\/\{param\}\?/g, ""));
+    return dropped !== required.path ? [required, { ...e, path: dropped }] : [required];
+  });
+}
+
 export function normalisePath(p: string): string {
   let out = p.trim();
   if (!out.startsWith("/")) out = `/${out}`;
