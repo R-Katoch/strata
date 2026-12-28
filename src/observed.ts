@@ -90,14 +90,13 @@ export function compareObserved(
   ix: Index, g: SymbolGraph | null, rows: ObservedRow[], window: string,
   aliases: Record<string, string> = {},
 ): ObservedReport {
-  // Indexed routes per service id, both spellings of the service.
+  // Indexed routes per service id. The repo bucket holds ONLY app-less routes: putting every
+  // app's routes there too made the shared-code fallback a union of the whole repo, so a route
+  // only billing serves excused a miss on zone — a real blind spot, hidden.
   const served = new Map<string, Set<string>>();
   for (const e of g?.endpoints ?? []) {
     const sid = e.app ? `${e.repo}/${e.app}` : e.repo;
-    for (const key of [sid, e.repo]) {
-      (served.get(key) ?? served.set(key, new Set()).get(key)!)
-        .add(`${e.method} ${e.path}`);
-    }
+    (served.get(sid) ?? served.set(sid, new Set()).get(sid)!).add(`${e.method} ${e.path}`);
   }
 
   const perService = new Map<string, ObservedRow[]>();

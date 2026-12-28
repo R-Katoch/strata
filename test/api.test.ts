@@ -545,3 +545,11 @@ test("an optional parameter serves two routes", () => {
     expandOptionalParams([{ path: "/a/{param}?/c" }]).map((e) => e.path),
     ["/a/{param}/c", "/a/c"]);
 });
+
+test("two trailing optionals expand cumulatively, right to left", () => {
+  // /a/:b?/:c? serves /a, /a/b and /a/b/c. Dropping b while keeping c is not a route any
+  // router matches, so it is never emitted.
+  assert.deepEqual(
+    expandOptionalParams([{ path: "/a/{param}?/{param}?" }]).map((e) => e.path),
+    ["/a/{param}/{param}", "/a/{param}", "/a"]);
+});

@@ -25,6 +25,9 @@ export interface AppDir {
   dir: string;
 }
 
+const SHARED_NAMES = new Set(["shared", "common", "lib", "libs", "core", "utils", "types",
+  "config", "testing", "e2e", "tools"]);
+
 interface AppDetector {
   name: string;
   detect(files: string[]): AppDir[];
@@ -44,7 +47,11 @@ const DETECTORS: AppDetector[] = [
       const names = new Set<string>();
       for (const f of files) {
         const m = /^apps\/([^/]+)\/.+\.(ts|tsx|js|jsx|mjs|cjs|py|java|kt|go|cs|rb|php)$/.exec(f);
-        if (m?.[1]) names.add(m[1]);
+        // apps/shared and friends hold code every real app imports — a shared-code folder
+        // that merely sits under apps/ is not a deployable, and making it one pollutes the
+        // attribution of exactly the code it exists to share. An estate whose folder really
+        // IS a deployable named "common" says so in repos[].apps, which skips detection.
+        if (m?.[1] && !SHARED_NAMES.has(m[1])) names.add(m[1]);
       }
       return [...names].sort().map((n) => ({ name: n, dir: `apps/${n}/` }));
     },

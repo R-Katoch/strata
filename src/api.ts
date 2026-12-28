@@ -221,9 +221,17 @@ export function globalPrefix(src: string): string {
 export function expandOptionalParams<T extends { path: string }>(endpoints: T[]): T[] {
   return endpoints.flatMap((e) => {
     if (!e.path.includes("{param}?")) return [e];
-    const required = { ...e, path: e.path.replace(/\{param\}\?/g, "{param}") };
-    const dropped = normalisePath(e.path.replace(/\/\{param\}\?/g, ""));
-    return dropped !== required.path ? [required, { ...e, path: dropped }] : [required];
+    // Right to left, cumulatively: /a/:b?/:c? serves /a, /a/b and /a/b/c — dropping an
+    // earlier optional while keeping a later one is not a path any router matches.
+    const out: T[] = [];
+    let path = e.path;
+    out.push({ ...e, path: normalisePath(path.replace(/\{param\}\?/g, "{param}")) });
+    while (/\/\{param\}\?(?!.*\{param\}\?)/.test(path)) {
+      path = path.replace(/\/\{param\}\?(?!.*\{param\}\?)/, "");
+      out.push({ ...e, path: normalisePath(path.replace(/\{param\}\?/g, "{param}")) });
+    }
+    // An inner optional with required segments after it collapses to the same path twice.
+    return out.filter((x, i) => out.findIndex((y) => y.path === x.path) === i);
   });
 }
 

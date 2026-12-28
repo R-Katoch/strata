@@ -38,8 +38,10 @@ export function springRoutes(repo: string, ref: string, file: string, src: strin
   const cls = CLASS_ANN.exec(src);
   if (!cls) return out;
   const jaxBase = cls[1] ?? "";
-  const classEnd = src.indexOf("class");
-  const springBase = CLASS_BASE.exec(src.slice(0, classEnd < 0 ? src.length : classEnd))?.[1] ?? "";
+  // The class KEYWORD — a Javadoc sentence containing the word "class" above the annotations
+  // truncated the search window and silently dropped every route's base path.
+  const kw = /\bclass\s+\w/.exec(src);
+  const springBase = CLASS_BASE.exec(src.slice(0, kw ? kw.index : src.length))?.[1] ?? "";
   const base = springBase || jaxBase;
   const line = (at: number): number => src.slice(0, at).split("\n").length;
 

@@ -195,6 +195,7 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
 
     /** Per ref, the deployable apps of this repo. */
     const appDirs = new Map<string, AppDir[]>();
+    const perRefFiles = new Map<string, string[]>();
     // Read by SHA, not by ref name — see listTree. The sha is the one `resolveRefs` reported,
     // so what is parsed and what the index claims was parsed cannot drift apart.
     for (const { ref, sha } of found) {
@@ -203,6 +204,7 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
       // extensions with an extractor, and a deploy repo is entirely YAML. Filtering first
       // and then asking for the YAML is how gitops indexed as an empty repo.
       rawTrees.set(ref, whole);
+      perRefFiles.set(ref, whole.map((e) => e.path));
       // Library manifests and the root manifest, read from THIS ref like everything else.
       {
         const paths = whole.map((e) => e.path);
@@ -217,10 +219,7 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
         }
         if (rootPkg) rootManifests.set(`${repo.name}|${ref}`, texts.get(rootPkg.blob) ?? "");
       }
-      // The deployable units of THIS ref — from its file list, never the working tree.
-      const theApps = detectApps(whole.map((e) => e.path), repo.apps);
-      appDirs.set(ref, theApps);
-      if (theApps.length) (appsIndex[repo.name] ??= {})[ref] = theApps;
+
       const tree = whole.filter((e) => keep(e.path, cfg, repo.exclude ?? []));
       trees.set(ref, tree);
       for (const e of tree) {
@@ -230,6 +229,23 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
     }
 
     const blobs = [...blobRefs.keys()];
+    /**
+     * ONE app set per repository, decided on the union of every ref's files.
+     *
+     * Detected per ref, the single-app collapse flips independently: master with two apps
+     * says repo/appA while dev with one says plain repo — the same code spelled as two
+     * different services across branches of one repo. The union makes the identity stable;
+     * a ref that lacks an app's directory simply attributes nothing to it.
+     */
+    {
+      const union = [...new Set([...perRefFiles.values()].flat())];
+      const theApps = detectApps(union, repo.apps);
+      for (const ref of perRefFiles.keys()) {
+        appDirs.set(ref, theApps);
+        if (theApps.length) (appsIndex[repo.name] ??= {})[ref] = theApps;
+      }
+    }
+
     const contents = await readBlobs(dir, blobs);
     let usages = 0;
 

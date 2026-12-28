@@ -257,7 +257,18 @@ export function loadConfig(file: string): GraphConfig {
         ? { deployAliases: Object.fromEntries(
             Object.entries(p.deployAliases as Record<string, unknown>).map(([k, v]) => [k, String(v)])) }
         : {}),
-      exclude: [...DEFAULT_EXCLUDE, ...asStrings(p.exclude)],
+      exclude: [...DEFAULT_EXCLUDE, ...asStrings(p.exclude).map((ex) => {
+        // A bare vendor/ or target/ matches ANYWHERE, which is how src/vendor/ application
+        // code got silently deleted. Configs written before the root-anchor rule keep
+        // working, loudly.
+        if (ex === "vendor/" || ex === "target/") {
+          console.error(`graph.yml: exclude "${ex}" matches anywhere — src/${ex} application `
+            + `code would be silently skipped. Use "/${ex}" to anchor it to the repo root; `
+            + `treating it as "/${ex}".`);
+          return `/${ex}`;
+        }
+        return ex;
+      })],
     },
     ...(typeof raw.envFile === "string" ? { envFile: raw.envFile } : {}),
     ...(typeof raw.notes === "string" ? { notes: raw.notes } : {}),
