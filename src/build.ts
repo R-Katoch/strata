@@ -9,8 +9,9 @@ import { extractOrm, type ModelDecl, type OrmSite } from "./orm.js";
 import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
 import { readNotes, parseKey } from "./notes.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
-import { extractApi, linkCalls, joinProto, globalPrefix, normalisePath,
+import { linkCalls, joinProto, globalPrefix, normalisePath,
   type Endpoint, type Outbound, type Link } from "./api.js";
+import { readApi } from "./api-registry.js";
 import { extractMongo } from "./mongo.js";
 import { extractDeploy, isDeployPath, type DeployFacts } from "./deploy.js";
 import { resolveEnvFor, MESSAGING_VAR, serviceUrlHints, appDirsOf } from "./query-deploy.js";
@@ -276,7 +277,7 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
             const pre = globalPrefix(src);
             if (pre) prefixes.push({ repo: repo.name, ref, dir: dirOfApp(path), prefix: pre });
           }
-          const api = extractApi(repo.name, ref, path, src);
+          const api = readApi(repo.name, ref, path, src);
           endpoints.push(...api.endpoints);
           // An outbound call keeps its raw URL expression so a person can read it; that
           // expression is exactly where a hard-coded credential would sit.

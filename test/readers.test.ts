@@ -1,0 +1,120 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { API_READERS, readApi, conforms } from "../src/api-registry.js";
+import { springApi } from "../src/readers/spring.js";
+
+/**
+ * The reader contract, enforced rather than promised.
+ *
+ * Every reader — current and future — runs through the same conformance checks over realistic
+ * input. A reader that returns a fact with no evidence, or an unnormalised path, fails here
+ * before it ever mis-answers a question.
+ */
+
+const SPRING = `package in.acme.billing;
+
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/v1/billing")
+public class BillingController {
+
+  @GetMapping("/invoices/{id}")
+  public Invoice one(@PathVariable Long id) { return svc.find(id); }
+
+  @PostMapping("/invoices")
+  public Invoice create(@RequestBody InvoiceDto dto) { return svc.create(dto); }
+
+  @RequestMapping(value = "/invoices/{id}", method = RequestMethod.DELETE)
+  public void remove(@PathVariable Long id) { svc.remove(id); }
+}
+`;
+
+test("a Spring controller's routes are read, mounted under the class base", () => {
+  const got = springApi("billing", "main", "src/main/java/BillingController.java", SPRING);
+  assert.deepEqual(got.endpoints.map((e) => `${e.method} ${e.path}`), [
+    "GET /v1/billing/invoices/{param}",
+    "POST /v1/billing/invoices",
+    "DELETE /v1/billing/invoices/{param}",
+  ]);
+  assert.equal(got.endpoints[0]?.handler, "one", "the handler is the java method");
+  assert.ok(got.endpoints.every((e) => e.line > 0), "every route carries its line");
+});
+
+test("a JAX-RS resource reads the same way", () => {
+  const src = `@Path("/riders")
+public class RiderResource {
+  @GET
+  @Path("/{id}")
+  public Rider byId(@PathParam("id") String id) { return dao.get(id); }
+  @POST
+  public Rider create(Rider r) { return dao.save(r); }
+}`;
+  const got = springApi("r", "main", "RiderResource.java", src);
+  assert.deepEqual(got.endpoints.map((e) => `${e.method} ${e.path}`),
+    ["GET /riders/{param}", "POST /riders"]);
+});
+
+test("a Feign client is outbound calls with the dependency named", () => {
+  const src = `@FeignClient(name = "payout-service", url = "https://payout.internal")
+public interface PayoutClient {
+  @GetMapping("/v1.0/payout/internal/scheme-cards/{id}")
+  SchemeCard one(@PathVariable String id);
+  @PostMapping("/v1.0/payout/internal/evaluate")
+  Result evaluate(@RequestBody Usage u);
+}`;
+  const got = springApi("caller", "main", "PayoutClient.java", src);
+  assert.equal(got.endpoints.length, 0, "a client interface serves nothing");
+  assert.deepEqual(got.outbound.map((o) => `${o.method} ${o.path}`), [
+    "GET /v1.0/payout/internal/scheme-cards/{param}",
+    "POST /v1.0/payout/internal/evaluate",
+  ]);
+  assert.equal(got.outbound[0]?.envVar, "payout-service",
+    "the name is the dependency, exactly like a config constant");
+  assert.equal(got.outbound[0]?.host, "payout.internal");
+});
+
+test("RestTemplate and WebClient calls are read; runtime URLs stay gaps", () => {
+  const src = `public class Svc {
+  void go() {
+    restTemplate.postForEntity("https://api.ext.com/v2/charge", body, R.class);
+    webClient.get().uri("/internal/rates").retrieve();
+    restTemplate.getForObject(dynamicUrl, R.class);
+  }
+}`;
+  const got = springApi("r", "main", "Svc.java", src);
+  assert.deepEqual(got.outbound.map((o) => `${o.method} ${o.path ?? "?"} @${o.host ?? "-"}`), [
+    "POST /v2/charge @api.ext.com",
+    "GET /internal/rates @-",
+  ]);
+  // `dynamicUrl` never appears: a variable is not an address, and inventing one would be the
+  // one sin this tool is built to never commit. (It is not a disclosed gap either — only
+  // string-literal calls are claimed by this regex-level reader, and that is its contract.)
+});
+
+test("every registered reader conforms on its own fixture", () => {
+  const FIXTURES: Record<string, { path: string; src: string }> = {
+    "ts-js": {
+      path: "src/a.controller.ts",
+      src: `@Controller("x")\nexport class C { @Get("/y") y() { return 1; } }\n`
+        + `async function go(){ await fetch("https://api.x.com/v1/z", {method:"POST"}) }`,
+    },
+    "spring": { path: "A.java", src: SPRING },
+  };
+  for (const r of API_READERS) {
+    const fx = FIXTURES[r.name];
+    assert.ok(fx, `no conformance fixture for reader "${r.name}" — add one with the reader`);
+    const got = r.extract("r", "main", fx.path, fx.src);
+    assert.ok(got.endpoints.length + got.outbound.length > 0,
+      `reader "${r.name}" extracted nothing from its own fixture`);
+    assert.deepEqual(conforms(got), [], `reader "${r.name}" violates the contract`);
+  }
+});
+
+test("the core's one entry point dispatches by file, never by framework", () => {
+  assert.ok(readApi("r", "m", "A.java", SPRING).endpoints.length > 0);
+  assert.ok(readApi("r", "m", "a.ts", `@Controller("x")\nclass C { @Get("/y") y() {} }`)
+    .endpoints.length > 0);
+  assert.deepEqual(readApi("r", "m", "notes.txt", "GET /nothing"),
+    { endpoints: [], outbound: [] }, "an unclaimed file yields nothing, loudly typed");
+});

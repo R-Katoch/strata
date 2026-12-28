@@ -61,7 +61,8 @@ export const LANGUAGES: Language[] = [
     extensions: [".java"],
     sql: true,
     symbols: "declarations",
-    api: false,
+    // Spring/JAX-RS routes and Feign/RestTemplate/WebClient calls — src/readers/spring.ts.
+    api: true,
     pipeline: false,
     shape: "java",
   },
@@ -70,7 +71,8 @@ export const LANGUAGES: Language[] = [
     extensions: [".kt", ".kts"],
     sql: true,
     symbols: "declarations",
-    api: false,
+    // Same annotations as Java — the spring reader applies to .kt too.
+    api: true,
     pipeline: false,
     shape: "kotlin",
   },

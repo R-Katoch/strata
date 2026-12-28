@@ -27,7 +27,9 @@ import { languageOf, supports } from "./languages.js";
  * the Python repos.
  */
 
-export type Framework = "nestjs" | "hapi" | "express" | "fastapi" | "flask" | "grpc";
+// A string, not a union: the registry exists so a new framework lands WITHOUT editing this
+// file, and a closed union would make every new reader edit it anyway.
+export type Framework = string;
 
 export interface Endpoint {
   repo: string;
