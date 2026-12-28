@@ -121,7 +121,17 @@ export function compareObserved(
       continue;
     }
     report.matchedServices++;
-    const known = served.get(matched) ?? new Set<string>();
+    let known = served.get(matched) ?? new Set<string>();
+    // An alias may say "this observed name IS that repo" about a multi-app monorepo. The
+    // person asserted the whole repo, so the whole repo answers — app routes included.
+    // Without this, gig-service aliased to allocation compared against only the app-less
+    // routes and reported indexed HTTP routes as blind spots.
+    if (!matched.includes("/") && ix.apps?.[matched]) {
+      known = new Set(known);
+      for (const [svc2, routes] of served) {
+        if (svc2.startsWith(`${matched}/`)) for (const r2 of routes) known.add(r2);
+      }
+    }
     // An app also serves what its repo declares OUTSIDE every app directory: the gRPC protos
     // live in proto/ at the repo root, so zone.ZoneService sat on "misc-services" while the
     // observed service was misc-services/zone. Shared code is ambiguous across the repo's

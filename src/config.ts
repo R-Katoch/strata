@@ -169,6 +169,9 @@ export interface Check {
   minSites?: number;
 }
 
+/** Warned once per process, not once per loadConfig — tests and CLIs call this repeatedly. */
+const warnedExcludes = new Set<string>();
+
 const DEFAULT_EXCLUDE = [
   "node_modules/", "dist/", "build/", ".next/", "coverage/",
   // Root-anchored (the leading slash): Go and PHP vendor their dependencies into a top-level
@@ -261,12 +264,14 @@ export function loadConfig(file: string): GraphConfig {
         // A bare vendor/ or target/ matches ANYWHERE, which is how src/vendor/ application
         // code got silently deleted. Configs written before the root-anchor rule keep
         // working, loudly.
-        if (ex === "vendor/" || ex === "target/") {
+        if ((ex === "vendor/" || ex === "target/") && !warnedExcludes.has(ex)) {
+          warnedExcludes.add(ex);
           console.error(`graph.yml: exclude "${ex}" matches anywhere — src/${ex} application `
             + `code would be silently skipped. Use "/${ex}" to anchor it to the repo root; `
             + `treating it as "/${ex}".`);
           return `/${ex}`;
         }
+        if (ex === "vendor/" || ex === "target/") return `/${ex}`;
         return ex;
       })],
     },

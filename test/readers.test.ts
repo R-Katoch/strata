@@ -221,3 +221,28 @@ test("a library on two branches projects each call to a consumer exactly once", 
   // master pairs with master; dev_v2 has no lib counterpart so it takes the primary — once.
   assert.deepEqual(got, ["dd-int-backbone@dev_v2", "dd-int-backbone@master"]);
 });
+
+test("a Javadoc sentence cannot eat a controller's base path", async () => {
+  // "A REST controller class handling billing" put the word "class" before the annotations;
+  // two successive anchors fell for it. Comments are blanked (string-aware — a // inside
+  // "https://…" is a URL, not a comment), so prose can never read as code again.
+  const { springRoutes, blankComments } = await import("../src/readers/spring.js");
+  const src = `/** A REST controller class handling billing requests. */
+@RestController
+@RequestMapping("/billing")
+public class BillingController {
+  @GetMapping("/invoices")
+  public List<Invoice> all() { return svc.all(); }
+}`;
+  assert.deepEqual(springRoutes("r", "m", "B.java", src).map((e) => `${e.method} ${e.path}`),
+    ["GET /billing/invoices"]);
+  assert.ok(blankComments(`String u = "https://x.internal"; // note`).includes("https://x.internal"),
+    "a URL inside a string survives; the trailing comment does not");
+});
+
+test("optionals separated by literals expand to every real combination", async () => {
+  const { expandOptionalParams } = await import("../src/api.js");
+  assert.deepEqual(
+    expandOptionalParams([{ path: "/a/{param}?/b/{param}?" }]).map((e) => e.path).sort(),
+    ["/a/b", "/a/b/{param}", "/a/{param}/b", "/a/{param}/b/{param}"]);
+});

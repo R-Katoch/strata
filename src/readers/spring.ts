@@ -31,15 +31,56 @@ const METHOD_MAPPING = new RegExp(
 /** The java method name an annotation block precedes — for the handler field. */
 const METHOD_NAME = /(?:public|protected|private)?\s*(?:static\s+)?[\w<>,.?[\]\s]+?\s+(\w+)\s*\(/;
 
-export function springRoutes(repo: string, ref: string, file: string, src: string): Endpoint[] {
+/**
+ * Comment bodies blanked to spaces, every offset and newline preserved.
+ *
+ * Regexes over raw Java read prose as code: a Javadoc saying "A REST controller class
+ * handling billing" put the word "class" before the annotations and silently dropped every
+ * route's base path — twice, because the first fix anchored on the same prose. Comments are
+ * not code; after this, nothing downstream can be fooled by one, and line numbers still
+ * point at the real text because lengths never change.
+ */
+export function blankComments(src: string): string {
+  // A scanner, not a regex: "https://payout.internal" inside a string LOOKS like a line
+  // comment to a regex and the Feign URLs vanished with it. Strings win over comments, the
+  // way the compiler reads them.
+  const out = src.split("");
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i], d = src[i + 1];
+    if (c === '"' || c === "'") {
+      const q = c;
+      i++;
+      while (i < src.length && src[i] !== q) i += src[i] === "\\" ? 2 : 1;
+      i++;
+      continue;
+    }
+    if (c === "/" && d === "/") {
+      while (i < src.length && src[i] !== "\n") { out[i] = " "; i++; }
+      continue;
+    }
+    if (c === "/" && d === "*") {
+      out[i] = " "; out[i + 1] = " "; i += 2;
+      while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) {
+        if (src[i] !== "\n") out[i] = " ";
+        i++;
+      }
+      if (i < src.length) { out[i] = " "; out[i + 1] = " "; i += 2; }
+      continue;
+    }
+    i++;
+  }
+  return out.join("");
+}
+
+export function springRoutes(repo: string, ref: string, file: string, rawSrc: string): Endpoint[] {
   const out: Endpoint[] = [];
+  const src = blankComments(rawSrc);
   // A Feign interface is a CLIENT: its mappings are the routes it dials, not routes served.
   if (/@FeignClient\s*\(/.test(src)) return out;
   const cls = CLASS_ANN.exec(src);
   if (!cls) return out;
   const jaxBase = cls[1] ?? "";
-  // The class KEYWORD — a Javadoc sentence containing the word "class" above the annotations
-  // truncated the search window and silently dropped every route's base path.
   const kw = /\bclass\s+\w/.exec(src);
   const springBase = CLASS_BASE.exec(src.slice(0, kw ? kw.index : src.length))?.[1] ?? "";
   const base = springBase || jaxBase;
@@ -84,8 +125,9 @@ export function springRoutes(repo: string, ref: string, file: string, src: strin
  * names the dependency the way this estate's config constants do, and each method mapping on
  * the interface is the route it dials.
  */
-export function springCalls(repo: string, ref: string, file: string, src: string): Outbound[] {
+export function springCalls(repo: string, ref: string, file: string, rawSrc: string): Outbound[] {
   const out: Outbound[] = [];
+  const src = blankComments(rawSrc);
   const line = (at: number): number => src.slice(0, at).split("\n").length;
 
   const feign = /@FeignClient\s*\(([^)]*)\)/.exec(src);

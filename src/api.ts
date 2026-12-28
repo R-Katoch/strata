@@ -221,16 +221,24 @@ export function globalPrefix(src: string): string {
 export function expandOptionalParams<T extends { path: string }>(endpoints: T[]): T[] {
   return endpoints.flatMap((e) => {
     if (!e.path.includes("{param}?")) return [e];
-    // Right to left, cumulatively: /a/:b?/:c? serves /a, /a/b and /a/b/c — dropping an
-    // earlier optional while keeping a later one is not a path any router matches.
+    /**
+     * Every subset of the optional segments, because routers treat them independently:
+     * /a/:b?/c/:d? matches /a/c/d with b absent and d present. The earlier right-to-left
+     * walk silently lost exactly that combination. Segments are enumerated, so the count is
+     * bounded by 2^optionals — and a path with more than four is generated code, kept as its
+     * all-present form plus the honest truth that the rest were not enumerated.
+     */
+    const segs = e.path.split("/").filter(Boolean);
+    const optional = segs.map((x, i) => ({ x, i })).filter((p2) => p2.x === "{param}?");
+    const all = { ...e, path: normalisePath(e.path.replace(/\{param\}\?/g, "{param}")) };
+    if (optional.length > 4) return [all];
     const out: T[] = [];
-    let path = e.path;
-    out.push({ ...e, path: normalisePath(path.replace(/\{param\}\?/g, "{param}")) });
-    while (/\/\{param\}\?(?!.*\{param\}\?)/.test(path)) {
-      path = path.replace(/\/\{param\}\?(?!.*\{param\}\?)/, "");
-      out.push({ ...e, path: normalisePath(path.replace(/\{param\}\?/g, "{param}")) });
+    for (let mask = (1 << optional.length) - 1; mask >= 0; mask--) {
+      const absent = new Set(optional.filter((_, k) => !(mask & (1 << k))).map((p2) => p2.i));
+      const kept = segs.filter((_, i) => !absent.has(i))
+        .map((x) => x === "{param}?" ? "{param}" : x);
+      out.push({ ...e, path: normalisePath("/" + kept.join("/")) });
     }
-    // An inner optional with required segments after it collapses to the same path twice.
     return out.filter((x, i) => out.findIndex((y) => y.path === x.path) === i);
   });
 }
