@@ -1,0 +1,92 @@
+/**
+ * Internal client libraries — the calls that run inside SOMEONE ELSE'S process.
+ *
+ * `@pidge/alert-client` lives in alerts/libs/alert-client and is imported by half the estate.
+ * The HTTP call it makes is written down exactly once, in the library — so reading each repo
+ * alone shows dd-int-backbone importing a package and alerts serving a route, with nothing
+ * joining them. The dependency is real and invisible, which is the worst combination.
+ *
+ * The join is mechanical: a library's calls belong to every service that DEPENDS on it,
+ * because that is whose process they run in. The projection is disclosed on the link
+ * (`via: "shared-package"`) and on the call (`fromPackage`), so a reader always sees that the
+ * evidence line sits in the library's source, not the consumer's.
+ *
+ * This file is pure functions over file lists and package.json text, so it works per ref and
+ * tests without a filesystem. The convention it reads — a named package.json under libs/ or
+ * packages/, consumed via dependencies — is npm's, not this estate's.
+ */
+
+export interface EstateLib {
+  /** The published name consumers import — "@pidge/alert-client". */
+  pkg: string;
+  repo: string;
+  ref: string;
+  /** Directory prefix inside the repo, with the trailing slash. */
+  dir: string;
+}
+
+/** Paths that can DECLARE an estate library: a manifest one level under libs/ or packages/. */
+export function libManifestPaths(files: string[]): string[] {
+  return files.filter((f) => /^(libs|packages)\/[^/]+\/package\.json$/.test(f));
+}
+
+/** The name a manifest publishes, or "" when it is private scaffolding. */
+export function libName(manifestJson: string): string {
+  try {
+    const p = JSON.parse(manifestJson) as { name?: unknown; private?: unknown };
+    return typeof p.name === "string" && p.name ? p.name : "";
+  } catch { return ""; }
+}
+
+/** The estate packages a repo's root manifest depends on, out of the known set. */
+export function consumedLibs(rootManifestJson: string, known: Set<string>): string[] {
+  try {
+    const p = JSON.parse(rootManifestJson) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    // Runtime dependencies only: a devDependency never runs in the consumer's process, and
+    // projecting its calls would invent production edges out of test tooling.
+    return Object.keys(p.dependencies ?? {}).filter((d) => known.has(d)).sort();
+  } catch { return []; }
+}
+
+export interface LibProjection<T> {
+  /** The call as the consumer's — this is whose process it runs in. */
+  projected: T[];
+  /** Library calls with no consumer anywhere: kept on the host, counted for coverage. */
+  unconsumed: number;
+}
+
+/**
+ * Re-home a library's facts to its consumers.
+ *
+ * The host repo's copy is dropped when consumers exist — the library's own repo does not RUN
+ * this code, its importers do — and kept when nothing consumes it, because then the library's
+ * repo is the only home the fact has and dropping it would silently erase a real call.
+ */
+export function projectLibFacts<T extends { repo: string; ref: string; file: string; app?: string }>(
+  facts: T[],
+  libs: EstateLib[],
+  consumers: Map<string, Array<{ repo: string; ref: string }>>,
+  mark: (fact: T, pkg: string, host: string) => T,
+): { kept: T[]; added: T[]; unconsumed: number } {
+  const kept: T[] = [];
+  const added: T[] = [];
+  let unconsumed = 0;
+  for (const f of facts) {
+    const lib = libs.find((l) => l.repo === f.repo && l.ref === f.ref && f.file.startsWith(l.dir));
+    if (!lib) { kept.push(f); continue; }
+    const who = consumers.get(lib.pkg) ?? [];
+    if (!who.length) { unconsumed++; kept.push(f); continue; }
+    for (const c of who) {
+      // The consumer's own ref: its master runs the library it pinned at master. Where the
+      // consumer has a ref the host never had, the fact still projects — the pinned package
+      // is a snapshot of the library, and the nearest truth the index can offer is the
+      // library's source. That approximation is the one thing this projection assumes, and
+      // the link's `via` discloses it.
+      added.push(mark({ ...f, repo: c.repo, ref: c.ref, app: "" }, lib.pkg, f.repo));
+    }
+  }
+  return { kept, added, unconsumed };
+}

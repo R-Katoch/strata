@@ -9,6 +9,7 @@ import { extractOrm, type ModelDecl, type OrmSite } from "./orm.js";
 import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
 import { readNotes, parseKey } from "./notes.js";
 import { detectApps, appOf, type AppDir } from "./apps.js";
+import { libManifestPaths, libName, consumedLibs, projectLibFacts, type EstateLib } from "./packages.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
 import { linkCalls, joinProto, globalPrefix, normalisePath,
   type Endpoint, type Outbound, type Link } from "./api.js";
@@ -143,10 +144,14 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
   const notes = readNotes(resolve(cfg.root, "graph.yml"), cfg.notes);
   /** repo -> ref -> apps, accumulated as refs are walked and written into the index. */
   const appsIndex: NonNullable<Index["apps"]> = {};
+  /** Estate-internal client libraries, and who depends on them — see packages.ts. */
+  const estateLibs: EstateLib[] = [];
+  const libDeps = new Map<string, Array<{ repo: string; ref: string }>>();
+  const rootManifests = new Map<string, string>();
   let endpoints: Endpoint[] = [];
   /** Per application directory, the prefix its bootstrap mounts every route under. */
   const prefixes: Array<{ repo: string; ref: string; dir: string; prefix: string }> = [];
-  const outbound: Outbound[] = [];
+  let outbound: Outbound[] = [];
   const topics: Topic[] = [];
   /**
    * ORM call sites and the model declarations that give them a table.
@@ -198,6 +203,20 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
       // extensions with an extractor, and a deploy repo is entirely YAML. Filtering first
       // and then asking for the YAML is how gitops indexed as an empty repo.
       rawTrees.set(ref, whole);
+      // Library manifests and the root manifest, read from THIS ref like everything else.
+      {
+        const paths = whole.map((e) => e.path);
+        const want = libManifestPaths(paths);
+        const rootPkg = whole.find((e) => e.path === "package.json");
+        const blobsOf = new Map(whole.map((e) => [e.path, e.blob]));
+        const texts = await readBlobs(dir,
+          [...want.map((w) => blobsOf.get(w)!), ...(rootPkg ? [rootPkg.blob] : [])]);
+        for (const w of want) {
+          const name = libName(texts.get(blobsOf.get(w)!) ?? "");
+          if (name) estateLibs.push({ pkg: name, repo: repo.name, ref, dir: w.slice(0, -"package.json".length) });
+        }
+        if (rootPkg) rootManifests.set(`${repo.name}|${ref}`, texts.get(rootPkg.blob) ?? "");
+      }
       // The deployable units of THIS ref — from its file list, never the working tree.
       const theApps = detectApps(whole.map((e) => e.path), repo.apps);
       appDirs.set(ref, theApps);
@@ -488,6 +507,32 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
       return { ...e, path: normalisePath(hit.prefix + e.path) };
     });
     say(`  ${moved} route(s) carry a service's global prefix, so calls through it resolve`);
+  }
+
+  /**
+   * A library's calls run in its CONSUMERS' processes — re-home them there.
+   *
+   * dd-int-backbone depends on @pidge/alert-client; the alert HTTP call is written once, in
+   * alerts/libs/alert-client, and until this projection the edge between those two services
+   * existed nowhere. Links made this way say so (via: "shared-package").
+   */
+  if (estateLibs.length) {
+    const known = new Set(estateLibs.map((l) => l.pkg));
+    for (const [key, text] of rootManifests) {
+      const [repoName = "", ref = ""] = key.split("|");
+      for (const pkg of consumedLibs(text, known)) {
+        (libDeps.get(pkg) ?? libDeps.set(pkg, []).get(pkg)!).push({ repo: repoName, ref });
+      }
+    }
+    const r = projectLibFacts(outbound, estateLibs, libDeps,
+      (f, pkg, host) => ({ ...f, fromPackage: `${pkg} (source: ${host})` }));
+    outbound = [...r.kept, ...r.added];
+    const consumedCount = r.added.length;
+    if (consumedCount || r.unconsumed) {
+      say(`  ${estateLibs.length} internal package(s); ${consumedCount} call(s) re-homed to ` +
+          `their consumers` + (r.unconsumed ? `, ${r.unconsumed} stay on their host (nothing ` +
+          `in this index consumes that package)` : ``));
+    }
   }
 
   // A gRPC method declared in a proto and implemented in a controller is one endpoint.

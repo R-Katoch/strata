@@ -62,6 +62,11 @@ export interface Outbound {
   path?: string;
   /** What the source actually said, always — so an unresolved call can still be read. */
   raw: string;
+  /**
+   * Set when this call was re-homed from an internal library to the consumer whose process it
+   * runs in — "@pidge/alert-client (source: alerts)". The evidence file stays the library's.
+   */
+  fromPackage?: string;
   file: string;
   line: number;
   /** The function making the call. */
@@ -73,7 +78,7 @@ export interface Link {
   from: { repo: string; app?: string; ref: string; file: string; line: number; caller?: string };
   to: { repo: string; app?: string; ref: string; method: string; path: string; file: string; line: number };
   /** How the match was made — shown with every answer, because they are not equally strong. */
-  via: "env-var-and-path" | "path-only" | "literal-prefix";
+  via: "env-var-and-path" | "path-only" | "literal-prefix" | "shared-package";
 }
 
 export interface ApiExtract {
@@ -1149,7 +1154,8 @@ export function linkCalls(
       },
       to: { repo: to.repo, ...(to.app ? { app: to.app } : {}),
         ref: to.ref, method: to.method, path: to.path, file: to.file, line: to.line },
-      via: hinted && narrowed.length ? "env-var-and-path" : "path-only",
+      via: call.fromPackage ? "shared-package"
+        : hinted && narrowed.length ? "env-var-and-path" : "path-only",
     });
   }
 

@@ -144,3 +144,34 @@ test("the deployable app is the service, detected from the ref's file list", asy
   assert.deepEqual(detectApps(files, [{ name: "only", dir: "apps/only" }]),
     [{ name: "only", dir: "apps/only/" }]);
 });
+
+test("an internal library's calls run in its consumers' processes", async () => {
+  const { libManifestPaths, libName, consumedLibs, projectLibFacts } = await import("../src/packages.js");
+  assert.deepEqual(libManifestPaths(["libs/alert-client/package.json", "apps/w/package.json",
+    "package.json", "libs/alert-client/src/deep/package.json"]),
+    ["libs/alert-client/package.json"]);
+  assert.equal(libName(`{"name":"@pidge/alert-client"}`), "@pidge/alert-client");
+  assert.equal(libName(`{"private":true}`), "");
+  assert.deepEqual(
+    consumedLibs(`{"dependencies":{"@pidge/alert-client":"^2.0.0","axios":"1.0.0"},
+      "devDependencies":{"@pidge/test-kit":"1.0.0"}}`,
+      new Set(["@pidge/alert-client", "@pidge/test-kit"])),
+    ["@pidge/alert-client"],
+    "a devDependency never runs in the consumer's process");
+
+  const calls = [
+    { repo: "alerts", ref: "master", file: "libs/alert-client/src/http.ts", method: "POST", path: "/alerts" },
+    { repo: "alerts", ref: "master", file: "apps/watchtower/src/a.ts", method: "GET", path: "/x" },
+  ];
+  const libs = [{ pkg: "@pidge/alert-client", repo: "alerts", ref: "master", dir: "libs/alert-client/" }];
+  const consumers = new Map([["@pidge/alert-client",
+    [{ repo: "dd-int-backbone", ref: "master" }, { repo: "pidge_backend", ref: "master" }]]]);
+  const r = projectLibFacts(calls as never[], libs, consumers,
+    (f: never, pkg: string, host: string) => ({ ...(f as object), fromPackage: `${pkg} (source: ${host})` }) as never);
+  assert.deepEqual((r.added as Array<{ repo: string }>).map((f) => f.repo).sort(),
+    ["dd-int-backbone", "pidge_backend"]);
+  // The host's copy is dropped — the library's repo does not RUN this code; its importers do.
+  assert.deepEqual((r.kept as Array<{ file: string }>).map((f) => f.file),
+    ["apps/watchtower/src/a.ts"]);
+  assert.equal(r.unconsumed, 0);
+});
