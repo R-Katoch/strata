@@ -135,25 +135,59 @@ function buildMap(
   ix: Index, g: SymbolGraph | null, slot: Map<string, number>,
   aliases: Record<string, string> = {},
 ): Packed["mp"] {
-  const repos = [...new Set(ix.refs.map((r) => r.repo))].sort();
+  /**
+   * A row per DEPLOYABLE, not per repository.
+   *
+   * The deployment runs watchtower and wrench; nothing anywhere runs "alerts". A repo with
+   * apps appears as its apps; code outside every app (libs/, shared config) stays on the repo
+   * row, which is then only drawn when it has something of its own to say.
+   */
+  const svcOf = (repo: string, ref: string, file: string): string => {
+    for (const a of ix.apps?.[repo]?.[ref] ?? []) {
+      if (file.startsWith(a.dir)) return `${repo}/${a.name}`;
+    }
+    return repo;
+  };
+  const names = new Set<string>(ix.refs.map((r) => r.repo));
+  for (const [repo, perRef] of Object.entries(ix.apps ?? {})) {
+    for (const apps of Object.values(perRef)) {
+      for (const a of apps) names.add(`${repo}/${a.name}`);
+    }
+  }
+  const facts = new Map<string, number>();
+  for (const u of ix.usages) {
+    const k = svcOf(u.repo, u.ref, u.evidence.path);
+    facts.set(k, (facts.get(k) ?? 0) + 1);
+  }
+  const routes = new Map<string, number>();
+  for (const e of g?.endpoints ?? []) {
+    const k = svcOf(e.repo, e.ref, e.file);
+    routes.set(k, (routes.get(k) ?? 0) + 1);
+  }
+  // A repo-with-apps whose shared code contributed nothing is scaffolding, not a service.
+  const repos = [...names].sort().filter((n) => {
+    const hasApps = ix.apps?.[n] && Object.keys(ix.apps[n]!).length;
+    return !hasApps || (facts.get(n) ?? 0) + (routes.get(n) ?? 0) > 0;
+  });
   const svIndex = new Map(repos.map((r, i) => [r, i]));
 
-  const facts = new Map<string, number>();
-  for (const u of ix.usages) facts.set(u.repo, (facts.get(u.repo) ?? 0) + 1);
-  const routes = new Map<string, number>();
-  for (const e of g?.endpoints ?? []) routes.set(e.repo, (routes.get(e.repo) ?? 0) + 1);
-
   const sv = repos.map((n) => ({
-    n, f: facts.get(n) ?? 0, e: routes.get(n) ?? 0,
+    // A repo row that coexists with its own apps is the SHARED code — libs/, config — and
+    // drawn under the bare repo name it reads as a duplicate service. Say what it is.
+    n: ix.apps?.[n] && Object.keys(ix.apps[n]!).length ? `${n} (shared)` : n,
+    f: facts.get(n) ?? 0, e: routes.get(n) ?? 0,
     node: slot.get(`service:${n}`) ?? -1,
   }));
 
   // service -> service, counted by distinct route rather than by call site: two services are
   // joined by what they ask of each other, not by how often.
+  const svcOfLink = (end: { repo: string; app?: string }): string =>
+    end.app ? `${end.repo}/${end.app}` : end.repo;
   const pairRoutes = new Map<string, Set<string>>();
   for (const l of g?.links ?? []) {
-    if (l.from.repo === l.to.repo) continue;
-    const k = `${l.from.repo}|${l.to.repo}`;
+    const from = svcOfLink(l.from), to = svcOfLink(l.to);
+    if (from === to) continue;
+    const k = `${from}|${to}`;
     (pairRoutes.get(k) ?? pairRoutes.set(k, new Set()).get(k)!).add(`${l.to.method} ${l.to.path}`);
   }
   const ca: number[][] = [];
@@ -170,7 +204,7 @@ function buildMap(
   const touch = new Map<string, { kind: string; sites: number }>();
   for (const u of ix.usages) {
     if (u.column) (cols.get(u.table) ?? cols.set(u.table, new Set()).get(u.table)!).add(u.column);
-    const k = `${u.repo}|${u.table}`;
+    const k = `${svcOf(u.repo, u.ref, u.evidence.path)}|${u.table}`;
     const cur = touch.get(k);
     if (!cur) touch.set(k, { kind: u.kind, sites: 1 });
     else {

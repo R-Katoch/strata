@@ -111,8 +111,37 @@ export function projectGraph(
     (inc.get(e.to) ?? inc.set(e.to, []).get(e.to)!).push(e);
   };
 
+  /**
+   * The service a fact belongs to is the DEPLOYABLE, not the repository.
+   *
+   * ix.apps carries each repo's apps per ref; a file inside apps/watchtower/ belongs to
+   * alerts/watchtower, and a file in libs/ belongs to the repo node, disclosed as shared.
+   * One resolver, used by every fact below, so nothing can disagree about what a service is.
+   */
+  const svcOf = (repo: string, ref: string, file: string): string => {
+    const apps = ix.apps?.[repo]?.[ref];
+    if (apps) {
+      for (const a of apps) {
+        if (file.startsWith(a.dir)) return nodeId.service(`${repo}/${a.name}`);
+      }
+    }
+    return nodeId.service(repo);
+  };
+  const svcNode = (id: string): string => {
+    const name = id.slice("service:".length);
+    const slash = name.indexOf("/");
+    addNode({ id, kind: "service", label: slash > 0 ? name.slice(slash + 1) : name,
+      repo: slash > 0 ? name.slice(0, slash) : name });
+    return id;
+  };
+
   for (const r of ix.refs) {
-    addNode({ id: nodeId.service(r.repo), kind: "service", label: r.repo, repo: r.repo });
+    svcNode(nodeId.service(r.repo));
+    for (const a of ix.apps?.[r.repo]?.[r.ref] ?? []) {
+      const id = svcNode(nodeId.service(`${r.repo}/${a.name}`));
+      // The repo contains its deployables, so the two layers stay connected and walkable.
+      addEdge({ from: nodeId.service(r.repo), to: id, kind: "contains", ref: r.ref });
+    }
   }
 
   // ── symbols, and what contains them ────────────────────────────────────────────────
@@ -131,8 +160,8 @@ export function projectGraph(
         id: nodeId.symbol(n.id, n.ref), kind, label: n.name,
         repo: n.repo, ref: n.ref, file: n.path, line: n.line,
       });
-      addEdge({ from: nodeId.service(n.repo), to: id, kind: "contains", ref: n.ref,
-        where: `${n.repo}/${n.path}:${n.line}` });
+      addEdge({ from: svcNode(svcOf(n.repo, n.ref, n.path)), to: id, kind: "contains",
+        ref: n.ref, where: `${n.repo}/${n.path}:${n.line}` });
     }
 
     for (const e of g.edges) {
@@ -152,7 +181,7 @@ export function projectGraph(
   const held = new Set<string>();
   for (const u of ix.usages) {
     const t = addNode({ id: nodeId.table(u.table), kind: "table", label: u.table });
-    const svc = nodeId.service(u.repo);
+    const svc = svcNode(svcOf(u.repo, u.ref, u.evidence.path));
     if (!u.column) {
       addEdge({ from: svc, to: t, kind: u.kind === "DEFINES" ? "defines" : "reads", ref: u.ref,
         where: `${u.repo}/${u.evidence.path}:${u.evidence.line}` });
@@ -188,7 +217,7 @@ export function projectGraph(
     for (const e of g.endpoints) {
       const id = addNode({ id: nodeId.endpoint(e.repo, e.method, e.path), kind: "endpoint",
         label: `${e.method} ${e.path}`, repo: e.repo, ref: e.ref, file: e.file, line: e.line });
-      addEdge({ from: nodeId.service(e.repo), to: id, kind: "serves", ref: e.ref,
+      addEdge({ from: svcNode(svcOf(e.repo, e.ref, e.file)), to: id, kind: "serves", ref: e.ref,
         where: `${e.repo}/${e.file}:${e.line}` });
       if (e.handler) {
         const h = nodeId.symbol(e.handler, e.ref);
@@ -200,7 +229,8 @@ export function projectGraph(
       const to = nodeId.endpoint(l.to.repo, l.to.method, l.to.path);
       if (!nodes.has(to)) continue;
       const from = l.from.caller && nodes.has(nodeId.symbol(l.from.caller, l.from.ref))
-        ? nodeId.symbol(l.from.caller, l.from.ref) : nodeId.service(l.from.repo);
+        ? nodeId.symbol(l.from.caller, l.from.ref)
+        : svcNode(svcOf(l.from.repo, l.from.ref, l.from.file));
       addEdge({ from, to, kind: "requests", ref: l.from.ref,
         where: `${l.from.repo}/${l.from.file}:${l.from.line}` });
     }
@@ -223,7 +253,7 @@ export function projectGraph(
       if (linkedAt.has(`${o.repo}|${o.file}|${o.line}`)) continue;
       const id = addNode({ id: nodeId.external(name), kind: "external", label: name });
       const from = o.caller && nodes.has(nodeId.symbol(o.caller, o.ref))
-        ? nodeId.symbol(o.caller, o.ref) : nodeId.service(o.repo);
+        ? nodeId.symbol(o.caller, o.ref) : svcNode(svcOf(o.repo, o.ref, o.file));
       addEdge({ from, to: id, kind: "requests", ref: o.ref,
         where: `${o.repo}/${o.file}:${o.line}` });
     }
@@ -235,7 +265,7 @@ export function projectGraph(
       // hop lands on the service, which is a hub, and a queue stops being something a path
       // can cross.
       const owner = t.symbol && nodes.has(nodeId.symbol(t.symbol, t.ref))
-        ? nodeId.symbol(t.symbol, t.ref) : nodeId.service(t.repo);
+        ? nodeId.symbol(t.symbol, t.ref) : svcNode(svcOf(t.repo, t.ref, t.file ?? ""));
       addEdge({ from: owner, to: id,
         kind: t.role === "produces" ? "produces" : "consumes", ref: t.ref,
         where: `${t.repo}/${t.file}:${t.line}` });

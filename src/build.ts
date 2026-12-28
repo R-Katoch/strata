@@ -8,6 +8,7 @@ import { extractSql, extractDefinitions, MAX_SOURCE_BYTES } from "./extract.js";
 import { extractOrm, type ModelDecl, type OrmSite } from "./orm.js";
 import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
 import { readNotes, parseKey } from "./notes.js";
+import { detectApps, appOf, type AppDir } from "./apps.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
 import { linkCalls, joinProto, globalPrefix, normalisePath,
   type Endpoint, type Outbound, type Link } from "./api.js";
@@ -140,6 +141,8 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
   // Read before anything else so a malformed notes file is a loud failure at the start of a
   // build rather than a surprise at the end of one.
   const notes = readNotes(resolve(cfg.root, "graph.yml"), cfg.notes);
+  /** repo -> ref -> apps, accumulated as refs are walked and written into the index. */
+  const appsIndex: NonNullable<Index["apps"]> = {};
   let endpoints: Endpoint[] = [];
   /** Per application directory, the prefix its bootstrap mounts every route under. */
   const prefixes: Array<{ repo: string; ref: string; dir: string; prefix: string }> = [];
@@ -185,6 +188,8 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
     const blobRefs = new Map<string, Set<string>>();   // blob -> refs containing it
     const blobPath = new Map<string, string>();        // blob -> a path (for evidence)
 
+    /** Per ref, the deployable apps of this repo. */
+    const appDirs = new Map<string, AppDir[]>();
     // Read by SHA, not by ref name — see listTree. The sha is the one `resolveRefs` reported,
     // so what is parsed and what the index claims was parsed cannot drift apart.
     for (const { ref, sha } of found) {
@@ -193,6 +198,10 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
       // extensions with an extractor, and a deploy repo is entirely YAML. Filtering first
       // and then asking for the YAML is how gitops indexed as an empty repo.
       rawTrees.set(ref, whole);
+      // The deployable units of THIS ref — from its file list, never the working tree.
+      const theApps = detectApps(whole.map((e) => e.path), repo.apps);
+      appDirs.set(ref, theApps);
+      if (theApps.length) (appsIndex[repo.name] ??= {})[ref] = theApps;
       const tree = whole.filter((e) => keep(e.path, cfg, repo.exclude ?? []));
       trees.set(ref, tree);
       for (const e of tree) {
@@ -278,6 +287,13 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
             if (pre) prefixes.push({ repo: repo.name, ref, dir: dirOfApp(path), prefix: pre });
           }
           const api = readApi(repo.name, ref, path, src);
+          // Stamped once, here, so every later join — links, map, deployment — agrees on
+          // which deployable this fact belongs to.
+          const app = appOf(appDirs.get(ref) ?? [], path);
+          if (app) {
+            for (const e of api.endpoints) e.app = app;
+            for (const o of api.outbound) o.app = app;
+          }
           endpoints.push(...api.endpoints);
           // An outbound call keeps its raw URL expression so a person can read it; that
           // expression is exactly where a hard-coded credential would sit.
@@ -516,6 +532,8 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
       ix.knowledge = { file: notes.path, notes: attached, orphans };
     }
   }
+
+  if (Object.keys(appsIndex).length) ix.apps = appsIndex;
 
   return {
     index: ix,

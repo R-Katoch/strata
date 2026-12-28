@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { serviceId } from "./apps.js";
 import { symbolId, callbackName } from "./symbols.js";
 import { resolve, dirname, join, relative } from "node:path";
 import { languageOf, supports } from "./languages.js";
@@ -33,6 +34,8 @@ export type Framework = string;
 
 export interface Endpoint {
   repo: string;
+  /** The deployable app inside the repo, when the repo has them — "" or absent otherwise. */
+  app?: string;
   ref: string;
   /** Upper case. "ALL" when the framework allows any verb. */
   method: string;
@@ -49,6 +52,8 @@ export interface Outbound {
   /** The third-party host, when the URL named one outright. */
   host?: string;
   repo: string;
+  /** The deployable app inside the repo, when the repo has them — "" or absent otherwise. */
+  app?: string;
   ref: string;
   method: string;
   /** The environment variable the base URL came from, when one was recognised. */
@@ -65,8 +70,8 @@ export interface Outbound {
 
 /** An outbound call matched to exactly one endpoint. */
 export interface Link {
-  from: { repo: string; ref: string; file: string; line: number; caller?: string };
-  to: { repo: string; ref: string; method: string; path: string; file: string; line: number };
+  from: { repo: string; app?: string; ref: string; file: string; line: number; caller?: string };
+  to: { repo: string; app?: string; ref: string; method: string; path: string; file: string; line: number };
   /** How the match was made — shown with every answer, because they are not equally strong. */
   via: "env-var-and-path" | "path-only" | "literal-prefix";
 }
@@ -1003,8 +1008,11 @@ export function linkCalls(
     }
     const keys = [`${call.method} ${call.path}`, `ALL ${call.path}`];
     let candidates = keys.flatMap((k) => byPath.get(k) ?? []);
-    // Never match a service to itself: an in-process call is not a service dependency.
-    candidates = candidates.filter((e) => e.repo !== call.repo);
+    // Never match a service to itself: an in-process call is not a service dependency. The
+    // SERVICE is the deployable — two apps in one monorepo calling each other over HTTP is a
+    // real dependency, and excluding by repo alone erased every such edge.
+    const self = serviceId(call.repo, call.app ?? "");
+    candidates = candidates.filter((e) => serviceId(e.repo, e.app ?? "") !== self);
 
     /**
      * A client wrapper calls a LITERAL PREFIX with the rest chosen by its caller.
@@ -1027,8 +1035,10 @@ export function linkCalls(
         if (repos.length === 1 && under[0]) {
           const to = under.find((e) => e.ref === call.ref) ?? under[0];
           links.push({
-            from: { repo: call.repo, ref: call.ref, file: call.file, line: call.line },
-            to: { repo: to.repo, ref: to.ref, method: call.method, path: `${prefix}/…`,
+            from: { repo: call.repo, ...(call.app ? { app: call.app } : {}),
+              ref: call.ref, file: call.file, line: call.line },
+            to: { repo: to.repo, ...(to.app ? { app: to.app } : {}),
+              ref: to.ref, method: call.method, path: `${prefix}/…`,
               file: to.file, line: to.line },
             via: "literal-prefix",
           });
@@ -1133,10 +1143,12 @@ export function linkCalls(
       ?? [...pool].sort((a, b) => a.ref.localeCompare(b.ref))[0]!;
     links.push({
       from: {
-        repo: call.repo, ref: call.ref, file: call.file, line: call.line,
+        repo: call.repo, ...(call.app ? { app: call.app } : {}),
+        ref: call.ref, file: call.file, line: call.line,
         ...(call.caller ? { caller: call.caller } : {}),
       },
-      to: { repo: to.repo, ref: to.ref, method: to.method, path: to.path, file: to.file, line: to.line },
+      to: { repo: to.repo, ...(to.app ? { app: to.app } : {}),
+        ref: to.ref, method: to.method, path: to.path, file: to.file, line: to.line },
       via: hinted && narrowed.length ? "env-var-and-path" : "path-only",
     });
   }

@@ -125,6 +125,14 @@ export interface Index {
   /** Refs that were configured but are not in the clone — a finding, not a silent skip. */
   missing: Array<{ repo: string; ref: string }>;
   /**
+   * The deployable apps of each repo, per ref — `repo -> ref -> [{name, dir}]`.
+   *
+   * Detected from the ref's file list (apps/, cmd/, JVM modules) or set in graph.yml. Every
+   * projection spells a service as repo/app through ONE helper, so the map, the links and the
+   * deployment agree on what a service is.
+   */
+  apps?: Record<string, Record<string, Array<{ name: string; dir: string }>>>;
+  /**
    * What people know that the code does not say, attached to the thing it is about.
    *
    * Written by hand in a file the team owns and re-attached on every build, because the graph

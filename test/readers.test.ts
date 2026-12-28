@@ -118,3 +118,29 @@ test("the core's one entry point dispatches by file, never by framework", () => 
   assert.deepEqual(readApi("r", "m", "notes.txt", "GET /nothing"),
     { endpoints: [], outbound: [] }, "an unclaimed file yields nothing, loudly typed");
 });
+
+test("the deployable app is the service, detected from the ref's file list", async () => {
+  const { detectApps, appOf, serviceId } = await import("../src/apps.js");
+  const files = [
+    "apps/watchtower/project.json", "apps/watchtower/src/main.ts",
+    "apps/wrench/project.json", "apps/wrench/src/main.ts",
+    "libs/alert-client/src/index.ts", "package.json",
+  ];
+  const apps = detectApps(files);
+  assert.deepEqual(apps.map((a) => a.name), ["watchtower", "wrench"]);
+  assert.equal(appOf(apps, "apps/wrench/src/main.ts"), "wrench");
+  assert.equal(appOf(apps, "libs/alert-client/src/index.ts"), "",
+    "shared code belongs to the repo, not to whichever app imports it first");
+  assert.equal(serviceId("alerts", "wrench"), "alerts/wrench");
+
+  // One app IS the repo — cash-management/apps/cash is not two services.
+  assert.deepEqual(detectApps(["apps/cash/project.json", "libs/x/a.ts"]), []);
+  // A JVM multi-module repo: one module per deployable, only when there are several.
+  assert.deepEqual(
+    detectApps(["settings.gradle", "kafka-stream/src/main/A.java", "rollup/src/main/B.java"])
+      .map((a) => a.name),
+    ["kafka-stream", "rollup"]);
+  // The config's word is total, even for a single app — they chose the name.
+  assert.deepEqual(detectApps(files, [{ name: "only", dir: "apps/only" }]),
+    [{ name: "only", dir: "apps/only/" }]);
+});

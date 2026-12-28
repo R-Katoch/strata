@@ -20,6 +20,12 @@ import { parse } from "yaml";
 export interface RepoConfig {
   /** Directory name and the name used in queries. */
   name: string;
+  /**
+   * The deployable apps inside this repo, for an estate whose layout the detectors do not
+   * recognise. Most repos never set this: apps/, cmd/ and JVM modules are detected from the
+   * ref's file list. An override is total — detection is skipped entirely.
+   */
+  apps?: Array<{ name: string; dir: string }>;
   /** Where the clone is. Relative paths resolve against `root`. */
   path?: string;
   /**

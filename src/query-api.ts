@@ -48,10 +48,15 @@ export interface ServiceEdge {
  */
 export function serviceGraph(g: SymbolGraph, opts: { repo?: string } = {}): Answer<ServiceEdge[]> {
   const acc = new Map<string, ServiceEdge>();
+  // The service is the deployable: pidge_backend calls alerts/watchtower, not "alerts" — the
+  // repo answers no pages and runs no pods. A filter by repo still matches its apps.
+  const sid = (end: { repo: string; app?: string }): string =>
+    end.app ? `${end.repo}/${end.app}` : end.repo;
   for (const l of g.links) {
     if (opts.repo && l.from.repo !== opts.repo && l.to.repo !== opts.repo) continue;
-    const k = `${l.from.repo} ${l.to.repo}`;
-    const e = acc.get(k) ?? { from: l.from.repo, to: l.to.repo, calls: 0, strongest: l.via, routes: [] };
+    const from = sid(l.from), to = sid(l.to);
+    const k = `${from} ${to}`;
+    const e = acc.get(k) ?? { from, to, calls: 0, strongest: l.via, routes: [] };
     e.calls++;
     if (l.via === "env-var-and-path") e.strongest = "env-var-and-path";
     const r = `${l.to.method} ${l.to.path}`;
