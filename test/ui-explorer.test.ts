@@ -181,8 +181,10 @@ async function openPage(ix: Index, g: SymbolGraph) {
     await pick(term, kind);
     await diagram();
   };
-  const press = async (label: string) => {
-    const b = dom.ids.get("bar")!.find((x: any) => x.tag === "button" && x.textContent.includes(label))[0];
+  const press = async (label: string | RegExp) => {
+    const hit = (t: string): boolean =>
+      typeof label === "string" ? t.includes(label) : label.test(t);
+    const b = dom.ids.get("bar")!.find((x: any) => x.tag === "button" && hit(x.textContent))[0];
     assert.ok(b, `no toolbar button named ${label}`);
     b.onclick();
     await settle();
@@ -194,6 +196,22 @@ async function openPage(ix: Index, g: SymbolGraph) {
   return { dom, q, pick, press, canvas, hitsFor, settle, diagram, draw,
            answer: () => dom.ids.get("answer")!,
            detail: () => dom.ids.get("expMain")!, note: () => dom.ids.get("bar")!.textContent };
+}
+
+
+/**
+ * Click the way a real browser does under pointer capture.
+ *
+ * Grabbing capture on pointerdown retargets the whole gesture to the svg, so the node's own
+ * click handler never fires on real hardware. A test that called node.onclick() directly
+ * passed while every human's click did nothing — the exact stub-shaped blindness this suite
+ * exists to prevent. Press on the node, release-and-click on the svg: that is the wire truth.
+ */
+function realClick(svg: any, node: any, detail = 1): void {
+  node.onpointerdown({ clientX: 50, clientY: 50, pointerId: 1,
+    stopPropagation() {}, preventDefault() {} });
+  svg.onpointerup();
+  svg.onclick({ detail });
 }
 
 test("clicking a service on the map says what it contains", async () => {
@@ -209,7 +227,7 @@ test("clicking a service on the map says what it contains", async () => {
   const svg = dom.ids.get("canvas")!;
   const group = svg.find((x: any) => x.tag === "g" && x.children.some((c: any) => c.tag === "circle"))[0];
   assert.ok(group, "the map drew no clickable node");
-  group.onclick({ stopPropagation() {} });
+  realClick(svg, group);
   await new Promise((r) => setTimeout(r, 120));
 
   const after = detail.textContent;
@@ -246,24 +264,24 @@ test("a background click deselects, but a drag does not", async () => {
   const detail = dom.ids.get("expMain")!;
   const node = svg.find((x: any) => x.tag === "g" && x.children.some((c: any) => c.tag === "circle"))[0];
 
-  node.onclick({ stopPropagation() {} });
+  realClick(svg, node);
   await new Promise((r) => setTimeout(r, 120));
   assert.match(detail.textContent, /service|table/, "clicking a node selected nothing");
 
   // A press and release in the same place IS a click: it clears the selection.
   svg.onpointerdown({ clientX: 10, clientY: 10, pointerId: 1 });
   svg.onpointerup();
-  svg.onclick();
+  svg.onclick({ detail: 1 });
   await new Promise((r) => setTimeout(r, 120));
   assert.match(detail.textContent, /Click a service/, "a plain background click did not deselect");
 
   // A press, a move, then release is a pan: the selection survives it.
-  node.onclick({ stopPropagation() {} });
+  realClick(svg, node);
   await new Promise((r) => setTimeout(r, 120));
   svg.onpointerdown({ clientX: 10, clientY: 10, pointerId: 1 });
   svg.onpointermove({ clientX: 180, clientY: 140, pointerId: 1 });
   svg.onpointerup();
-  svg.onclick();
+  svg.onclick({ detail: 1 });
   await new Promise((r) => setTimeout(r, 120));
   assert.ok(!/Click a service/.test(detail.textContent),
     "panning the background threw away the selection");
@@ -316,7 +334,7 @@ test("a half-started path does not survive clearing the canvas", async () => {
   const { ix, g } = fixture();
   const { draw: pick, press, note } = await openPage(ix, g);
   await pick("orders.status");
-  await press("Path from here");
+  await press(/^Path from /);
   assert.match(note(), /Path start/);
   await press("Clear");
   const bar = note();
@@ -494,10 +512,10 @@ test("a path across services is found and reads as a sentence", async () => {
   const { ix, g } = fixture();
   const { draw: pick, press, note } = await openPage(ix, g);
   await pick("GET /orders", "endpoint");
-  await press("Path from here");
+  await press(/^Path from /);
   assert.match(note(), /Path start/);
   await pick("markShipped");
-  await press("Path to here");
+  await press(/^Path to /);
   assert.match(note(), /\d+ hop\(s\)/);
   assert.ok(/handled by|reads|is written by|writes/.test(note()), note());
 });
@@ -509,9 +527,9 @@ test("the page answers a path question the same way the command line does", asyn
   const { ix, g } = fixture();
   const { draw: pick, press, note } = await openPage(ix, g);
   await pick("api", "service");
-  await press("Path from here");
+  await press(/^Path from /);
   await pick("getOrders");
-  await press("Path to here");
+  await press(/^Path to /);
   assert.match(note(), /1 hop\(s\)/);
   assert.ok(note().includes("contains"), note());
 });

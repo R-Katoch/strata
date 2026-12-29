@@ -1065,11 +1065,12 @@ function boot(P) {
       const title = document.createElementNS(NS, "title");
       title.textContent = k + "  " + label + (where(id) ? "  -  " + where(id) : "");
       g.appendChild(title);
-      g.onclick = function (ev) { ev.stopPropagation(); select(id); };
-      g.ondblclick = function (ev) { ev.stopPropagation(); grow(id); };
       makeFocusable(g, kindOf(id) + " " + label,
         function () { select(id); }, function () { grow(id); }, "n" + id);
-      g.onpointerdown = function (ev) { startDrag(ev, id); };
+      g.onpointerdown = function (ev) {
+        pendingClick = { select: function () { select(id); }, open: function () { grow(id); } };
+        startDrag(ev, id);
+      };
       gNodes.appendChild(g);
     }
     svg.appendChild(gEdges); svg.appendChild(gLabels); svg.appendChild(gNodes);
@@ -1459,7 +1460,17 @@ function boot(P) {
       if (!p) continue;
       const isSv = nd.k === "sv", isCol = nd.k === "cl", isFn = nd.k === "fn";
       const meta = isSv ? MAP.sv[nd.i] : (isCol || isFn) ? null : MAP.tb[nd.i];
-      const r = isSv ? 14 + Math.min(16, Math.round(Math.log2(1 + meta.f) * 2.2))
+      /**
+       * Zooming in changes the SUBJECT, so the sizes change hands.
+       *
+       * At the services level a service is sized by what it holds — the monolith is huge
+       * because it is huge. One level down the TABLES are the subject, and keeping the
+       * monolith's bulk made it sit beside its own contents as their biggest sibling: a node
+       * that "contains everything else" cannot share a canvas with the things it contains.
+       * Zoomed, every service is the same small anchor at the edge of its data.
+       */
+      const r = isSv ? (v.level >= 1 ? 9
+                       : 14 + Math.min(16, Math.round(Math.log2(1 + meta.f) * 2.2)))
                      : isCol ? 4
                      : isFn ? 6
                      : 7 + Math.min(10, Math.round(Math.log2(1 + meta.c) * 1.6));
@@ -1485,7 +1496,7 @@ function boot(P) {
       if (isCol || isFn) t.setAttribute("class", "ge-lab");
       g2.appendChild(t);
       let sub = null;
-      if (isSv && v.level >= 1) {
+      if (isSv && v.level === 0) {
         sub = mk("text", { x: p.x, y: p.y + r + 13, "text-anchor": "middle", class: "ge-lab" });
         sub.textContent = meta.f.toLocaleString() + " facts · " + meta.e + " routes";
         g2.appendChild(sub);
@@ -1498,11 +1509,13 @@ function boot(P) {
         : isFn ? kindOf(nd.i) + "  " + nd.label + "  ·  " + where(nd.i)
         : meta.n + " — " + meta.c + " column(s) the index knows";
       g2.appendChild(title);
-      g2.onclick = function (ev) { ev.stopPropagation(); selectMap(id, nd); };
-      g2.ondblclick = function (ev) { ev.stopPropagation(); enterGraph(nd); };
       makeFocusable(g2, (isSv ? "service " : isFn ? "function " : isCol ? "column " : "table ") + nd.label,
         function () { selectMap(id, nd); }, function () { enterGraph(nd); }, id);
-      g2.onpointerdown = function (ev) { startMapDrag(ev, id); };
+      g2.onpointerdown = function (ev) {
+        pendingClick = { select: function () { selectMap(id, nd); },
+          open: function () { enterGraph(nd); } };
+        startMapDrag(ev, id);
+      };
       gN.appendChild(g2);
     }
     svg.appendChild(gE); svg.appendChild(gL); svg.appendChild(gN);
@@ -1937,16 +1950,33 @@ function boot(P) {
    */
   let movedPointer = false;
   let pressedAt = null;
+  /** What the press began on — the click, if the pointer never travels, belongs to it. */
+  let pendingClick = null;
   svg.onpointerup = function () {
     drag = null; mapDrag = null; pan = null;
     svg.classList.remove("dragging");
   };
   svg.onpointercancel = svg.onpointerup;
-  svg.onclick = function () {
-    // A drag is not a click on the background. Reset here AND on the next press, so a flag
-    // left over from dragging a node cannot swallow the following background click.
+  /**
+   * EVERY click lands here, including the ones that began on a node.
+   *
+   * Grabbing pointer capture on pointerdown (for dragging) retargets the whole gesture —
+   * click included — to the svg, so a node's own onclick NEVER fires on a real mouse. The
+   * synthetic tests called the handlers directly and sailed past it, which is exactly the
+   * stub-shaped blindness they existed to prevent. The node handlers now only RECORD what was
+   * pressed; this one decides what the gesture meant: moved = a drag, detail 2 = open or
+   * expand, otherwise select — and nothing pressed means the background, which clears.
+   */
+  svg.onclick = function (ev) {
     pressedAt = null;
+    const pending = pendingClick;
+    pendingClick = null;
     if (movedPointer) { movedPointer = false; return; }
+    if (pending) {
+      if (ev.detail >= 2) pending.open();
+      else pending.select();
+      return;
+    }
     if (mode === "map") { mapSel = null; drawMap(); drawMapDetail(null); return; }
     select(null);
   };
@@ -1986,6 +2016,9 @@ function boot(P) {
     selected = id;
     draw();
     drawDetail();
+    // The bar narrates the selection — Path from <name>, Expand enabled — so a selection
+    // change without a bar redraw leaves it describing the previous click.
+    drawBar();
     drawHits(search(q.value));
   }
 
@@ -2181,11 +2214,36 @@ function boot(P) {
       bar.appendChild(sel);
     }
 
+    /**
+     * Only controls that can DO something in this mode.
+     *
+     * The map showed Path, Expand, Remove and "back to the answer" — all of which act on the
+     * diagram's selection, which the map does not have. Five buttons that silently did
+     * nothing taught the reader that buttons here do nothing.
+     */
+    if (mode === "map") {
+      bar.appendChild(el("span", "sep"));
+      bar.appendChild(btn("Reset view", "Fit the whole estate on screen again", function () {
+        mapSel = null;
+        mapBaseW = 0;
+        settleMap(20);
+        drawMapDetail(null);
+      }));
+      return;
+    }
+
     bar.appendChild(btn("← back to the answer", "Leave the diagram and read the answer again",
       function () { if (selected !== null) openAnswer(selected); else showAsk(); }));
     bar.appendChild(el("span", "sep"));
-    bar.appendChild(btn(pathStart === null ? "Path from here" : "Path to here",
-      "Pick two things and see the shortest chain of real relationships between them",
+    // The label narrates the two-step flow: it names the armed start, then names the press
+    // that finishes it. "Path from here / Path to here" assumed the reader already knew the
+    // dance; a button that teaches its own next step does not need explaining.
+    bar.appendChild(btn(
+      pathStart === null
+        ? (has ? "Path from " + (P.L[selected] || "here") : "Path (select a node first)")
+        : (has ? "Path to " + (P.L[selected] || "here") : "Path: now select the other end"),
+      "Select a node, press this, select the destination, press again: the shortest chain of " +
+      "real relationships between the two is drawn and everything else dims",
       function () { if (has) pathTo(selected); }, pathStart !== null, has));
     bar.appendChild(btn("Expand", "Pull in this node's neighbours",
       function () { if (has) grow(selected); }, false, has));
