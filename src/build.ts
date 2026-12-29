@@ -8,6 +8,7 @@ import { extractSql, extractDefinitions, MAX_SOURCE_BYTES } from "./extract.js";
 import { extractOrm, type ModelDecl, type OrmSite } from "./orm.js";
 import { emptyIndex, type Index, type Usage, type Gap } from "./index-model.js";
 import { readNotes, parseKey } from "./notes.js";
+import { ExtractCache } from "./cache.js";
 import { detectApps, appOf, type AppDir } from "./apps.js";
 import { libManifestPaths, libName, consumedLibs, projectLibFacts, type EstateLib } from "./packages.js";
 import { extractSymbols, resolveEdges, type SymbolNode, type Edge } from "./symbols.js";
@@ -48,6 +49,11 @@ export interface BuildOptions {
   only?: string[];
   /** Ask the forge where each ref actually points. Off makes a build fully offline. */
   checkRemote?: boolean;
+  /**
+   * Ignore the extraction cache and parse everything. The determinism check builds once
+   * fresh and once cached and diffs the two — identical, or the cache is wrong, loudly.
+   */
+  fresh?: boolean;
   /**
    * Fetch before reading. Updates remote-tracking refs only — it does not touch the working
    * tree, any local branch, or anything uncommitted, so it stays safe to run against a clone
@@ -132,8 +138,25 @@ export async function buildAll(cfg: GraphConfig, opts: BuildOptions = {}): Promi
   } finally { release(); }
 }
 
+/** The placeholder branch extractors run under; stamping replaces it with each real ref. */
+const REF0 = "\u0000ref";
+
+interface BlobFacts {
+  orm: ReturnType<typeof extractOrm>;
+  sql: ReturnType<typeof extractSql>;
+  defs: ReturnType<typeof extractDefinitions>;
+  sym: { nodes: SymbolNode[]; edges: Edge[]; parsed: boolean; calls: boolean };
+  api: { endpoints: Endpoint[]; outbound: Outbound[] };
+  pipe: { topics: Topic[]; sinks: Sink[]; sources: Source[] };
+  prefix: string;
+  mongo: ReturnType<typeof extractMongo>;
+}
+
 async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise<BuildOutput> {
   const ix = emptyIndex(cfg.organisation, { tool: "strata", version: strataVersion() });
+  const cache = new ExtractCache(resolve(cfg.root, cfg.out, "cache"), `strata ${strataVersion()}`);
+  const cacheSeen = new Set<string>();
+  let cacheHits = 0;
   const wantSymbols = opts.symbols !== false;
   const nodes: SymbolNode[] = [];
   let edges: Edge[] = [];
@@ -168,6 +191,10 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
   /** repo|ref that produced deployment facts, so it is not then reported as empty. */
   const deployed = new Set<string>();
   const say = opts.onProgress ?? (() => {});
+  if (!opts.fresh) {
+    const n = await cache.load();
+    if (n) say(`  extraction cache: ${n.toLocaleString()} file(s) remembered from the last build`);
+  }
   const wanted = opts.only?.length ? new Set(opts.only) : null;
 
   for (const repo of cfg.repos) {
@@ -277,36 +304,62 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
         continue;
       }
 
-      const orm = extractOrm(path, src);
-      const sql = extractSql(src, path);
-      const defs = extname(path) === ".sql" || /migration|model|entit/i.test(path)
-        ? extractDefinitions(src, path)
-        : [];
+      /**
+       * Extract ONCE per blob, stamp per ref — and remember the result by content.
+       *
+       * The ref never changes what an extractor sees; it only labels the facts. Running the
+       * TypeScript parse once per ref doubled the cost of every file shared between master
+       * and dev, which is most of them, and running it again next build for content git
+       * proves unchanged is the rest of the ten minutes. The sentinel ref is replaced at
+       * stamping; a clone per ref keeps downstream mutation (joinProto, app stamping) from
+       * bleeding between branches.
+       */
+      const ckey = `${blob}|${repo.name}|${path}`;
+      cacheSeen.add(ckey);
+      let facts = opts.fresh ? undefined : cache.get(blob, `${repo.name}|${path}`) as BlobFacts | undefined;
+      if (!facts) {
+        const orm = extractOrm(path, src);
+        const sql = extractSql(src, path);
+        const defs = extname(path) === ".sql" || /migration|model|entit/i.test(path)
+          ? extractDefinitions(src, path)
+          : [];
+        const sym = wantSymbols
+          ? extractSymbols(repo.name, REF0, dir, path, src)
+          : { nodes: [], edges: [], parsed: false, calls: false };
+        const api = wantSymbols ? readApi(repo.name, REF0, path, src) : { endpoints: [], outbound: [] };
+        const pipe = wantSymbols
+          ? extractPipeline(repo.name, REF0, path, src, cfg.patterns.cdcTopic ?? "")
+          : { topics: [], sinks: [], sources: [] };
+        const prefix = /\bmain\.[jt]s$/.test(path) ? globalPrefix(src) : "";
+        facts = { orm, sql, defs, sym, api, pipe, prefix, mongo: extractMongo(src, path) };
+        cache.set(blob, `${repo.name}|${path}`, facts);
+      } else {
+        cacheHits++;
+      }
 
       if (wantSymbols) {
         const ext = extname(path);
         for (const ref of refs) {
-          const sym = extractSymbols(repo.name, ref, dir, path, src);
           const c = coverage[ext] ?? {
             files: 0, parsed: 0, calls: 0, claimsSymbols: languageOf(path)?.symbols !== "none",
           };
           c.files++;
-          if (sym.parsed) c.parsed++;
-          if (sym.calls) c.calls++;
+          if (facts.sym.parsed) c.parsed++;
+          if (facts.sym.calls) c.calls++;
           coverage[ext] = c;
-          nodes.push(...sym.nodes);
-          edges.push(...sym.edges);
+          for (const n of facts.sym.nodes) nodes.push({ ...n, ref });
+          for (const e of facts.sym.edges) edges.push({ ...e, ref });
 
-          if (orm.models.length || orm.sites.length || orm.unresolved.length) {
+          if (facts.orm.models.length || facts.orm.sites.length || facts.orm.unresolved.length) {
             const key = `${repo.name}|${ref}`;
-            if (orm.models.length) {
-              (ormModels.get(key) ?? ormModels.set(key, []).get(key)!).push(...orm.models);
+            if (facts.orm.models.length) {
+              (ormModels.get(key) ?? ormModels.set(key, []).get(key)!).push(...facts.orm.models);
             }
-            if (orm.sites.length) {
+            if (facts.orm.sites.length) {
               const list = ormSites.get(key) ?? ormSites.set(key, []).get(key)!;
-              for (const site of orm.sites) list.push({ ...site, path });
+              for (const site of facts.orm.sites) list.push({ ...site, path });
             }
-            for (const u of orm.unresolved) {
+            for (const u of facts.orm.unresolved) {
               ix.gaps.push({
                 repo: repo.name, ref, why: u.why,
                 evidence: { repo: repo.name, path, line: u.line, text: u.evidence },
@@ -314,40 +367,29 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
             }
           }
 
-          // A bootstrap file says what prefix the service it starts mounts everything under.
-          // Collected here and applied after the sweep, because the controllers it governs
-          // are usually read before it.
-          if (/\bmain\.[jt]s$/.test(path)) {
-            const pre = globalPrefix(src);
-            if (pre) prefixes.push({ repo: repo.name, ref, dir: dirOfApp(path), prefix: pre });
-          }
-          const api = readApi(repo.name, ref, path, src);
-          // Stamped once, here, so every later join — links, map, deployment — agrees on
-          // which deployable this fact belongs to.
-          const app = appOf(appDirs.get(ref) ?? [], path);
-          if (app) {
-            for (const e of api.endpoints) e.app = app;
-            for (const o of api.outbound) o.app = app;
-          }
-          endpoints.push(...api.endpoints);
-          // An outbound call keeps its raw URL expression so a person can read it; that
-          // expression is exactly where a hard-coded credential would sit.
-          outbound.push(...api.outbound.map((o) => ({ ...o, raw: redact(o.raw) })));
-          for (const o of api.outbound) {
-            for (const what of findsSecret(o.raw)) secrets.set(what, (secrets.get(what) ?? 0) + 1);
+          if (facts.prefix) {
+            prefixes.push({ repo: repo.name, ref, dir: dirOfApp(path), prefix: facts.prefix });
           }
 
-          const pipe = extractPipeline(repo.name, ref, path, src, cfg.patterns.cdcTopic ?? "");
-          topics.push(...pipe.topics);
-          sinks.push(...pipe.sinks);
-          sources.push(...pipe.sources);
+          const app = appOf(appDirs.get(ref) ?? [], path);
+          for (const e0 of facts.api.endpoints) {
+            endpoints.push({ ...e0, ref, ...(app ? { app } : {}) });
+          }
+          for (const o0 of facts.api.outbound) {
+            const o = { ...o0, ref, raw: redact(o0.raw), ...(app ? { app } : {}) };
+            outbound.push(o);
+            for (const what of findsSecret(o0.raw)) secrets.set(what, (secrets.get(what) ?? 0) + 1);
+          }
+          for (const t of facts.pipe.topics) topics.push({ ...t, ref });
+          for (const t of facts.pipe.sinks) sinks.push({ ...t, ref });
+          for (const t of facts.pipe.sources) sources.push({ ...t, ref });
         }
       }
 
       // Mongo joins the data layer rather than forming a layer of its own: a collection is a
       // table for every question anyone asks of it, and splitting them would mean every query
       // had to be asked twice.
-      for (const m of extractMongo(src, path)) {
+      for (const m of facts.mongo) {
         for (const ref of refs) {
           ix.usages.push({
             repo: repo.name, ref, table: m.table, column: m.column, kind: m.kind,
@@ -359,7 +401,7 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
         }
       }
 
-      for (const h of [...sql.hits, ...defs]) {
+      for (const h of [...facts.sql.hits, ...facts.defs]) {
         for (const ref of refs) {
           ix.usages.push({
             repo: repo.name, ref, table: h.table, column: h.column, kind: h.kind,
@@ -368,7 +410,7 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
           usages++;
         }
       }
-      for (const g of sql.unsure) {
+      for (const g of facts.sql.unsure) {
         for (const ref of refs) {
           ix.gaps.push({
             repo: repo.name, ref, why: g.why,
@@ -605,6 +647,14 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
   }
 
   if (Object.keys(appsIndex).length) ix.apps = appsIndex;
+
+  // A fresh build SKIPS reading the cache, never writing it: it computed everything, so what
+  // it saves is by definition correct — and the very next build gets to be fast.
+  cache.save(cacheSeen);
+  if (cacheHits) {
+    say(`  ${cacheHits.toLocaleString()} of ${cacheSeen.size.toLocaleString()} file(s) reused ` +
+        `from the extraction cache — only what changed was parsed`);
+  }
 
   return {
     index: ix,

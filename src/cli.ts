@@ -51,7 +51,7 @@ const HELP = `strata — one index of an organisation's code and data, per branc
     strata init                     set up from scratch; resumable — run it again to continue
 
   Keeping it current
-    strata build [--fetch]          index the repos in graph.yml
+    strata build [--fetch] [--fresh]  index the repos in graph.yml (--fresh ignores the cache)
     strata status                   what is indexed, and how far behind each branch is
     strata coverage                 how much of the estate actually mapped, and what did not
     strata notes                    what people know about these things, and what no longer matches
@@ -544,6 +544,7 @@ async function main(): Promise<number> {
     const t0 = Date.now();
     const { index: ix, graph } = await buildAll(cfg, {
       only, checkRemote: !flag(argv, "offline"), fetch: flag(argv, "fetch"),
+      fresh: flag(argv, "fresh"),
       symbols: !flag(argv, "no-symbols"),
       onProgress: (l) => console.error(l),
     });
