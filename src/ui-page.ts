@@ -2480,9 +2480,14 @@ function boot(P) {
       if (kindOf(i) === "service") {
         for (const e of links(i)) if (e.kind === "contains") note(e.j, "in it");
       } else {
+        // Descending into what a node CONTAINS is right for a table — its readers hang off
+        // its columns — and wrong for a class, where it pulls every caller of every method
+        // into one 3,000-row list that answers nothing. Containers of data descend; code
+        // symbols answer with their own direct relationships.
+        const descend = kindOf(i) === "table" || kindOf(i) === "column" || kindOf(i) === "topic";
         for (const e of links(i)) {
-          if (e.kind === "contains") { for (const e2 of links(e.j)) note(e2.j, e2.kind); }
-          else note(e.j, e.kind);
+          if (e.kind === "contains" && descend) { for (const e2 of links(e.j)) note(e2.j, e2.kind); }
+          else if (e.kind !== "contains") note(e.j, e.kind);
         }
       }
       return Object.keys(by).map(function (k) { return by[k]; })
