@@ -117,7 +117,26 @@ export function project(
     t.rows.push(row);
   };
 
-  for (const r of ix.refs) once(services, r.repo, [r.repo]);
+  /**
+   * The Service table speaks the deployable grain, like every other projection.
+   *
+   * A repo with apps contributes one Service per app plus the repo itself (its shared code);
+   * svcOf answers which of those a file belongs to, spelled repo/app — the same identity the
+   * map, the links and the CLI use, so a Cypher reader and a page reader can never disagree
+   * about what a service is.
+   */
+  const svcOf = (repo: string, ref: string, file: string): string => {
+    for (const a of ix.apps?.[repo]?.[ref] ?? []) {
+      if (file.startsWith(a.dir)) return `${repo}/${a.name}`;
+    }
+    return repo;
+  };
+  for (const r of ix.refs) {
+    once(services, r.repo, [r.repo]);
+    for (const a of ix.apps?.[r.repo]?.[r.ref] ?? []) {
+      once(services, `${r.repo}/${a.name}`, [`${r.repo}/${a.name}`]);
+    }
+  }
 
   // Keyed by BRANCH and id. A symbol id is `repo:path:name` with no branch in it, so master's
   // and dev's versions of the same function share one — and loading them under one key merges
@@ -238,7 +257,7 @@ export function project(
           u.evidence.line]);
       }
     }
-    const k = `${u.repo}\u0000${u.ref}\u0000${u.table}`;
+    const k = `${svcOf(u.repo, u.ref, u.evidence.path)}\u0000${u.ref}\u0000${u.table}`;
     const cur = bySvcTable.get(k);
     if (cur) cur.sites++;
     else bySvcTable.set(k, { kind: u.kind, sites: 1 });
@@ -262,15 +281,20 @@ export function project(
       `a service and a column but no Symbol`);
   }
 
-  for (const n of g?.nodes ?? []) declares.rows.push([n.repo, sym(n.ref, n.id), n.ref]);
-  for (const e of g?.endpoints ?? []) serves.rows.push([e.repo, endpointId(e), e.ref]);
+  for (const n of g?.nodes ?? []) {
+    declares.rows.push([svcOf(n.repo, n.ref, n.path), sym(n.ref, n.id), n.ref]);
+  }
+  for (const e of g?.endpoints ?? []) {
+    serves.rows.push([e.app ? `${e.repo}/${e.app}` : e.repo, endpointId(e), e.ref]);
+  }
   for (const l of g?.links ?? []) {
     const id = endpointId(l.to);
     if (!seen.has(`Endpoint\u0000${id}`)) continue;
-    callsEndpoint.rows.push([l.from.repo, id, l.from.ref, l.from.file, l.from.line]);
+    callsEndpoint.rows.push([l.from.app ? `${l.from.repo}/${l.from.app}` : l.from.repo,
+      id, l.from.ref, l.from.file, l.from.line]);
   }
   for (const t of g?.topics ?? []) {
-    const row = [t.repo, t.topic, t.ref, t.file, t.line];
+    const row = [svcOf(t.repo, t.ref, t.file ?? ""), t.topic, t.ref, t.file, t.line];
     if (t.role === "produces") produces.rows.push(row); else consumes.rows.push(row);
   }
 
@@ -289,7 +313,15 @@ export function project(
     for (const a of e.apps) {
       if (!a.enabled) continue;
       const repo = repoOf.get(a.name);
-      if (repo && seen.has(`Service ${repo}`)) runs.rows.push([id, repo, a.name]);
+      if (!repo) continue;
+      // The cluster names the deployable — sometimes exactly (watchtower), sometimes through
+      // the rename the config already declares (fulfillment-pricing-service is the app
+      // fulfillment-pricing). Exact name, then alias, then the repo for single-app repos.
+      const alias = aliases[a.name];
+      const target = seen.has(`Service\u0000${repo}/${a.name}`) ? `${repo}/${a.name}`
+        : alias && seen.has(`Service\u0000${repo}/${alias}`) ? `${repo}/${alias}`
+        : repo;
+      if (seen.has(`Service\u0000${target}`)) runs.rows.push([id, target, a.name]);
     }
   }
 
