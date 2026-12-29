@@ -23,7 +23,7 @@ import { join } from "node:path";
  * Bump when ANY extractor's output can differ for the same input: extract.ts, symbols.ts,
  * api.ts, readers/*, orm.ts, pipeline.ts, declarations.ts. The review checklist includes it.
  */
-export const EXTRACT_VERSION = 1;
+export const EXTRACT_VERSION = 2;
 
 export interface CacheEntry {
   /** `${blobSha}|${path}` — the path matters because extension and filename drive dispatch. */

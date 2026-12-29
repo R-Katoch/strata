@@ -149,6 +149,8 @@ interface BlobFacts {
   api: { endpoints: Endpoint[]; outbound: Outbound[] };
   pipe: { topics: Topic[]; sinks: Sink[]; sources: Source[] };
   prefix: string;
+  /** What findsSecret saw in the raw text, counted before redaction made it unreadable. */
+  secretHits: string[];
   mongo: ReturnType<typeof extractMongo>;
 }
 
@@ -326,12 +328,27 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
         const sym = wantSymbols
           ? extractSymbols(repo.name, REF0, dir, path, src)
           : { nodes: [], edges: [], parsed: false, calls: false };
-        const api = wantSymbols ? readApi(repo.name, REF0, path, src) : { endpoints: [], outbound: [] };
+        const api0 = wantSymbols ? readApi(repo.name, REF0, path, src) : { endpoints: [], outbound: [] };
+        /**
+         * Redacted BEFORE the cache, because the cache is a file on disk.
+         *
+         * The index redacts raw URL expressions precisely because that is where a hard-coded
+         * credential sits; caching the unredacted text would quietly recreate the exposure in
+         * .strata/cache/. What the secret WAS is counted here, once, while it is still
+         * readable — and the count rides the payload so later cached builds report it too.
+         */
+        const secretHits: string[] = [];
+        for (const o of api0.outbound) secretHits.push(...findsSecret(o.raw));
+        const api = {
+          endpoints: api0.endpoints,
+          outbound: api0.outbound.map((o) => ({ ...o, raw: redact(o.raw) })),
+        };
         const pipe = wantSymbols
           ? extractPipeline(repo.name, REF0, path, src, cfg.patterns.cdcTopic ?? "")
           : { topics: [], sinks: [], sources: [] };
         const prefix = /\bmain\.[jt]s$/.test(path) ? globalPrefix(src) : "";
-        facts = { orm, sql, defs, sym, api, pipe, prefix, mongo: extractMongo(src, path) };
+        facts = { orm, sql, defs, sym, api, pipe, prefix, secretHits,
+          mongo: extractMongo(src, path) };
         cache.set(blob, `${repo.name}|${path}`, facts);
       } else {
         cacheHits++;
@@ -376,10 +393,9 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
             endpoints.push({ ...e0, ref, ...(app ? { app } : {}) });
           }
           for (const o0 of facts.api.outbound) {
-            const o = { ...o0, ref, raw: redact(o0.raw), ...(app ? { app } : {}) };
-            outbound.push(o);
-            for (const what of findsSecret(o0.raw)) secrets.set(what, (secrets.get(what) ?? 0) + 1);
+            outbound.push({ ...o0, ref, ...(app ? { app } : {}) });
           }
+          for (const what of facts.secretHits) secrets.set(what, (secrets.get(what) ?? 0) + 1);
           for (const t of facts.pipe.topics) topics.push({ ...t, ref });
           for (const t of facts.pipe.sinks) sinks.push({ ...t, ref });
           for (const t of facts.pipe.sources) sources.push({ ...t, ref });
