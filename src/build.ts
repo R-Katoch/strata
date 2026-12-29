@@ -396,7 +396,14 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
             outbound.push({ ...o0, ref, ...(app ? { app } : {}) });
           }
           for (const what of facts.secretHits) secrets.set(what, (secrets.get(what) ?? 0) + 1);
-          for (const t of facts.pipe.topics) topics.push({ ...t, ref });
+          // Topic is the one payload with NESTED objects; a shallow stamp would share them
+          // with the cache, and a future in-place enrichment would then corrupt what gets
+          // saved to disk. Copied now, so that bug cannot be written.
+          for (const t of facts.pipe.topics) {
+            topics.push({ ...t, ref,
+              ...(t.source ? { source: { ...t.source } } : {}),
+              ...(t.resolvedFrom ? { resolvedFrom: { ...t.resolvedFrom } } : {}) });
+          }
           for (const t of facts.pipe.sinks) sinks.push({ ...t, ref });
           for (const t of facts.pipe.sources) sources.push({ ...t, ref });
         }

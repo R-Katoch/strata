@@ -1,4 +1,8 @@
-import { createReadStream, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, renameSync, writeFileSync,
+  readFileSync, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
 
@@ -20,10 +24,40 @@ import { join } from "node:path";
  */
 
 /**
- * Bump when ANY extractor's output can differ for the same input: extract.ts, symbols.ts,
- * api.ts, readers/*, orm.ts, pipeline.ts, declarations.ts. The review checklist includes it.
+ * Format version — bump on cache SHAPE changes (new payload fields). Behaviour changes in the
+ * extractors are caught mechanically by the fingerprint below, so nobody has to remember.
  */
 export const EXTRACT_VERSION = 2;
+
+/**
+ * The extractors, fingerprinted.
+ *
+ * Cache correctness used to depend on a human remembering to bump a constant whenever any
+ * extractor changed behaviour — the exact kind of convention that holds until the one time it
+ * matters. The running code is hashed instead: edit an extractor, ship it, and every cache it
+ * did not write is invalid, with no one needing to remember anything.
+ */
+export function extractorFingerprint(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const files = [
+    "extract", "symbols", "api", "api-registry", "orm", "pipeline", "declarations", "mongo",
+  ].flatMap((n) => [join(here, `${n}.js`), join(here, `${n}.ts`)])
+    .concat([join(here, "readers")]);
+  const h = createHash("sha256");
+  for (const f of files.sort()) {
+    try {
+      const st = statSync(f);
+      if (st.isDirectory()) {
+        for (const e of readdirSync(f).sort()) {
+          try { h.update(readFileSync(join(f, e))); } catch { /* partial reads invalidate anyway */ }
+        }
+      } else {
+        h.update(readFileSync(f));
+      }
+    } catch { /* a missing variant (ts vs js) is expected, not an error */ }
+  }
+  return h.digest("hex").slice(0, 16);
+}
 
 export interface CacheEntry {
   /** `${blobSha}|${path}` — the path matters because extension and filename drive dispatch. */
@@ -36,7 +70,10 @@ export class ExtractCache {
   private dirty = false;
   private loadedFrom: string | null = null;
 
-  constructor(private dir: string, private generator: string) {}
+  constructor(private dir: string, generator: string) {
+    this.generator = `${generator} ${extractorFingerprint()}`;
+  }
+  private generator: string;
 
   private file(): string {
     return join(this.dir, `extract-v${EXTRACT_VERSION}.jsonl`);
