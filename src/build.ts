@@ -547,7 +547,29 @@ async function buildUnlocked(cfg: GraphConfig, opts: BuildOptions = {}): Promise
       resolved: r.resolved, ambiguous: r.ambiguous, external: r.external,
       crossRepo: r.crossRepo, unknownReceiver: r.unknownReceiver, shadowed: r.shadowed,
     };
-    resolveOrm(ix, ormModels, ormSites, catalogTables(loadCatalog(cfg)));
+    /**
+     * Everything the estate itself says a collection is CALLED, pooled as the attestation set.
+     *
+     * The catalog's word, every collection raw driver code names, and the {table} half of any
+     * CDC topic matching the configured template — demand.orderentities says the collection
+     * orderentities exists as surely as a SHOW COLLECTIONS would. A derived name is accepted
+     * only against this set, so convention proposes and evidence disposes.
+     */
+    const attested = catalogTables(loadCatalog(cfg));
+    for (const u of ix.usages) attested.add(u.table);
+    const cdcT = (cfg.patterns.cdcTopic ?? "").trim();
+    if (cdcT) {
+      const rx = new RegExp("^" + cdcT
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        .replace(/\\\{server\\\}/g, "(?:[\\w-]+)")
+        .replace(/\\\{schema\\\}/g, "(?:[\\w-]+)")
+        .replace(/\\\{table\\\}/g, "([\\w-]+)") + "$");
+      for (const t of topics) {
+        const m = rx.exec(t.topic);
+        if (m?.[1]) attested.add(m[1].toLowerCase());
+      }
+    }
+    resolveOrm(ix, ormModels, ormSites, attested);
     // After the ORM facts exist, so they are attributed to their function like any other.
     linkUsages(ix, nodes, topics);
     // The deployment finishes the sentence the code started: a topic the code names only as
@@ -805,10 +827,14 @@ export function impliedTables(model: string): string[] {
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
     .toLowerCase();
-  const plural = /(s|x|z|ch|sh)$/.test(snake) ? `${snake}es`
-    : /[^aeiou]y$/.test(snake) ? `${snake.slice(0, -1)}ies`
-    : `${snake}s`;
-  return [...new Set([plural, snake, model.toLowerCase()])];
+  const pluralize = (w: string): string =>
+    /(s|x|z|ch|sh)$/.test(w) ? `${w}es`
+      : /[^aeiou]y$/.test(w) ? `${w.slice(0, -1)}ies`
+      : `${w}s`;
+  // Mongoose's own default is lowercase-then-pluralise with NO underscores: the model
+  // OrderEntity stores in `orderentities`. The snake forms cover Sequelize conventions.
+  const lower = model.toLowerCase();
+  return [...new Set([pluralize(snake), snake, pluralize(lower), lower])];
 }
 
 function resolveOrm(
@@ -859,7 +885,14 @@ function resolveOrm(
        * verified one, which is the exact failure the flag exists to prevent.
        */
       if (!site.certain) continue;
-      const table = byName.get(site.model);
+      let table = byName.get(site.model);
+      if (!table && !clashes.has(site.model)) {
+        // The model never declared a collection anywhere — the framework's documented default
+        // names one, and it is accepted only when the estate independently attests that exact
+        // name. One attested candidate is a fact; zero or several stay a gap.
+        const hits = impliedTables(site.model).filter((t) => known.has(t));
+        if (hits.length === 1) table = hits[0];
+      }
       if (!table || clashes.has(site.model)) {
         ix.gaps.push({
           repo, ref,

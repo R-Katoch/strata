@@ -280,13 +280,19 @@ test("an alias meaning two different tables in one file resolves to neither", ()
 });
 
 test("a Sequelize model with no tableName gets the conventional name, if the catalog has it", () => {
-  // The rule is documented — snake_case and pluralise — but the rule alone is not evidence
-  // the table exists. The candidate is confirmed against the catalog or the gap stands.
-  assert.deepEqual(impliedTables("RiderShift"), ["rider_shifts", "rider_shift", "ridershift"]);
+  // Two documented conventions, one function: Sequelize snake_cases and pluralises, mongoose
+  // lowercases the whole name and pluralises — OrderEntity stores in `orderentities`. The
+  // rule alone is never evidence; every candidate is confirmed against the estate or the gap
+  // stands.
+  assert.deepEqual(impliedTables("RiderShift"),
+    ["rider_shifts", "rider_shift", "ridershifts", "ridershift"]);
+  assert.deepEqual(impliedTables("OrderEntity"),
+    ["order_entities", "order_entity", "orderentities", "orderentity"]);
   assert.deepEqual(impliedTables("billing_plan"), ["billing_plans", "billing_plan"]);
   assert.deepEqual(impliedTables("Address"), ["addresses", "address"]);
   assert.deepEqual(impliedTables("Delivery"), ["deliveries", "delivery"]);
-  assert.deepEqual(impliedTables("HTTPProxy"), ["http_proxies", "http_proxy", "httpproxy"]);
+  assert.deepEqual(impliedTables("HTTPProxy"),
+    ["http_proxies", "http_proxy", "httpproxies", "httpproxy"]);
 });
 
 test("a column read from a CTE is attributed to the table the CTE selected it from", () => {
