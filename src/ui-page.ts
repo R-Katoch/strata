@@ -1227,6 +1227,14 @@ function boot(P) {
   let mapEdgeEls = [];
 
   let columnsFor = 0, functionsHidden = 0;
+  /** The last path segment, unless another service shares it. */
+  const mapLabel = (function () {
+    const short = function (n) { const at = n.indexOf("/"); return at > 0 ? n.slice(at + 1) : n; };
+    const count = {};
+    for (const s2 of MAP.sv) count[short(s2.n)] = (count[short(s2.n)] || 0) + 1;
+    return function (n) { const sh = short(n); return count[sh] > 1 ? n : sh; };
+  })();
+
   function mapView() {
     const level = mapLevel();
     columnsFor = 0;
@@ -1238,7 +1246,13 @@ function boot(P) {
     // count is reported below so nothing has quietly vanished.
     for (let i = 0; i < MAP.sv.length; i++) {
       if (!liveServices.has(i)) continue;
-      nodes.push({ k: "sv", i: i, label: MAP.sv[i].n });
+      /**
+       * On the map a deployable is its APP NAME: manual-rider-payout-worker, not
+       * misc-services/manual-rider-payo… — the repo prefix ate the whole label budget and
+       * fifty-six nodes read as one truncated smudge. The repo returns only where two repos
+       * name an app identically, because then the short name stops identifying.
+       */
+      nodes.push({ k: "sv", i: i, label: mapLabel(MAP.sv[i].n) });
     }
     for (const c of MAP.ca) {
       edges.push({ a: mapKey("sv", c[0]), b: mapKey("sv", c[1]), kind: c[2] + " route(s)", cls: "http" });

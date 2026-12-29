@@ -267,11 +267,52 @@ function buildMap(
     const held = primary.get(e.environment);
     if (held === undefined || rank(e.ref) < rank(held)) primary.set(e.environment, e.ref);
   }
+  /**
+   * Which SERVICES an environment runs — at the deployable grain the map now draws.
+   *
+   * servicesByEnvironment answers in repos, and once services became apps that marked
+   * forty-two of fifty-six deployables "not deployed to production" — the join missed, not
+   * the cluster. The deployment's own per-workload rows carry the real names; each matches a
+   * service the same way everything else does: exact app name, the configured alias, then the
+   * repo. A repo-level match also lights that repo's apps — the workload IS one of them under
+   * a name the cluster chose, and claiming none ran would be the greater lie.
+   */
+  const svcForWorkload = (w: string): string[] => {
+    const alias = aliases[w];
+    const want = (alias ?? w).toLowerCase();
+    for (const [repoName, perRef] of Object.entries(ix.apps ?? {})) {
+      for (const apps of Object.values(perRef)) {
+        for (const a of apps) {
+          if (a.name.toLowerCase() === want) return [`${repoName}/${a.name}`];
+        }
+      }
+    }
+    const repoHit = [...names].find((n) => !n.includes("/") && n.toLowerCase() === want);
+    if (repoHit) {
+      return [repoHit, ...[...names].filter((n) => n.startsWith(`${repoHit}/`))];
+    }
+    return [];
+  };
+  const perEnv = new Map<string, Set<number>>();
+  for (const e of ix.deploy?.environments ?? []) {
+    const key = `${e.name}@${e.ref}`;
+    const set = perEnv.get(key) ?? perEnv.set(key, new Set()).get(key)!;
+    for (const a of e.apps) {
+      if (!a.enabled) continue;
+      for (const svc2 of svcForWorkload(a.name)) {
+        const i = svIndex.get(svc2);
+        if (i !== undefined) set.add(i);
+      }
+    }
+  }
   const ev = envs.result.map((e) => ({
     n: e.environment, ref: e.ref,
     ...(primary.get(e.environment) === e.ref ? { p: 1 as const } : {}),
     ...(e.cluster ? { cluster: e.cluster } : {}),
-    sv: e.repos.map((r) => svIndex.get(r)).filter((i): i is number => i !== undefined).sort((a, b) => a - b),
+    sv: [...new Set([
+      ...e.repos.map((r) => svIndex.get(r)).filter((i): i is number => i !== undefined),
+      ...(perEnv.get(`${e.environment}@${e.ref}`) ?? []),
+    ])].sort((a, b) => a - b),
     u: unmatched,
   }));
 
