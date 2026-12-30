@@ -309,7 +309,17 @@ async function main() {
     // `init` is the one command that may CREATE a config, so it falls back to the current
     // directory; everything else searches (see findConfig) and fails with guidance.
     const found = findConfigWithSource(arg(argv, "config"));
-    const configPath = cmd === "init" ? (found.path || resolve("graph.yml")) : found.path;
+    /**
+     * init anchors to the directory the person is STANDING IN.
+     *
+     * The remembered-config fallback and the upward search are right for questions — "blast
+     * orders" should hit the estate you built last — and exactly wrong for setup: running init
+     * in an empty directory silently resumed whichever estate this machine touched last, asked
+     * nothing, and threw the person's answers away. Only an explicit --config overrides cwd.
+     */
+    const configPath = cmd === "init"
+        ? (arg(argv, "config") ? resolve(arg(argv, "config")) : resolve("graph.yml"))
+        : found.path;
     const json = flag(argv, "json");
     // ------------------------------------------------------------------- init
     if (cmd === "init") {

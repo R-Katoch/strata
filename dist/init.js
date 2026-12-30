@@ -1,7 +1,8 @@
 import { createInterface } from "node:readline/promises";
 import { execFile } from "node:child_process";
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
+import { checkboxSelect } from "./select-ui.js";
 import { listRemoteRepos, listLocalRepos, liveBranches, suspectDefault, compileBranchPattern, DEFAULT_TOKEN_ENV, DEFAULT_USER_ENV, } from "./forge.js";
 import { discoverEnv, renderEnv, parseEnv, datastoreEntries } from "./discover.js";
 /**
@@ -50,14 +51,62 @@ export function loadState(configPath) {
         return null;
     }
 }
+function clearState(configPath) {
+    const p = statePath(configPath);
+    if (existsSync(p))
+        rmSync(p);
+}
 function saveState(configPath, s) {
     const p = statePath(configPath);
     mkdirSync(dirname(p), { recursive: true });
     writeFileSync(p, JSON.stringify({ ...s, updatedAt: new Date().toISOString() }, null, 2));
 }
+/**
+ * Piped answers are ANSWERS, not noise.
+ *
+ * This used to return the fallback whenever stdin was not a terminal, which silently threw
+ * away everything a piped run said — `printf "bitbucket\npidge\n" | strata init` asked
+ * nothing and did whatever the defaults did, which reads as "my inputs didn't work".
+ * Non-terminal stdin is now consumed line by line; only when it runs OUT of lines does a
+ * question fall back to its default (so `strata init < /dev/null` still never hangs). The
+ * question and the answer taken are both echoed, so a piped run's log shows the dialogue.
+ */
+const piped = {
+    started: false, done: false,
+    lines: [],
+    waiters: [],
+};
+function nextPipedLine() {
+    if (!piped.started) {
+        piped.started = true;
+        const r = createInterface({ input: process.stdin, terminal: false });
+        r.on("line", (l) => {
+            const w = piped.waiters.shift();
+            if (w)
+                w(l);
+            else
+                piped.lines.push(l);
+        });
+        r.on("close", () => {
+            piped.done = true;
+            for (const w of piped.waiters.splice(0))
+                w(null);
+        });
+    }
+    if (piped.lines.length)
+        return Promise.resolve(piped.lines.shift());
+    if (piped.done)
+        return Promise.resolve(null);
+    return new Promise((res) => piped.waiters.push(res));
+}
 async function ask(q, fallback = "") {
-    if (!process.stdin.isTTY)
-        return fallback;
+    if (!process.stdin.isTTY) {
+        process.stdout.write(q);
+        const line = await nextPipedLine();
+        const a = (line ?? "").trim();
+        process.stdout.write(`${a || fallback}\n`);
+        return a || fallback;
+    }
     const rl = createInterface({ input: process.stdin, output: process.stdout });
     try {
         const a = (await rl.question(q)).trim();
@@ -66,6 +115,24 @@ async function ask(q, fallback = "") {
     finally {
         rl.close();
     }
+}
+/**
+ * A fixed-choice question that refuses a typo instead of casting it.
+ *
+ * The forge answer used to go straight into `as ForgeKind`, so "bitbucet" became a forge
+ * and failed three questions later with an error about something else. Unique prefixes are
+ * accepted ("bit" → bitbucket); an answer matching nothing is said back and re-asked.
+ */
+async function askChoice(q, options, fallback) {
+    for (let tries = 0; tries < 3; tries++) {
+        const a = (await ask(q, fallback)).toLowerCase();
+        const hits = options.filter((o) => o === a || o.startsWith(a));
+        if (a && hits.length === 1)
+            return hits[0];
+        say(`  "${a}" is not one of: ${options.join(" / ")}${hits.length > 1 ? " (ambiguous)" : ""}`);
+    }
+    say(`  taking the default: ${fallback}`);
+    return fallback;
 }
 function clone(url, dir) {
     return new Promise((ok) => {
@@ -120,15 +187,40 @@ export async function runInit(opts) {
     const cfgPath = resolve(opts.configPath);
     const envPath = resolve(opts.envPath);
     let st = loadState(cfgPath);
+    /**
+     * A resumed setup says what it remembers, and the person can refuse it.
+     *
+     * The state pinned the first run's answers; rerunning and typing something different did
+     * NOTHING, because the questions were never asked again — "I gave pidge and pidge-org and
+     * it didn't work". Resume is still the default (it is what makes the token round-trip
+     * painless), but it happens out loud, and "restart" actually restarts.
+     */
+    if (st && !opts.yes) {
+        say(`Resuming the setup started here: ${st.forge}` +
+            (st.forge === "local" ? ` clones in ${st.root}` : ` workspace "${st.workspace}"`) +
+            `, phase: ${st.phase}.`);
+        const a = await ask(`Continue with that, or start over? [continue/restart] (continue) `, "continue");
+        if (/^r/i.test(a.trim())) {
+            st = null;
+            clearState(cfgPath);
+            say(`Starting over.`);
+        }
+    }
     // ---------------------------------------------------------------- phase: access
     if (!st) {
-        const forge = (opts.forge ?? await ask("Where do your repositories live? [bitbucket / github / gitlab / local] (local) ", "local"));
+        const forge = (opts.forge ?? await askChoice("Where do your repositories live? [bitbucket / github / gitlab / local] (local) ", ["bitbucket", "github", "gitlab", "local"], "local"));
         const isLocal = forge === "local";
         const root = resolve(opts.root ?? await ask(isLocal ? "Directory holding your clones (.) " : "Directory to clone into (.) ", "."));
-        const workspace = isLocal ? root
-            : (opts.workspace ?? await ask(`${forge} workspace / organisation name: `, ""));
-        if (!isLocal && !workspace)
-            throw new Error("a workspace or organisation name is required for a forge");
+        let workspace = isLocal ? root : (opts.workspace ?? "");
+        if (!isLocal && !workspace) {
+            // The one answer with no sensible default — so insist, with the place to find it.
+            for (let tries = 0; !workspace && tries < 3; tries++) {
+                workspace = await ask(`${forge} workspace / organisation — the slug in ${forge === "bitbucket"
+                    ? "bitbucket.org/<slug>" : forge === "github" ? "github.com/<slug>" : "gitlab.com/<slug>"}: `, "");
+            }
+            if (!workspace)
+                throw new Error("a workspace or organisation name is required for a forge");
+        }
         const organisation = opts.organisation ?? await ask(`Organisation name, for labelling (${isLocal ? "my-org" : workspace}) `, isLocal ? "my-org" : workspace);
         st = {
             phase: isLocal ? "select" : "access",
@@ -148,17 +240,58 @@ export async function runInit(opts) {
         // create one before discovering it was unnecessary. Try first; ask only if asked to.
         if (!token) {
             try {
-                await listRemoteRepos({
+                const probe = await listRemoteRepos({
                     kind: st.forge, workspace: st.workspace, token: "",
                     ...(st.baseUrl ? { baseUrl: st.baseUrl } : {}),
                 });
-                say(`\n${st.workspace} is readable without a token — continuing anonymously.`);
-                say(`(a token is only needed for private repositories)`);
-                st.phase = "select";
-                saveState(cfgPath, st);
+                /**
+                 * An anonymous 200 with zero repositories is not "readable anonymously" — forges
+                 * answer that for a private workspace too, showing only its public repos. Declaring
+                 * success here sent the run on to a listing that died with "no repositories found",
+                 * which points at everything except the actual fix. Zero visible repos keeps the
+                 * run in the token flow, with the reason said out loud.
+                 */
+                if (probe.length) {
+                    say(`\n${st.workspace} is readable without a token — continuing anonymously.`);
+                    say(`(a token is only needed for private repositories)`);
+                    st.phase = "select";
+                    saveState(cfgPath, st);
+                }
+                else {
+                    say(`\n${st.workspace} exists, but no repositories are visible without a token.`);
+                    say(`If its repositories are private, that is why — a read-only token will show them.`);
+                }
             }
-            catch {
-                // Genuinely needs credentials; fall through to asking for them.
+            catch (e) {
+                /**
+                 * "Doesn't exist" and "needs a login" are different problems with different fixes,
+                 * and both used to route to the token file. Typing `pidge` where the slug is
+                 * `pidge-org` then dead-ended on credentials that would never have helped. A 404 is
+                 * the forge saying the NAME is wrong — so say that, and ask again right here.
+                 */
+                const msg = e instanceof Error ? e.message : String(e);
+                if (/^404\b/.test(msg) && !opts.workspace) {
+                    say(`\n"${st.workspace}" does not exist on ${st.forge} — that is the 404 talking, ` +
+                        `not a permissions problem.`);
+                    say(`The workspace is the slug in the URL: ${st.forge === "bitbucket"
+                        ? "bitbucket.org/<slug>" : st.forge === "github" ? "github.com/<slug>" : "gitlab.com/<slug>"}.`);
+                    const again = (await ask(`${st.forge} workspace / organisation name: `, "")).trim();
+                    if (again && again !== st.workspace) {
+                        st.workspace = again;
+                        if (st.organisation === "" || st.organisation === st.workspace)
+                            st.organisation = again;
+                        saveState(cfgPath, st);
+                        return runInit(opts);
+                    }
+                }
+                if (/^404\b/.test(msg)) {
+                    // A wrong name is not a credentials problem — writing a token file here hands the
+                    // reader a remedy for a disease they do not have. Stop on the actual fix instead.
+                    say(`\nNothing to set up until the workspace name is right. Re-run \`strata init\` and` +
+                        ` answer "restart"${opts.workspace ? `, or correct the --workspace flag` : ""}.`);
+                    return st;
+                }
+                // Genuinely needs credentials (401/403, or a private workspace); fall through.
             }
         }
         if (st.phase === "access" && !token) {
@@ -202,16 +335,18 @@ export async function runInit(opts) {
             });
             repos.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
         }
-        if (!repos.length)
-            throw new Error(`no repositories found for ${st.workspace}`);
-        say();
-        say(`${repos.length} repositories, most recently active first:`);
-        say();
-        repos.forEach((r, i) => {
-            say(`  ${String(i + 1).padStart(3)}. ${r.name.padEnd(28)} ${ageLabel(r.updatedAt).padStart(9)}` +
-                `${r.defaultBranch ? `   (${r.defaultBranch})` : ""}`);
-        });
-        say();
+        if (!repos.length) {
+            // Say what would change the answer, not just that it is empty.
+            if (st.forge === "local") {
+                throw new Error(`no git repositories found under ${st.root} — ` +
+                    `"root" should be the directory that HOLDS the clones, not a clone itself`);
+            }
+            throw new Error(env[st.tokenEnv]
+                ? `no repositories visible in ${st.workspace} — the token authenticates but sees none; ` +
+                    `check it was created in that workspace with repository read scope`
+                : `no repositories visible in ${st.workspace} without a token — private repositories ` +
+                    `need one; fill ${st.tokenEnv} in ${envPath} and re-run strata init`);
+        }
         let chosen;
         if (opts.select?.length) {
             const want = new Set(opts.select);
@@ -224,13 +359,40 @@ export async function runInit(opts) {
             chosen = repos;
         }
         else if (opts.sinceMonths) {
+            say(`${repos.length} repositories found.`);
             chosen = repos.filter((r) => monthsAgo(r.updatedAt) <= opts.sinceMonths);
             say(`  ${chosen.length} active in the last ${opts.sinceMonths} months`);
         }
         else {
-            const def = repos.filter((r) => monthsAgo(r.updatedAt) <= 12);
-            const answer = await ask(`Which to index? e.g. 1-12,15  ·  "all"  ·  blank = the ${def.length} active in the last 12 months\n> `, "");
-            chosen = answer.trim() ? parseSelection(answer, repos.length).map((i) => repos[i]) : def;
+            /**
+             * A checkbox, not "type 1-12,15".
+             *
+             * Counting line numbers by eye across fifty repos and retyping the ranges on every slip
+             * is the opposite of foolproof. On a real terminal the list is navigable and toggleable,
+             * pre-selected to the repos active in the last year; piped and scripted runs keep the
+             * text form so automation never changes.
+             */
+            const picked2 = await checkboxSelect(`Which repositories should strata index?`, repos.map((r) => ({
+                label: r.name,
+                hint: `${ageLabel(r.updatedAt)}${r.defaultBranch ? `  (${r.defaultBranch})` : ""}`,
+                selected: monthsAgo(r.updatedAt) <= 12,
+            })));
+            if (picked2) {
+                chosen = picked2.map((i) => repos[i]);
+            }
+            else {
+                say();
+                say(`${repos.length} repositories, most recently active first:`);
+                say();
+                repos.forEach((r, i) => {
+                    say(`  ${String(i + 1).padStart(3)}. ${r.name.padEnd(28)} ${ageLabel(r.updatedAt).padStart(9)}` +
+                        `${r.defaultBranch ? `   (${r.defaultBranch})` : ""}`);
+                });
+                say();
+                const def = repos.filter((r) => monthsAgo(r.updatedAt) <= 12);
+                const answer = await ask(`Which to index? e.g. 1-12,15  ·  "all"  ·  blank = the ${def.length} active in the last 12 months\n> `, "");
+                chosen = answer.trim() ? parseSelection(answer, repos.length).map((i) => repos[i]) : def;
+            }
         }
         if (!chosen.length)
             throw new Error("nothing selected");
