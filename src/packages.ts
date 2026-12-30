@@ -68,7 +68,7 @@ export interface LibProjection<T> {
 export function projectLibFacts<T extends { repo: string; ref: string; file: string; app?: string }>(
   facts: T[],
   libs: EstateLib[],
-  consumers: Map<string, Array<{ repo: string; ref: string }>>,
+  consumers: Map<string, Array<{ repo: string; ref: string; apps?: string[] }>>,
   mark: (fact: T, pkg: string, host: string) => T,
 ): { kept: T[]; added: T[]; unconsumed: number } {
   const kept: T[] = [];
@@ -92,7 +92,19 @@ export function projectLibFacts<T extends { repo: string; ref: string; file: str
        */
       const want = libRefs.has(c.ref) ? c.ref : primary;
       if (f.ref !== want) continue;
-      added.push(mark({ ...f, repo: c.repo, ref: c.ref, app: "" }, lib.pkg, f.repo));
+      /**
+       * Land on the APPS that import the package, not the repo.
+       *
+       * In a monorepo the repo is not a service — fulfillment deploys as fulfillment/<app> —
+       * so a fact homed to `app: ""` carries a service id nothing else has, and the edge it
+       * makes dangles: real, indexed, and invisible in every per-service view. When the
+       * consumer's import sites say which apps use the package, each of those apps gets the
+       * call (each one's process really makes it); a consumer with no app-level import site
+       * stays at repo grain, which is exact for single-app repos.
+       */
+      for (const app of c.apps?.length ? c.apps : [""]) {
+        added.push(mark({ ...f, repo: c.repo, ref: c.ref, app }, lib.pkg, f.repo));
+      }
     }
   }
   return { kept, added, unconsumed };

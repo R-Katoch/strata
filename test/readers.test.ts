@@ -420,3 +420,25 @@ Route::post('/checkout', [CheckoutController::class, 'store']);`);
   assert.deepEqual(lara.endpoints.map((e) => `${e.method} ${e.path}`).sort(),
     ["GET /v2/cart/{param}", "POST /checkout"]);
 });
+
+test("a library call re-homes to the APPS that import it, not the bare repo", async () => {
+  // In a monorepo the repo is not a service — fulfillment deploys as fulfillment/<app>. A fact
+  // homed to app:"" carries a service id nothing else has, so its edge dangles: real, indexed,
+  // and missing from every per-service view (how fulfillment → alerts/watchtower went unseen).
+  const { projectLibFacts } = await import("../src/packages.js");
+  const calls = [
+    { repo: "alerts", ref: "master", file: "libs/alert-client/src/http.ts", method: "GET", path: "/alerts" },
+  ];
+  const libs = [{ pkg: "@pidge/alert-client", repo: "alerts", ref: "master", dir: "libs/alert-client/" }];
+  const consumers = new Map([["@pidge/alert-client", [
+    { repo: "fulfillment", ref: "master", apps: ["rider-task-alerts", "rider-last-task-alert"] },
+    { repo: "cash-management", ref: "master", apps: [] },   // single-app repo: no app grain known
+  ]]]);
+  const r = projectLibFacts(calls as never[], libs, consumers, (f: never) => f);
+  const homes = (r.added as Array<{ repo: string; app?: string }>).map((f) => `${f.repo}/${f.app ?? ""}`).sort();
+  assert.deepEqual(homes, [
+    "cash-management/",                       // repo grain survives where no app imports it
+    "fulfillment/rider-last-task-alert",      // one copy per importing app — each process calls
+    "fulfillment/rider-task-alerts",
+  ]);
+});

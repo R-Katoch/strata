@@ -125,6 +125,8 @@ async function buildUnlocked(cfg, opts = {}) {
     const appsIndex = {};
     /** Estate-internal client libraries, and who depends on them — see packages.ts. */
     const estateLibs = [];
+    /** repo|ref|package → the apps whose files import that package (for lib-call re-homing). */
+    const pkgImportApps = new Map();
     const libDeps = new Map();
     const rootManifests = new Map();
     let endpoints = [];
@@ -345,6 +347,17 @@ async function buildUnlocked(cfg, opts = {}) {
                         prefixes.push({ repo: repo.name, ref, dir: dirOfApp(path), prefix: facts.prefix });
                     }
                     const app = appOf(appDirs.get(ref) ?? [], path);
+                    if (app) {
+                        // Which packages this APP imports — the per-app grain the lib projection needs.
+                        for (const e0 of facts.sym.edges) {
+                            if (e0.kind !== "imports" || !e0.raw || e0.raw.startsWith(".") || e0.raw.startsWith("/"))
+                                continue;
+                            const parts = e0.raw.split("/");
+                            const pkgName = e0.raw.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+                            const k = `${repo.name}|${ref}|${pkgName}`;
+                            (pkgImportApps.get(k) ?? pkgImportApps.set(k, new Set()).get(k)).add(app);
+                        }
+                    }
                     for (const e0 of facts.api.endpoints) {
                         endpoints.push({ ...e0, ref, ...(app ? { app } : {}) });
                     }
@@ -586,7 +599,8 @@ async function buildUnlocked(cfg, opts = {}) {
         for (const [key, text] of rootManifests) {
             const [repoName = "", ref = ""] = key.split("|");
             for (const pkg of consumedLibs(text, known)) {
-                (libDeps.get(pkg) ?? libDeps.set(pkg, []).get(pkg)).push({ repo: repoName, ref });
+                const apps = [...(pkgImportApps.get(`${repoName}|${ref}|${pkg}`) ?? [])].sort();
+                (libDeps.get(pkg) ?? libDeps.set(pkg, []).get(pkg)).push({ repo: repoName, ref, apps });
             }
         }
         const r = projectLibFacts(outbound, estateLibs, libDeps, (f, pkg, host) => ({ ...f, fromPackage: `${pkg} (source: ${host})` }));
