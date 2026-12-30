@@ -76,10 +76,21 @@ function buildMap(ix, g, slot, aliases = {}) {
         const k = svcOf(e.repo, e.ref, e.file);
         routes.set(k, (routes.get(k) ?? 0) + 1);
     }
-    // A repo-with-apps whose shared code contributed nothing is scaffolding, not a service.
+    const svcOfLinkEnd = (end) => end.app ? `${end.repo}/${end.app}` : end.repo;
+    const linkEnds = new Set();
+    for (const l of g?.links ?? []) {
+        linkEnds.add(svcOfLinkEnd(l.from));
+        linkEnds.add(svcOfLinkEnd(l.to));
+    }
+    /**
+     * A repo-with-apps whose shared code contributed nothing is scaffolding, not a service —
+     * UNLESS a call edge lands on the bare repo. Shared code (libs/, re-homed package calls at
+     * repo grain) owns real edges while owning no routes; filtering its row out silently
+     * removed every one of them from the map, which is how fulfillment → alerts went unseen.
+     */
     const repos = [...names].sort().filter((n) => {
         const hasApps = ix.apps?.[n] && Object.keys(ix.apps[n]).length;
-        return !hasApps || (facts.get(n) ?? 0) + (routes.get(n) ?? 0) > 0;
+        return !hasApps || (facts.get(n) ?? 0) + (routes.get(n) ?? 0) > 0 || linkEnds.has(n);
     });
     const svIndex = new Map(repos.map((r, i) => [r, i]));
     const sv = repos.map((n) => ({
@@ -91,7 +102,7 @@ function buildMap(ix, g, slot, aliases = {}) {
     }));
     // service -> service, counted by distinct route rather than by call site: two services are
     // joined by what they ask of each other, not by how often.
-    const svcOfLink = (end) => end.app ? `${end.repo}/${end.app}` : end.repo;
+    const svcOfLink = svcOfLinkEnd;
     const pairRoutes = new Map();
     for (const l of g?.links ?? []) {
         const from = svcOfLink(l.from), to = svcOfLink(l.to);
@@ -101,11 +112,16 @@ function buildMap(ix, g, slot, aliases = {}) {
         (pairRoutes.get(k) ?? pairRoutes.set(k, new Set()).get(k)).add(`${l.to.method} ${l.to.path}`);
     }
     const ca = [];
+    // An edge that cannot land on a drawn service is DISCLOSED, never dropped: a silent drop
+    // reads as "nobody calls this", which is worse than wrong — it is wrong with confidence.
+    const caOrphans = [];
     for (const [k, set] of pairRoutes) {
         const [from = "", to = ""] = k.split("|");
         const a = svIndex.get(from), b = svIndex.get(to);
-        if (a === undefined || b === undefined)
+        if (a === undefined || b === undefined) {
+            caOrphans.push(`${from} \u2192 ${to} (${set.size} route(s))`);
             continue;
+        }
         ca.push([a, b, set.size]);
     }
     // Tables, and which services touch them. A table only one service touches is that
@@ -235,7 +251,7 @@ function buildMap(ix, g, slot, aliases = {}) {
             ])].sort((a, b) => a - b),
         u: unmatched,
     }));
-    return { sv, ca, tb, tc, tp, ev };
+    return { sv, ca, tb, tc, tp, ev, ...(caOrphans.length ? { co: caOrphans.sort() } : {}) };
 }
 /** The endpoint node id, which graph-view keys by repo as well as method and path. */
 const nodeIdOf = (repo, method, path) => `endpoint:${repo}:${method} ${path}`;

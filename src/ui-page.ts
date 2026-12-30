@@ -1678,6 +1678,14 @@ function boot(P) {
 
       const facts = el("p", "ev", svc.f.toLocaleString() + " data fact(s) · " + svc.e + " route(s)");
       detail.appendChild(facts);
+      if (MAP.co && MAP.co.length) {
+        const mine = MAP.co.filter(function (t) { return t.indexOf(svc.n.replace(" (shared)", "")) !== -1; });
+        if (mine.length) {
+          detail.appendChild(el("p", "ev",
+            mine.length + " call edge(s) could not be drawn (endpoint is not a service on this map): " +
+            mine.slice(0, 3).join("; ")));
+        }
+      }
 
       if (calls.length) {
         const g2 = group("calls", calls.length);

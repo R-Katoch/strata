@@ -88,6 +88,8 @@ interface Packed {
     sv: Array<{ n: string; f: number; e: number; node: number }>;
     /** service -> service, over HTTP: [fromIndex, toIndex, routeCount]. */
     ca: number[][];
+    /** Call edges whose endpoint is not a drawn service — disclosed, never dropped. */
+    co?: string[];
     /**
      * Tables, with the columns the index knows.
      *
@@ -164,10 +166,22 @@ function buildMap(
     const k = svcOf(e.repo, e.ref, e.file);
     routes.set(k, (routes.get(k) ?? 0) + 1);
   }
-  // A repo-with-apps whose shared code contributed nothing is scaffolding, not a service.
+  const svcOfLinkEnd = (end: { repo: string; app?: string }): string =>
+    end.app ? `${end.repo}/${end.app}` : end.repo;
+  const linkEnds = new Set<string>();
+  for (const l of g?.links ?? []) {
+    linkEnds.add(svcOfLinkEnd(l.from));
+    linkEnds.add(svcOfLinkEnd(l.to));
+  }
+  /**
+   * A repo-with-apps whose shared code contributed nothing is scaffolding, not a service —
+   * UNLESS a call edge lands on the bare repo. Shared code (libs/, re-homed package calls at
+   * repo grain) owns real edges while owning no routes; filtering its row out silently
+   * removed every one of them from the map, which is how fulfillment → alerts went unseen.
+   */
   const repos = [...names].sort().filter((n) => {
     const hasApps = ix.apps?.[n] && Object.keys(ix.apps[n]!).length;
-    return !hasApps || (facts.get(n) ?? 0) + (routes.get(n) ?? 0) > 0;
+    return !hasApps || (facts.get(n) ?? 0) + (routes.get(n) ?? 0) > 0 || linkEnds.has(n);
   });
   const svIndex = new Map(repos.map((r, i) => [r, i]));
 
@@ -181,8 +195,7 @@ function buildMap(
 
   // service -> service, counted by distinct route rather than by call site: two services are
   // joined by what they ask of each other, not by how often.
-  const svcOfLink = (end: { repo: string; app?: string }): string =>
-    end.app ? `${end.repo}/${end.app}` : end.repo;
+  const svcOfLink = svcOfLinkEnd;
   const pairRoutes = new Map<string, Set<string>>();
   for (const l of g?.links ?? []) {
     const from = svcOfLink(l.from), to = svcOfLink(l.to);
@@ -191,10 +204,16 @@ function buildMap(
     (pairRoutes.get(k) ?? pairRoutes.set(k, new Set()).get(k)!).add(`${l.to.method} ${l.to.path}`);
   }
   const ca: number[][] = [];
+  // An edge that cannot land on a drawn service is DISCLOSED, never dropped: a silent drop
+  // reads as "nobody calls this", which is worse than wrong — it is wrong with confidence.
+  const caOrphans: string[] = [];
   for (const [k, set] of pairRoutes) {
     const [from = "", to = ""] = k.split("|");
     const a = svIndex.get(from), b = svIndex.get(to);
-    if (a === undefined || b === undefined) continue;
+    if (a === undefined || b === undefined) {
+      caOrphans.push(`${from} \u2192 ${to} (${set.size} route(s))`);
+      continue;
+    }
     ca.push([a, b, set.size]);
   }
 
@@ -316,7 +335,7 @@ function buildMap(
     u: unmatched,
   }));
 
-  return { sv, ca, tb, tc, tp, ev };
+  return { sv, ca, tb, tc, tp, ev, ...(caOrphans.length ? { co: caOrphans.sort() } : {}) };
 }
 
 /** The endpoint node id, which graph-view keys by repo as well as method and path. */
