@@ -55,3 +55,33 @@ test("a connection variable is recognised by every suffix it is trimmed by", () 
   assert.ok(names.includes("pg"), names.join(", "));
   assert.ok(names.includes("redis"), names.join(", "));
 });
+
+test("a pool size or timeout is a setting about a connection, never a datastore", async () => {
+  // DB_MAX_CONNECTION=10 ends in CONNECTION and names a DB, so it used to classify as a
+  // datastore — and init then asked the reader for a "connection string" whose value is ten.
+  const { mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
+  const { execFileSync } = await import("node:child_process");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = join(mkdtempSync(join(tmpdir(), "strata-disc-")), "svc");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "db.ts"), [
+    `const url = process.env.READ_DB_URL;`,
+    `const uri = process.env.MONGO_DB_URI;`,
+    `const max = process.env.DB_MAX_CONNECTION;`,
+    `const min = process.env.DB_WALLET_MIN_CONNECTION;`,
+    `const t = process.env.DB_POOL_TIMEOUT;`,
+  ].join("\n"));
+  for (const args of [["init", "-q"], ["add", "."],
+    ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"]]) {
+    execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+  }
+  const { discoverEnv } = await import("../src/discover.ts");
+  const vars = await discoverEnv([{ repo: "svc", dir, refs: ["master"] }]);
+  const kind = (n: string): string | undefined => vars.find((v) => v.name === n)?.kind;
+  assert.equal(kind("READ_DB_URL"), "datastore");
+  assert.equal(kind("MONGO_DB_URI"), "datastore");
+  assert.equal(kind("DB_MAX_CONNECTION"), "other");
+  assert.equal(kind("DB_WALLET_MIN_CONNECTION"), "other");
+  assert.equal(kind("DB_POOL_TIMEOUT"), "other");
+});

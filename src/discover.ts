@@ -112,8 +112,18 @@ const CONNECTION = new RegExp(`(_|^)(${CONNECTION_SUFFIXES.join("|")})$`);
  */
 const HOST_ONLY = /(_|^)(HOST|HOSTS|HOSTNAME)$/;
 
+/**
+ * A setting ABOUT a connection is not a connection.
+ *
+ * `DB_MAX_CONNECTION=10` ends in CONNECTION and names a DB, so it classified as a datastore —
+ * and the generated config then asked the reader to fill a "connection string" whose value is
+ * the number ten. Pool sizes, limits and timeouts carry one of these words; a real DSN never
+ * does (`READ_DB_URL`, `MONGO_DB_URI` stay untouched).
+ */
+const TUNING = /(_|^)(MAX|MIN|POOL|COUNT|LIMIT|SIZE|TIMEOUT|TTL|IDLE|RETRY|RETRIES)(_|$)/;
+
 function classify(name: string): { kind: DiscoveredVar["kind"]; engine?: string } {
-  if (HOST_ONLY.test(name)) {
+  if (HOST_ONLY.test(name) || TUNING.test(name)) {
     for (const [re, engine] of ENGINES) if (re.test(name)) return { kind: "other", engine };
     return { kind: "other" };
   }

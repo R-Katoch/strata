@@ -592,7 +592,28 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
     const forgeVars: DiscoveredVar[] = required.map((name) => ({
       name, kind: "other" as const, sites: [`${st!.forge} API access`], count: 1,
     }));
-    writeFileSync(envPath, renderEnv([...forgeVars, ...vars], existing, required));
+    /**
+     * `.env` carries only what a person has to FILL — the forge token and the datastores.
+     *
+     * Discovery finds every variable the code reads, and all of them used to be written here
+     * "so the list is the whole truth". On a thirty-repo estate that is 900+ empty lines
+     * burying the twenty that matter, which makes the file unfillable — the opposite of what
+     * an env file is for. The whole truth still exists, one directory over, where a person
+     * goes to LOOK something up rather than to fill it in.
+     */
+    const needed = [...forgeVars, ...vars.filter((v) => v.kind === "datastore")];
+    writeFileSync(envPath, renderEnv(needed, existing, required));
+
+    const rest = vars.filter((v) => v.kind !== "datastore");
+    const invPath = join(dirname(cfgPath), ".strata", "env-inventory.txt");
+    mkdirSync(dirname(invPath), { recursive: true });
+    writeFileSync(invPath, [
+      `# Every environment variable the code reads — the full inventory behind .env.`,
+      `# None of these are needed to index; they are recorded so the list is the whole truth.`,
+      ``,
+      ...rest.map((v) => `${v.name.padEnd(44)} ${v.sites[0] ?? ""}${v.count > 1 ? `  (+${v.count - 1} more)` : ""}`),
+      ``,
+    ].join("\n"));
 
     st.repos = picked;
     st.pendingCredentials = vars.filter((v) => v.kind === "datastore" && !env[v.name]).map((v) => v.name);
@@ -600,8 +621,9 @@ export async function runInit(opts: InitOptions): Promise<InitState> {
     saveState(cfgPath, st);
 
     say();
-    say(`Wrote ${envPath} — ${vars.length} variables found in your code, ` +
-        `${vars.filter((v) => v.kind === "datastore").length} of them datastore connections.`);
+    say(`Wrote ${envPath} — ${needed.length} variable(s) to fill, ` +
+        `${st.datastores.length} of them datastore connections.`);
+    say(`(${rest.length} other variables your code reads are listed in ${invPath} — none are needed)`);
   }
 
   // ------------------------------------------------------------ phase: credentials
