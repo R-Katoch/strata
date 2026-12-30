@@ -81,6 +81,33 @@ the server as well as in this code, bounded by a statement timeout, a row cap an
 per-datastore ceiling, and both refuse a production datastore without `--allow-prod`.
 
 
+## Install
+
+```bash
+npm i -g $(npm pack git+https://github.com/R-Katoch/strata.git | tail -1)
+```
+
+One command, no build step — dist ships in the repo. (A plain `npm i -g <git-url>` trips a
+long-standing npm bug where a GLOBAL git install leaves a symlink into npm's temp clone; the
+pack-then-install form sidesteps it on every npm version.)
+
+## Share a built index
+
+The `.strata/` outputs are the product; whoever holds them can ask everything without the
+repos or any credential:
+
+```bash
+# on the machine that built it
+tar czf estate.tgz .strata/index.json .strata/symbols.json
+
+# on theirs: unpack beside a five-line stub config
+printf 'organisation: X\nrefs: [master]\nrepos: []\ndatastores: []\n' > graph.yml
+strata blast <table> --config graph.yml          # every CLI question works
+strata mcp --config graph.yml                    # and so does the MCP server
+```
+
+MCP registration in Claude Code: `{"command": "strata", "args": ["mcp", "--config", "/path/graph.yml"]}`.
+
 ## Start
 
 ```bash
