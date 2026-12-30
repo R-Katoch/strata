@@ -27,7 +27,10 @@ function runInit(cwd: string, answers: string[]): Promise<{ out: string; code: n
 
 function makeRepo(dir: string): void {
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "a.ts"), "export const x = 1;\n");
+  writeFileSync(join(dir, "a.ts"),
+    "export const x = process.env.ORDERS_DB_URL;\n" +
+    "export const y = process.env.DB_MAX_CONNECTION;\n" +
+    "export const z = process.env.SLACK_URL;\n");
   const git = (...args: string[]): void => {
     execFileSync("git", args, { cwd: dir, stdio: "ignore" });
   };
@@ -61,6 +64,15 @@ test("piped answers are consumed, and the whole local flow lands a graph.yml in 
   assert.match(yml, /name: repo-a/);
   assert.match(yml, /name: repo-b/);
   assert.match(yml, /organisation: Acme/);
+
+  // .env holds only what a person FILLS; everything else goes to the inventory sidecar.
+  const envText = readFileSync(join(runDir, ".env"), "utf8");
+  assert.match(envText, /ORDERS_DB_URL=/);
+  assert.doesNotMatch(envText, /DB_MAX_CONNECTION/, "a pool size was offered as a datastore");
+  assert.doesNotMatch(envText, /SLACK_URL/, ".env is overloaded with variables nobody needs to fill");
+  const inv = readFileSync(join(runDir, ".strata", "env-inventory.txt"), "utf8");
+  assert.match(inv, /DB_MAX_CONNECTION/);
+  assert.match(inv, /SLACK_URL/);
 });
 
 test("a rerun resumes OUT LOUD, and 'restart' really starts over", async () => {
