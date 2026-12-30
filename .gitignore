@@ -7,3 +7,8 @@ scratch/
 .mcp.json
 .env
 *.tgz
+
+# The ORG'S config stays with the org — the tool ships without it.
+graph.yml
+strata-notes.yml
+.strata/
