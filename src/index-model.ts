@@ -81,6 +81,8 @@ export interface Gap {
    */
   tables?: string[];
   column?: string;
+  /** The undeclared qualifier (`o` in `o.status`) — it may itself be a real table's name. */
+  qualifier?: string;
   evidence: Evidence;
 }
 

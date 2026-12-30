@@ -27,7 +27,7 @@ import { join } from "node:path";
  * Format version — bump on cache SHAPE changes (new payload fields). Behaviour changes in the
  * extractors are caught mechanically by the fingerprint below, so nobody has to remember.
  */
-export const EXTRACT_VERSION = 2;
+export const EXTRACT_VERSION = 3;
 
 /**
  * The extractors, fingerprinted.

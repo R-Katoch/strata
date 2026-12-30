@@ -852,6 +852,20 @@ export function resolveEdges(
         if (imported) {
           const fromImport = hits.filter((id) => imported.has(stem(nodeOf.get(id)?.path ?? "")));
           if (fromImport.length) hits = fromImport;
+          else {
+            /**
+             * A barrel: the import names a DIRECTORY (`./services` → src/services) and the
+             * definition lives one level inside it, re-exported by the directory's index.
+             * The import still says where the call goes; it goes through one hop the direct
+             * path match cannot see. Deeper re-export chains stay ambiguous — honestly.
+             */
+            const viaBarrel = hits.filter((id) => {
+              const sp = stem(nodeOf.get(id)?.path ?? "");
+              const dir = sp.slice(0, sp.lastIndexOf("/"));
+              return dir.length > 0 && imported.has(dir);
+            });
+            if (viaBarrel.length) hits = viaBarrel;
+          }
         }
       }
     }
@@ -884,7 +898,27 @@ export function resolveEdges(
         crossRepo++;
         return { ...e, to: pick.id };
       }
-      if (sites.length > 1) { ambiguous++; return e; }
+      if (sites.length > 1) {
+        /**
+         * No import specifier, several repos defining the name: the caller can only reach
+         * its OWN repo's definition. Imports do not cross repositories except through a
+         * package, and a package import carries a specifier the narrowing above already
+         * used — so with no specifier, the same-repo definition is the one the language
+         * would bind, not a preference. Several sites within the caller's own repo is still
+         * ambiguous, and stays reported as such.
+         */
+        if (!e.via) {
+          const sameRepo = all.filter((x) => x.site.startsWith(`${e.repo}/`));
+          const sameSites = [...new Set(sameRepo.map((x) => x.site))];
+          if (sameSites.length === 1 && sameRepo.length) {
+            const pick = sameRepo.find((x) => x.ref === e.ref) ?? sameRepo[0]!;
+            resolved++;
+            return { ...e, to: pick.id };
+          }
+        }
+        ambiguous++;
+        return e;
+      }
     }
 
     // A name this file imported from outside the estate is a call into that package. The

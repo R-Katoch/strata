@@ -44,7 +44,9 @@ export interface Extraction {
    * name, a raw query assembled at runtime. Reported, never dropped — "incomplete here" is a
    * finding, and its absence is what makes an empty result look like proof.
    */
-  unsure: Array<{ line: number; why: string; evidence: string; tables?: string[]; column?: string }>;
+  unsure: Array<{ line: number; why: string; evidence: string; tables?: string[]; column?: string;
+    /** The undeclared qualifier (`o` in `o.status`) — downstream it may match a real table. */
+    qualifier?: string }>;
 }
 
 const IDENT = "[A-Za-z_][A-Za-z0-9_]*";
@@ -352,6 +354,12 @@ export function cteProjections(
    * pooling them across a file blends unrelated subqueries that merely share a letter.
    */
   derivedOut: Set<string> = new Set(),
+  /**
+   * Filled with, per CTE, the TABLES its body names. When a column read off the CTE cannot be
+   * traced to a projected item (an expression, a star nothing resolves), the body's tables are
+   * still its only possible homes — the schema can often pick the one that declares it.
+   */
+  tablesOut: Map<string, string[]> = new Map(),
 ): Map<string, Map<string, { table: string; column: string }>> {
   const out = new Map<string, Map<string, { table: string; column: string }>>();
 
@@ -413,6 +421,7 @@ export function cteProjections(
     // none, and that is exactly the chain worth following — `t3 AS (SELECT t2.* FROM t2)`
     // was being dropped before its star was ever looked at.
     const tables = tablesIn(body, extraCtes);
+    if (tables.length) tablesOut.set(name, tables.map((t) => t.table));
     const bodyCtes = cteAliases(body, extraCtes);
 
     const cols = new Map<string, { table: string; column: string }>();
@@ -649,6 +658,8 @@ function scanClause(
   cteAlias?: Map<string, string>,
   /** Per CTE, where a bare `*` in it came from — see `cteProjections`. */
   cteStars?: Map<string, string[]>,
+  /** Per CTE, the tables its body names — candidates for a column the projection cannot trace. */
+  cteTables?: Map<string, string[]>,
 ): void {
   // Newlines before an offset, counted once per call rather than per match.
   const lineAt = (offsetInClause: number): number => {
@@ -711,12 +722,18 @@ function scanClause(
         });
         continue;
       }
+      const cteT = (name ? cteTables?.get(name) : undefined) ?? cteTables?.get(q);
       unsure.push({
         line: hitLine,
         why: ctes?.has(q)
           ? `\`${q}\` names a subquery (CTE or derived table), so \`${col}\` belongs to whatever it selected`
           : `qualifier \`${q}\` is not declared in this statement`,
         evidence: clause.trim().slice(0, 120),
+        // Carried so the resolver can test the qualifier against the schema: an undeclared
+        // `orders.status` is usually the table itself, written out instead of aliased — and a
+        // CTE column's candidates are the tables the CTE's own body names.
+        column: col, qualifier: q,
+        ...(cteT?.length ? { tables: cteT } : {}),
       });
       continue;
     }
@@ -877,6 +894,61 @@ export const MAX_SOURCE_BYTES = 1_000_000;
  * characters shifts everything after it, and every column in a sixty-line query ends up
  * reported at the line the template opened on.
  */
+/**
+ * Same-file string constants, for filling template holes.
+ *
+ * `FROM ${BILLING.details}` is not "a table chosen at runtime" when three lines up the file
+ * says `const BILLING = { details: "billing_details" }` — the table is chosen at WRITE time
+ * and merely spelled through a constant. Only same-file, only plain string literals: an
+ * import, a computed key or a ternary stays a hole, honestly.
+ */
+export function fileStringConsts(src: string): Map<string, string> {
+  const out = new Map<string, string>();
+  // const NAME = "literal"
+  for (const m of src.matchAll(/\b(?:const|let|var|static(?:\s+readonly)?)\s+([A-Za-z_$][\w$]*)\s*(?::[^=\n]+)?=\s*["'`]([^"'`\n${}]+)["'`]/g)) {
+    out.set(m[1]!, m[2]!);
+  }
+  // const OBJ = { key: "literal", ... }  →  OBJ.key
+  for (const m of src.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=\n]+)?=\s*(?:Object\.freeze\s*\(\s*)?\{/g)) {
+    const open = src.indexOf("{", m.index);
+    let depth = 0, end = -1;
+    for (let i = open; i < src.length && i < open + 4000; i++) {
+      if (src[i] === "{") depth++;
+      else if (src[i] === "}") { depth--; if (depth === 0) { end = i; break; } }
+    }
+    if (end < 0) continue;
+    const body = src.slice(open + 1, end);
+    // Depth-0 properties only, so a nested object's keys do not land on the parent.
+    let d = 0, masked = "";
+    for (const ch of body) {
+      if (ch === "{" || ch === "[" || ch === "(") { d++; masked += ch; continue; }
+      if (ch === "}" || ch === "]" || ch === ")") { d--; masked += ch; continue; }
+      masked += d > 0 && ch !== "\n" ? " " : ch;
+    }
+    for (const prop of masked.matchAll(/(?:^|[,{\n])\s*["']?([A-Za-z_$][\w$]*)["']?\s*:\s*["'`]([^"'`\n${}]+)["'`]/g)) {
+      out.set(`${m[1]}.${prop[1]}`, prop[2]!);
+    }
+  }
+  return out;
+}
+
+/**
+ * Fill the holes a same-file constant answers, WITHOUT moving any line.
+ *
+ * The literal replaces the hole outright. Column offsets within that line shift, but no
+ * newline is ever added or removed (multi-line literals are refused), so every LINE number
+ * downstream still points at the real line — and the line is all the evidence cites. This
+ * also inlines constants holding SQL FRAGMENTS, which is how half the long reports in an
+ * estate are composed: `${SELECT} FROM ${BILLING.details}` becomes a readable statement.
+ */
+export function fillConstHoles(text: string, consts: Map<string, string>): string {
+  if (!consts.size) return text;
+  return text.replace(/\$\{\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*\}/g, (hole, name: string) => {
+    const lit = consts.get(name);
+    return lit && !lit.includes("\n") ? lit : hole;
+  });
+}
+
 function cleanSql(text: string): string {
   // Filled with `?`, not spaces. A space would let `FROM ${TT.flatTrips} ft` read as
   // `FROM            ft`, capturing the ALIAS as the table name — a table called `ft` that
@@ -1037,6 +1109,8 @@ export function extractSql(src: string, path: string): Extraction {
   // and every real `FROM label` in it was then dropped with no gap recorded. Reading the
   // cleaned text means a string literal cannot name a CTE, because it is no longer there.
   const whole = path.toLowerCase().endsWith(".sql");
+  // A whole .sql file has no JavaScript constants to read holes from.
+  const consts = whole ? new Map<string, string>() : fileStringConsts(src);
   /**
    * A dollar-quoted body is CODE, recursed into — not data, blanked away.
    *
@@ -1058,7 +1132,7 @@ export function extractSql(src: string, path: string): Extraction {
   };
   const frags = (whole ? sqlStatements(src) : sqlFragments(src))
     .flatMap((frag) => [frag, ...dollarBodies(frag.text, frag.line)])
-    .map((frag) => ({ ...frag, sql: cleanSql(frag.text) }));
+    .map((frag) => ({ ...frag, sql: cleanSql(fillConstHoles(frag.text, consts)) }));
 
   // Every CTE named anywhere in this file, so a `FROM <cte>` in another fragment is not
   // mistaken for a table.
@@ -1123,11 +1197,14 @@ export function extractSql(src: string, path: string): Extraction {
   const fragScope = frags.map(() => ({
     cols: new Map<string, Map<string, { table: string; column: string }>>(),
     stars: new Map<string, string[]>(),
+    tables: new Map<string, string[]>(),
   }));
+  const cteTables = new Map<string, string[]>();
   frags.forEach((frag, i) => {
     const stars = new Map<string, string[]>();
     const derived = new Set<string>();
-    for (const [name, cols] of cteProjections(frag.sql, fileCtes, stars, derived)) {
+    const bodyTables = new Map<string, string[]>();
+    for (const [name, cols] of cteProjections(frag.sql, fileCtes, stars, derived, bodyTables)) {
       if (derived.has(name)) { fragScope[i]!.cols.set(name, cols); continue; }
       const prior = cteCols.get(name);
       if (!prior) { cteCols.set(name, cols); continue; }
@@ -1137,6 +1214,13 @@ export function extractSql(src: string, path: string): Extraction {
         if (had && (had.table !== v.table || had.column !== v.column)) prior.delete(k);
         else prior.set(k, v);
       }
+    }
+    for (const [name, tbls] of bodyTables) {
+      if (derived.has(name)) { fragScope[i]!.tables.set(name, tbls); continue; }
+      // Two bodies for one name: the UNION of their tables can only widen the candidate set,
+      // which can only make the schema test more conservative — never wrongly confident.
+      const prior = cteTables.get(name) ?? [];
+      cteTables.set(name, [...new Set([...prior, ...tbls])]);
     }
     for (const [name, from] of stars) {
       if (derived.has(name)) { fragScope[i]!.stars.set(name, from); continue; }
@@ -1184,7 +1268,8 @@ export function extractSql(src: string, path: string): Extraction {
       // projection map, and offering the whole statement's tables would be the old bug.
       for (const c of clauses(level.text)) {
         scanClause(c.text, c.kind, here, frag.line, hits, unsure, fileCtes,
-          c.at + level.at, sql, fileAliases, hereCols, aliasToCte, hereStars);
+          c.at + level.at, sql, fileAliases, hereCols, aliasToCte, hereStars,
+          new Map([...cteTables, ...scoped.tables]));
       }
     }
     if (hits.length - before > MAX_HITS_PER_STATEMENT) {
@@ -1281,6 +1366,78 @@ export function extractDefinitions(src: string, path: string): Hit[] {
   // Sequelize / TypeORM: tableName: 'x' — maps a model file to a table even with no SQL in it.
   for (const m of src.matchAll(/tableName\s*:\s*["'`]([A-Za-z0-9_]+)["'`]/g)) {
     hits.push({ table: (m[1] ?? "").toLowerCase(), column: "", kind: "DEFINES", line: line(m.index ?? 0), evidence: `tableName: '${m[1]}' (${path})` });
+  }
+
+  /**
+   * Knex migrations declare the schema one method call at a time.
+   *
+   * `createTable('riders', (t) => { t.string('phone'); ... })` is a complete column list for
+   * a table, written in JavaScript — and in a repo whose migrations are knex, it is the ONLY
+   * place the schema exists in code. These columns were invisible, which left thousands of
+   * bare-column gaps unresolvable offline that the migrations answer outright.
+   */
+  const COLUMN_METHODS = "string|text|integer|bigInteger|biginteger|tinyint|smallint|mediumint" +
+    "|bigint|float|double|decimal|boolean|date|datetime|dateTime|time|timestamp|binary|enum|enu" +
+    "|json|jsonb|uuid|increments|bigIncrements|specificType|point|geometry";
+  const KNEX_HEAD = /\.(?:createTable|createTableIfNotExists|alterTable|table)\(\s*["'`]([A-Za-z0-9_]+)["'`]\s*,/g;
+  for (const m of src.matchAll(KNEX_HEAD)) {
+    const table = (m[1] ?? "").toLowerCase();
+    if (!known(table)) continue;
+    // The callback body: from the head to its balancing close-paren.
+    const open = m.index + m[0].length - 1;
+    let depth = 1, end = src.length;
+    for (let i = (src.indexOf("(", open + 1) >= 0 ? m.index + m[0].length : open); i < src.length; i++) {
+      if (src[i] === "(") depth++;
+      else if (src[i] === ")") { depth--; if (depth === 0) { end = i; break; } }
+    }
+    const body = src.slice(m.index, end);
+    const colRe = new RegExp(`\\.(?:${COLUMN_METHODS})\\(\\s*["'\`]([A-Za-z0-9_]+)["'\`]`, "g");
+    for (const c of body.matchAll(colRe)) {
+      const col = (c[1] ?? "").toLowerCase();
+      if (!col) continue;
+      hits.push({ table, column: col, kind: "DEFINES", line: line((m.index ?? 0) + (c.index ?? 0)),
+        evidence: c[0].slice(1, 120) + ` on ${table} (knex migration)` });
+    }
+  }
+
+  /**
+   * A mongoose schema is the collection's column list.
+   *
+   * Mongo's own catalog is SAMPLED — the fields of documents that happened to be read — so a
+   * field every document carries can still be missing from it. The Schema literal is the
+   * declaration. The collection name comes from the same file's `model('X', schema)` call
+   * (mongoose lowercases and pluralises the model name) or an explicit `collection:` option.
+   */
+  const modelCalls = [...src.matchAll(/\bmodel\s*(?:<[^>]*>)?\(\s*["'`]([A-Za-z0-9_]+)["'`]/g)];
+  const explicit = /collection\s*:\s*["'`]([A-Za-z0-9_]+)["'`]/.exec(src)?.[1];
+  if (modelCalls.length === 1 || explicit) {
+    const name = explicit ?? (modelCalls[0]?.[1] ?? "");
+    const collection = explicit ?? (name.toLowerCase().endsWith("s") ? name.toLowerCase() : `${name.toLowerCase()}s`);
+    for (const m of src.matchAll(/new\s+(?:mongoose\.)?Schema\s*(?:<[^>]*>)?\(\s*\{/g)) {
+      const open = m.index + m[0].length - 1;
+      let depth = 1, end = src.length;
+      for (let i = open + 1; i < src.length; i++) {
+        if (src[i] === "{") depth++;
+        else if (src[i] === "}") { depth--; if (depth === 0) { end = i; break; } }
+      }
+      // Top-level keys only: nested objects are a field's OPTIONS ({ type, default }) or
+      // subdocuments, and reading their keys invents columns called `type` on every table.
+      const body = src.slice(open + 1, end);
+      let d = 0;
+      let masked = "";
+      for (const ch of body) {
+        if (ch === "{" || ch === "[" || ch === "(") { d++; masked += ch; continue; }
+        if (ch === "}" || ch === "]" || ch === ")") { d--; masked += ch; continue; }
+        masked += d > 0 && ch !== "\n" ? " " : ch;
+      }
+      for (const k of masked.matchAll(/(?:^|[,{\n])\s*["'`]?([A-Za-z_][A-Za-z0-9_]*)["'`]?\s*:/g)) {
+        const col = (k[1] ?? "");
+        if (!col || col === "type") continue;
+        hits.push({ table: collection, column: col, kind: "DEFINES",
+          line: line((m.index ?? 0) + (k.index ?? 0)),
+          evidence: `${col} declared in ${name || collection}'s mongoose schema` });
+      }
+    }
   }
   return dedupe(hits);
 }

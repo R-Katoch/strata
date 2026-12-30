@@ -587,3 +587,74 @@ test("a dollar-quoted body is code, recursed into — not data, blanked away", (
       .hits.filter((h) => h.table !== "cfg"),
     []);
 });
+
+test("a knex migration's columns are declared schema", () => {
+  const src = `exports.up = (knex) => knex.schema.createTable('payout_schemes', (t) => {
+    t.increments('id'); t.string('scheme_name'); t.decimal('surge_amount', 10, 2);
+  }).alterTable('riders', (t) => { t.boolean('is_active'); });`;
+  const got = extractDefinitions(src, "migrations/20240101_schemes.js")
+    .map((h) => `${h.table}.${h.column}`);
+  assert.deepEqual(got, ["payout_schemes.id", "payout_schemes.scheme_name",
+    "payout_schemes.surge_amount", "riders.is_active"]);
+});
+
+test("a mongoose schema's top-level keys are the collection's columns — options are not", () => {
+  const src = `const S = new mongoose.Schema({
+    order_id: { type: String, index: true },
+    delivery_date: Date,
+    meta: { nested_thing: String },
+  });
+  module.exports = mongoose.model("Order", S);`;
+  const got = extractDefinitions(src, "models/order.js").map((h) => `${h.table}.${h.column}`);
+  assert.deepEqual(got, ["orders.order_id", "orders.delivery_date", "orders.meta"],
+    "nested option keys (type/index) and subdocument fields must not become columns");
+});
+
+test("the resolver settles gaps from declared schema, the qualifier-is-a-table rule, and sole ownership", async () => {
+  const { resolveWithCatalog } = await import("../src/build.js");
+  const ev = (text: string) => ({ repo: "r", path: "a.ts", line: 1, text });
+  const ix = {
+    usages: [
+      // the declared schema: knex/mongoose/DDL facts already in the index
+      { repo: "r", ref: "m", table: "orders", column: "status", kind: "DEFINES", evidence: ev("t.string('status')") },
+      { repo: "r", ref: "m", table: "orders", column: "surge_amount", kind: "DEFINES", evidence: ev("") },
+      { repo: "r", ref: "m", table: "riders", column: "phone", kind: "DEFINES", evidence: ev("") },
+      { repo: "r", ref: "m", table: "riders", column: "status", kind: "DEFINES", evidence: ev("") },
+    ],
+    gaps: [
+      // 1. undeclared qualifier that IS a table with that column → resolved
+      { repo: "r", ref: "m", why: "qualifier `orders` is not declared in this statement",
+        column: "status", qualifier: "orders", evidence: ev("orders.status = 'x'") },
+      // 2. bare column, statement named two tables, only one declares it → resolved
+      { repo: "r", ref: "m", why: "`surge_amount` is not qualified and the statement names 2 tables",
+        column: "surge_amount", tables: ["orders", "riders"], evidence: ev("surge_amount > 0") },
+      // 3. bare column, no tables named, exactly one owner estate-wide → resolved
+      { repo: "r", ref: "m", why: "`phone` is not qualified and the statement names 0 tables",
+        column: "phone", tables: [], evidence: ev("where('phone', x)") },
+      // 4. bare column owned by two tables, none named → stays a gap, honestly
+      { repo: "r", ref: "m", why: "`status` is not qualified and the statement names 0 tables",
+        column: "status", tables: [], evidence: ev("where('status', x)") },
+    ],
+  };
+  const n = resolveWithCatalog(ix as never, null);
+  assert.equal(n, 3, "three of four gaps have exactly one schema-backed answer");
+  assert.equal(ix.gaps.length, 1);
+  assert.match(ix.gaps[0].column, /status/);
+  const added = ix.usages.filter((u) => u.kind === "FILTERS");
+  assert.deepEqual(added.map((u) => `${u.table}.${u.column}`).sort(),
+    ["orders.status", "orders.surge_amount", "riders.phone"]);
+  for (const u of added) assert.match(u.evidence.text, /attributed|qualifier is the table|only table/,
+    "every attribution says on its evidence line how it was made");
+});
+
+test("a CTE column the projection cannot trace still carries the body's tables as candidates", () => {
+  // `total` is SUM(amount) — no projection map can trace it. But the CTE's body names exactly
+  // one table, and that fact rides the gap so the schema resolver can test it.
+  const sql = `WITH recent AS (SELECT rider_id, SUM(amount) AS total FROM payouts GROUP BY rider_id)
+    SELECT recent.total FROM recent WHERE recent.total > 100;`;
+  const r = extractSql(sql, "q.sql");
+  const gap = r.unsure.find((u) => /subquery/.test(u.why));
+  assert.ok(gap, "the untraceable projected expression is a gap, not a guess");
+  assert.equal(gap.column, "total");
+  assert.deepEqual(gap.tables, ["payouts"]);
+});

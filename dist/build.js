@@ -409,6 +409,7 @@ async function buildUnlocked(cfg, opts = {}) {
                         repo: repo.name, ref, why: g.why,
                         ...(g.tables?.length ? { tables: g.tables } : {}),
                         ...(g.column ? { column: g.column } : {}),
+                        ...(g.qualifier ? { qualifier: g.qualifier } : {}),
                         evidence: { repo: repo.name, path, line: g.line, text: redact(g.evidence) },
                     });
                 }
@@ -691,18 +692,51 @@ async function buildUnlocked(cfg, opts = {}) {
  * Where the column genuinely exists in several of the named tables, the gap stays a gap. The
  * catalog removes ignorance; it does not license a guess.
  */
-function resolveWithCatalog(ix, cat) {
-    if (!cat)
-        return 0;
-    const owners = columnOwners(cat);
+export function resolveWithCatalog(ix, cat) {
+    /**
+     * Two schemas, one resolver: the catalog read from live datastores, and the schema the code
+     * itself DECLARES — migrations and model definitions, already indexed as DEFINES facts.
+     * The declared schema is what makes this work offline, and for Mongo it is often more
+     * complete than the catalog, whose field list is sampled from documents.
+     */
+    const owners = cat ? columnOwners(cat) : new Map();
+    const catColumns = new Set(owners.keys());
+    for (const u of ix.usages) {
+        if (u.kind !== "DEFINES" || !u.column)
+            continue;
+        const key = u.column.toLowerCase();
+        const set = owners.get(key) ?? new Set();
+        set.add(u.table.toLowerCase());
+        owners.set(key, set);
+    }
     if (!owners.size)
         return 0;
+    const allTables = new Set();
+    for (const set of owners.values())
+        for (const t of set)
+            allTables.add(t);
     const kept = [];
     let resolved = 0;
+    const attribute = (g, table, column, how) => {
+        ix.usages.push({
+            repo: g.repo, ref: g.ref, table, column, kind: "FILTERS",
+            evidence: { ...g.evidence, text: `${g.evidence.text}  [${how}]` },
+        });
+        resolved++;
+    };
+    const sourceOf = (column) => catColumns.has(column) ? "attributed by catalog" : "attributed by the schema the code declares";
     for (const g of ix.gaps) {
         const column = (g.column ?? /^`([a-z0-9_]+)` is not qualified/i.exec(g.why)?.[1] ?? "").toLowerCase();
         if (!column) {
             kept.push(g);
+            continue;
+        }
+        // An undeclared qualifier is usually the table itself, written out instead of aliased:
+        // `orders.status` inside a fragment that never captured the FROM. If the qualifier names
+        // a known table and that table has the column, that IS the attribution — exact, no guess.
+        const q = (g.qualifier ?? "").toLowerCase();
+        if (q && allTables.has(q) && owners.get(column)?.has(q)) {
+            attribute(g, q, column, `the qualifier is the table — ${sourceOf(column)}`);
             continue;
         }
         const owns = owners.get(column);
@@ -716,15 +750,18 @@ function resolveWithCatalog(ix, cat) {
             ? g.tables.map((t) => t.toLowerCase())
             : (g.evidence.text.toLowerCase().match(/[a-z_][a-z0-9_]{2,}/g) ?? []);
         const named = [...new Set(candidates.filter((t) => owns.has(t)))];
-        if (named.length !== 1) {
-            kept.push(g);
+        if (named.length === 1) {
+            attribute(g, named[0], column, sourceOf(column));
             continue;
         }
-        ix.usages.push({
-            repo: g.repo, ref: g.ref, table: named[0], column, kind: "FILTERS",
-            evidence: { ...g.evidence, text: `${g.evidence.text}  [attributed by catalog]` },
-        });
-        resolved++;
+        // The statement named no table at all (a query-builder fragment), but across every schema
+        // this estate has, exactly ONE table declares the column — then that is the table, and
+        // saying so is reading the schema, not guessing. Two owners anywhere keeps it a gap.
+        if ((g.tables ?? []).length === 0 && owns.size === 1) {
+            attribute(g, [...owns][0], column, `the only table declaring this column — ${sourceOf(column)}`);
+            continue;
+        }
+        kept.push(g);
     }
     ix.gaps = kept;
     return resolved;
