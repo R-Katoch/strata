@@ -1,6 +1,9 @@
 import type { ApiExtract } from "./api.js";
 import { extractApi, normalisePath } from "./api.js";
 import { springApi } from "./readers/spring.js";
+import { goApi } from "./readers/go.js";
+import { dotnetApi } from "./readers/dotnet.js";
+import { railsApi, laravelApi } from "./readers/rails-laravel.js";
 
 /**
  * The seam a new framework lands in.
@@ -41,6 +44,32 @@ export const API_READERS: ApiReader[] = [
     frameworks: ["Spring MVC", "JAX-RS", "Feign", "RestTemplate", "WebClient"],
     applies: (path) => /\.(java|kt)$/i.test(path),
     extract: springApi,
+  },
+  {
+    name: "go-http",
+    frameworks: ["net/http", "gin", "echo", "chi", "gorilla/mux", "Go 1.22 patterns"],
+    applies: (path) => /\.go$/i.test(path),
+    extract: goApi,
+  },
+  {
+    name: "aspnet",
+    frameworks: ["ASP.NET Core attributes", "minimal APIs", "HttpClient"],
+    applies: (path) => /\.cs$/i.test(path),
+    extract: dotnetApi,
+  },
+  {
+    // The whole HTTP surface of a Rails app is one file; reading anything else as routes
+    // would invent them.
+    name: "rails",
+    frameworks: ["Rails routes.rb", "resources expansion"],
+    applies: (path) => /(^|\/)config\/routes(\.\w+)?\.rb$/i.test(path),
+    extract: railsApi,
+  },
+  {
+    name: "laravel",
+    frameworks: ["Laravel Route:: declarations"],
+    applies: (path) => /(^|\/)routes\/\w+\.php$/i.test(path),
+    extract: laravelApi,
   },
 ];
 

@@ -100,6 +100,47 @@ test("every registered reader conforms on its own fixture", () => {
         + `async function go(){ await fetch("https://api.x.com/v1/z", {method:"POST"}) }`,
     },
     "spring": { path: "A.java", src: SPRING },
+    "go-http": {
+      path: "cmd/api/main.go",
+      src: `package main
+// The orders service.
+func main() {
+  r := gin.Default()
+  r.GET("/orders/:id", getOrder)
+  r.POST("/orders", createOrder)
+  http.HandleFunc("GET /health/{check}", health)
+  resp, _ := http.Get("https://api.partner.com/v1/rates")
+  req, _ := http.NewRequest("POST", "https://api.partner.com/v1/charge", body)
+}`,
+    },
+    "aspnet": {
+      path: "Controllers/BillingController.cs",
+      src: `// Billing endpoints.
+[Route("api/[controller]")]
+public class BillingController : ControllerBase {
+  [HttpGet("{id}")]
+  public async Task<Invoice> GetOne(long id) { return await _svc.Find(id); }
+  [HttpPost]
+  public async Task<Invoice> Create(InvoiceDto dto) {
+    var r = await _http.PostAsJsonAsync("https://tax.internal/v1/compute", dto);
+    return await _svc.Create(dto);
+  }
+}`,
+    },
+    "rails": {
+      path: "config/routes.rb",
+      src: `Rails.application.routes.draw do
+  get "/health", to: "status#show"
+  post "/orders/:id/cancel", to: "orders#cancel"
+  resources :riders
+end`,
+    },
+    "laravel": {
+      path: "routes/api.php",
+      src: `<?php
+Route::get('/orders/{id}', [OrderController::class, 'show']);
+Route::post('/orders', [OrderController::class, 'store']);`,
+    },
   };
   for (const r of API_READERS) {
     const fx = FIXTURES[r.name];
@@ -245,4 +286,68 @@ test("optionals separated by literals expand to every real combination", async (
   assert.deepEqual(
     expandOptionalParams([{ path: "/a/{param}?/b/{param}?" }]).map((e) => e.path).sort(),
     ["/a/b", "/a/b/{param}", "/a/{param}/b", "/a/{param}/b/{param}"]);
+});
+
+test("the Go reader covers the router families and discloses the rest", async () => {
+  const { goApi } = await import("../src/readers/go.js");
+  const src = `package main
+func main() {
+  r := gin.Default()
+  r.GET("/orders/:id", getOrder)              // gin
+  mux.HandleFunc("/legacy", legacyHandler)     // gorilla, verb unknown -> ALL
+  http.HandleFunc("GET /v2/orders/{id}", get)  // Go 1.22 pattern
+  http.Handle("/metrics", promhttp.Handler())
+  dynamic := base + "/x"
+  http.Get(dynamic)                            // runtime URL: NOT claimed
+  http.Get("https://api.ext.com/v1/ping")
+}`;
+  const got = goApi("svc", "main", "cmd/api/main.go", src);
+  assert.deepEqual(got.endpoints.map((e) => `${e.method} ${e.path}`), [
+    "GET /orders/{param}",
+    "ALL /legacy",
+    "GET /v2/orders/{param}",
+    "ALL /metrics",
+  ]);
+  assert.equal(got.endpoints[0]?.handler, "getOrder");
+  assert.deepEqual(got.outbound.map((o) => `${o.method} ${o.host}${o.path}`),
+    ["GET api.ext.com/v1/ping"]);
+});
+
+test("the ASP.NET reader expands [controller] the way the framework does", async () => {
+  const { dotnetApi } = await import("../src/readers/dotnet.js");
+  const src = `[Route("api/[controller]")]
+public class OrdersController : ControllerBase {
+  [HttpGet("{id}")] public Order One(long id) => _db.Find(id);
+  [HttpPost] public Order Create(OrderDto d) => _svc.Create(d);
+}
+var app = builder.Build();
+app.MapGet("/healthz", () => "ok");`;
+  const got = dotnetApi("svc", "main", "Api.cs", src);
+  assert.deepEqual(got.endpoints.map((e) => `${e.method} ${e.path}`), [
+    "GET /api/orders/{param}",
+    "POST /api/orders",
+    "GET /healthz",
+  ]);
+  assert.equal(got.endpoints[0]?.handler, "One");
+
+  // An interpolated HttpClient URL keeps its literal runs; the hole is a param.
+  const call = dotnetApi("svc", "main", "Client.cs",
+    `var r = await _http.GetAsync($"https://billing.internal/v1/invoices/{id}");`);
+  assert.deepEqual(call.outbound.map((o) => `${o.method} ${o.host}${o.path}`),
+    ["GET billing.internal/v1/invoices/{param}"]);
+});
+
+test("Rails resources expand to the seven documented routes; Laravel names its handler", async () => {
+  const { railsApi, laravelApi } = await import("../src/readers/rails-laravel.js");
+  const r = railsApi("shop", "main", "config/routes.rb",
+    `resources :orders\nget "/status/:id", to: "status#show"`);
+  const orders = r.endpoints.filter((e) => e.path.startsWith("/orders"));
+  assert.equal(orders.length, 7, "resources :orders is seven routes by Rails' own contract");
+  assert.ok(r.endpoints.some((e) => e.method === "GET" && e.path === "/status/{param}"
+    && e.handler === "status#show"));
+
+  const l = laravelApi("shop", "main", "routes/api.php",
+    `Route::put('/orders/{id?}', [OrderController::class, 'update']);`);
+  assert.deepEqual(l.endpoints.map((e) => `${e.method} ${e.path} -> ${e.handler}`),
+    ["PUT /orders/{param} -> OrderController.update"]);
 });
