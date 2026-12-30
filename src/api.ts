@@ -583,7 +583,36 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
       }
       if (ts.isBinaryExpression(node)
           && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-        return fromNode(node.left, depth + 1);
+        /**
+         * A + chain is a template spelled with operators.
+         *
+         * "https://billing.internal/api/invoices/" + id names everything but the id — and
+         * reading only the left edge dropped the {param} tail, so GET /api/invoices matched
+         * nothing while GET /api/invoices/{param} sat in the index unclaimed. Operands
+         * flatten left to right: literals keep their text, everything else is a hole.
+         */
+        const parts: ts.Expression[] = [];
+        const flatten = (n: ts.Expression): void => {
+          if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+            flatten(n.left); flatten(n.right);
+          } else parts.push(n);
+        };
+        flatten(node);
+        const head = fromNode(parts[0]!, depth + 1);
+        let text = "";
+        for (let i = 0; i < parts.length; i++) {
+          const p2 = parts[i]!;
+          if (ts.isStringLiteral(p2) || ts.isNoSubstitutionTemplateLiteral(p2)) text += p2.text;
+          else if (i === 0 && head.path) text += head.path;
+          else text += "{param}";
+        }
+        const out2: Parts = {};
+        if (head.host) out2.host = head.host;
+        if (head.envVar) out2.envVar = head.envVar;
+        const abs2 = absolute(text);
+        if (abs2) Object.assign(out2, abs2);
+        else if (text.startsWith("/")) out2.path = normalisePath(text);
+        return out2;
       }
 
       /**
