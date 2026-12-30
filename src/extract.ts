@@ -913,7 +913,11 @@ function cleanSql(text: string): string {
     .replace(/\/\*[\s\S]*?\*\//g, blank)
     // A dollar-quoted body is a function definition, not a sequence of statements. Left in,
     // every `;` inside `AS $$ BEGIN … END; $$` splits the function into nonsense fragments.
-    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)?\$[\s\S]*?\$\1?\$/g, blank);
+    // The closer must carry the SAME tag: with `\$\1?\$` a bare $$ inside a tagged body —
+    // a currency string, a JSON blob — closed it early and orphaned the rest of the
+    // statement. A non-participating group backreferences to "", so the untagged $$…$$
+    // form still closes on $$ with no optionality needed.
+    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)?\$[\s\S]*?\$\1\$/g, blank);
 }
 
 /**
@@ -1044,7 +1048,7 @@ export function extractSql(src: string, path: string): Extraction {
    */
   const dollarBodies = (text: string, baseLine: number): Array<{ text: string; line: number }> => {
     const out: Array<{ text: string; line: number }> = [];
-    for (const m of text.matchAll(/\$([A-Za-z_][A-Za-z0-9_]*)?\$([\s\S]*?)\$\1?\$/g)) {
+    for (const m of text.matchAll(/\$([A-Za-z_][A-Za-z0-9_]*)?\$([\s\S]*?)\$\1\$/g)) {
       const body = m[2] ?? "";
       if (!isSqlShaped(body)) continue;
       const line = baseLine + text.slice(0, m.index).split("\n").length - 1;

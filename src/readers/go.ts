@@ -69,7 +69,9 @@ export function goRoutes(repo: string, ref: string, file: string, rawSrc: string
   }
   // net/http and gorilla: HandleFunc("/path", handler) — the verb is inside the handler, so
   // the honest method is ALL.
-  for (const m of src.matchAll(/\.?\s*Handle(?:Func)?\s*\(\s*"([^"]*)"\s*,\s*([\w.{]+)?/g)) {
+  // Anchored: errorHandleFunc("/weird", logIt) is somebody's helper, not a route. Only a
+  // call on a receiver (mux.HandleFunc) or the bare package-level form counts.
+  for (const m of src.matchAll(/(?:^|[\s.(])Handle(?:Func)?\s*\(\s*"([^"]*)"\s*,\s*([\w.{]+)?/gm)) {
     const p = m[1] ?? "";
     // Go 1.22 patterns put the verb in the string: "GET /orders/{id}".
     const verbed = /^([A-Z]+)\s+(\/\S*)$/.exec(p);

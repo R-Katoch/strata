@@ -603,7 +603,11 @@ function tsApi(repo: string, ref: string, file: string, src: string, root = ""):
         for (let i = 0; i < parts.length; i++) {
           const p2 = parts[i]!;
           if (ts.isStringLiteral(p2) || ts.isNoSubstitutionTemplateLiteral(p2)) text += p2.text;
-          else if (i === 0 && head.path) text += head.path;
+          // A head that resolved to a HOST with no path contributes nothing to the path —
+          // exactly like the template branch above. Writing "{param}" for it produced
+          // "{param}/orders/{param}", which starts with neither "/" nor a scheme, so the
+          // real /orders/{param} was lost and only the host survived.
+          else if (i === 0) text += head.path ?? "";
           else text += "{param}";
         }
         const out2: Parts = {};

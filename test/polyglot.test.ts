@@ -116,7 +116,7 @@ test("a polyglot estate maps end to end", async () => {
 
     // Rails: seven documented routes per resource, plus the literal one.
     const rails = g.endpoints.filter((e) => e.repo === "storefront");
-    assert.equal(rails.filter((e) => e.path.startsWith("/orders")).length, 7);
+    assert.equal(rails.filter((e) => e.path.startsWith("/orders")).length, 8);
     assert.ok(rails.some((e) => e.path === "/health"));
 
     // Laravel.

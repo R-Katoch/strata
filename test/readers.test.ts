@@ -342,7 +342,8 @@ test("Rails resources expand to the seven documented routes; Laravel names its h
   const r = railsApi("shop", "main", "config/routes.rb",
     `resources :orders\nget "/status/:id", to: "status#show"`);
   const orders = r.endpoints.filter((e) => e.path.startsWith("/orders"));
-  assert.equal(orders.length, 7, "resources :orders is seven routes by Rails' own contract");
+  assert.equal(orders.length, 8,
+    "resources :orders is eight rows by Rails' own contract — PATCH and PUT both update");
   assert.ok(r.endpoints.some((e) => e.method === "GET" && e.path === "/status/{param}"
     && e.handler === "status#show"));
 
@@ -359,4 +360,63 @@ test("a Go cache read is not a route", async () => {
   assert.deepEqual(goApi("r", "m", "a.go",
     `v := cache.Get("user:1", fallback)\nq.Post("jobs", payload)`).endpoints, []);
   assert.equal(goApi("r", "m", "a.go", `r.GET("/health", h)`).endpoints[0]?.path, "/health");
+});
+
+test("the review's five findings stay fixed", async () => {
+  // 1. A bare $$ inside a TAGGED body is content, not the closer.
+  const { extractSql } = await import("../src/extract.js");
+  const dollar = extractSql(
+    "DO $body$ UPDATE rider_wallets SET note = 'cost: $$ due' WHERE rider_id = 1; $body$;",
+    "m.sql").hits.map((h) => `${h.table}.${h.column}:${h.kind}`);
+  assert.ok(dollar.includes("rider_wallets.note:WRITES"), `truncated body: ${dollar}`);
+  assert.ok(dollar.includes("rider_wallets.rider_id:FILTERS"),
+    "the WHERE clause after the embedded $$ was lost");
+
+  // 2. Two controllers in one C# file each keep their own base.
+  const { dotnetApi } = await import("../src/readers/dotnet.js");
+  const two = dotnetApi("r", "m", "Two.cs", `[Route("api/[controller]")]
+public class BillingController : ControllerBase {
+  [HttpGet("{id}")] public Invoice One(long id) => _db.Find(id);
+}
+[Route("api/[controller]")]
+public class OrdersController : ControllerBase {
+  [HttpPost] public Order Create(OrderDto d) => _svc.Create(d);
+}`);
+  assert.deepEqual(two.endpoints.map((e) => `${e.method} ${e.path}`).sort(),
+    ["GET /api/billing/{param}", "POST /api/orders"]);
+
+  // 3. A const host head plus a literal path keeps the path.
+  const { extractApi } = await import("../src/api.js");
+  const chain = extractApi("r", "m", "a.ts", `const BASE = "https://billing.internal";
+export function f(id: string) { return fetch(BASE + "/orders/" + id, { method: "GET" }); }`);
+  assert.deepEqual(chain.outbound.map((o) => `${o.host}${o.path}`),
+    ["billing.internal/orders/{param}"]);
+
+  // 4. Somebody's errorHandleFunc helper is not a route.
+  const { goApi } = await import("../src/readers/go.js");
+  assert.deepEqual(goApi("r", "m", "a.go",
+    `errorHandleFunc("/weird", logIt)`).endpoints, []);
+  assert.equal(goApi("r", "m", "a.go",
+    `mux.HandleFunc("/real", h)`).endpoints[0]?.path, "/real");
+
+  // 5. Rails namespaces mount, PUT exists, and Laravel groups prefix.
+  const { railsApi, laravelApi } = await import("../src/readers/rails-laravel.js");
+  const rails = railsApi("r", "m", "config/routes.rb", `Rails.application.routes.draw do
+  namespace :admin do
+    resources :orders
+  end
+  get "/health", to: "status#show"
+end`);
+  const paths = rails.endpoints.map((e) => `${e.method} ${e.path}`);
+  assert.ok(paths.includes("PUT /admin/orders/{param}"), `PUT missing or unprefixed: ${paths}`);
+  assert.ok(paths.includes("GET /health"), "the route after the namespace lost its footing");
+  assert.ok(!paths.some((p) => p === "GET /orders"), "a namespaced route leaked out bare");
+
+  const lara = laravelApi("r", "m", "routes/api.php",
+    `Route::prefix('v2')->group(function () {
+  Route::get('/cart/{id}', [CartController::class, 'show']);
+});
+Route::post('/checkout', [CheckoutController::class, 'store']);`);
+  assert.deepEqual(lara.endpoints.map((e) => `${e.method} ${e.path}`).sort(),
+    ["GET /v2/cart/{param}", "POST /checkout"]);
 });

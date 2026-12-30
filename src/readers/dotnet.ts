@@ -20,27 +20,45 @@ export function dotnetRoutes(repo: string, ref: string, file: string, rawSrc: st
   const out: Endpoint[] = [];
   const line = (at: number): number => src.slice(0, at).split("\n").length;
 
-  const cls = CLASS_RE.exec(src);
-  const ctrl = cls?.[1] ?? "";
-  const expand = (tpl: string): string => tpl
-    .replace(/\[controller\]/gi, ctrl.toLowerCase())
-    .replace(/\[action\]/gi, "{param}");
+  /**
+   * Per CLASS, not per file.
+   *
+   * One [Route] base taken from the file's first class attached itself to every [HttpGet] in
+   * the file — a second controller's routes were recorded under the first one's base, a wrong
+   * path stated as fact. Each class's span runs to the next class declaration; its base and
+   * its [controller] token resolve from its own name.
+   */
+  const classes = [...src.matchAll(/\bclass\s+(\w+?)(Controller)?\b/g)];
+  const spans = classes.map((c, i) => ({
+    ctrl: c[1] ?? "",
+    // The attribute block ABOVE the class belongs to it, so the span starts at the previous
+    // class's end, and the attributes are searched backwards from the declaration.
+    attrFrom: i === 0 ? 0 : classes[i - 1]!.index + classes[i - 1]![0].length,
+    bodyFrom: c.index,
+    to: i + 1 < classes.length ? classes[i + 1]!.index : src.length,
+  }));
 
-  // Attribute-routed controllers.
-  const baseTpl = ROUTE_ATTR.exec(src.slice(0, cls ? cls.index : src.length))?.[1] ?? "";
-  const base = baseTpl ? expand(baseTpl) : "";
-  METHOD_ATTR.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = METHOD_ATTR.exec(src))) {
-    const method = m[1]!.toUpperCase();
-    const sub = expand(m[2] ?? "");
-    const after = src.slice(m.index, m.index + 400).replace(/\[[^\]]*\]/g, "");
-    const handler = /\b(?:public|private|protected)?\s*(?:async\s+)?[\w<>,.?[\]\s]+?\s+(\w+)\s*\(/
-      .exec(after)?.[1];
-    out.push({
-      repo, ref, method, path: normalisePath(`${base}/${sub}`), framework: "aspnet",
-      file, line: line(m.index), ...(handler ? { handler } : {}),
-    });
+  for (const span of spans) {
+    const expand = (tpl: string): string => tpl
+      .replace(/\[controller\]/gi, span.ctrl.toLowerCase())
+      .replace(/\[action\]/gi, "{param}");
+    const head = src.slice(span.attrFrom, span.bodyFrom);
+    const baseTpl = ROUTE_ATTR.exec(head)?.[1] ?? "";
+    const base = baseTpl ? expand(baseTpl) : "";
+    const body = src.slice(span.bodyFrom, span.to);
+    METHOD_ATTR.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = METHOD_ATTR.exec(body))) {
+      const method = m[1]!.toUpperCase();
+      const sub = expand(m[2] ?? "");
+      const after = body.slice(m.index, m.index + 400).replace(/\[[^\]]*\]/g, "");
+      const handler = /\b(?:public|private|protected)?\s*(?:async\s+)?[\w<>,.?[\]\s]+?\s+(\w+)\s*\(/
+        .exec(after)?.[1];
+      out.push({
+        repo, ref, method, path: normalisePath(`${base}/${sub}`), framework: "aspnet",
+        file, line: line(span.bodyFrom + m.index), ...(handler ? { handler } : {}),
+      });
+    }
   }
 
   // Minimal APIs: app.MapGet("/path", …)
