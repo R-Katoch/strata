@@ -233,3 +233,32 @@ test("a store this run did not even attempt keeps everything it had", () => {
   assert.equal(merged.stores["pg"]?.error, undefined,
     "it was not read, which is not a failure to read it");
 });
+
+test("a DSN whose scheme names the engine is read even when the config says unknown", async () => {
+  // `strata init` writes engine: unknown when the code never says — but a filled-in
+  // sqlite:/postgres:// URL answers the question itself, and refusing it sent the person
+  // back to edit a config the URL had already settled.
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { DatabaseSync } = await import("node:sqlite");
+  const { readCatalog } = await import("../src/catalog.js");
+  const { writeFileSync } = await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "strata-dsn-"));
+  try {
+    const db = new DatabaseSync(join(dir, "x.db"));
+    db.exec("CREATE TABLE stock (sku TEXT, on_hand INTEGER)");
+    db.close();
+    writeFileSync(join(dir, ".env"), `DATABASE_URL=sqlite:${join(dir, "x.db")}\n`);
+    const cfg = {
+      organisation: "t", root: dir, refs: ["master"], repos: [],
+      datastores: [{ name: "database", engine: "unknown", env: "dev", urlEnv: "DATABASE_URL" }],
+      patterns: { internalPackages: [], exclude: [] }, out: ".strata",
+      envFile: join(dir, ".env"),
+    } as never;
+    const got = await readCatalog(cfg, { env: { DATABASE_URL: `sqlite:${join(dir, "x.db")}` } });
+    const store = got.stores["database"]!;
+    assert.deepEqual(store.tables.map((t) => t.table), ["stock"]);
+    assert.deepEqual(store.tables[0]?.columns, ["sku", "on_hand"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

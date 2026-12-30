@@ -1,3 +1,5 @@
+import { readdirSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
@@ -42,11 +44,25 @@ test("the real configuration is never the example", () => {
 });
 
 test("dist cannot be missing or stale when installed", () => {
-  // `prepare` runs on install-from-git and before publish. Without it the bin points at a
-  // file that may not exist.
-  assert.match(pkg.scripts.prepare ?? "", /build/, "no prepare script — dist could be missing");
-  assert.match(pkg.scripts.prepublishOnly ?? "", /check|test/, "a publish would skip the tests");
+  // Two eras. A `prepare` script built dist on install-from-git — until npm's git-prepare
+  // sandbox proved unable to run tsc, so dist is now COMMITTED (the way gitnexus installs)
+  // and the guard changes shape: the bin's target must be tracked in git, and no dist file
+  // may be older than the newest source, or an install ships yesterday's build.
   assert.ok(pkg.bin?.strata?.includes("dist"), "the bin does not point into dist");
+  assert.match(pkg.scripts.prepublishOnly ?? "", /check|test/, "a publish would skip the tests");
+  const tracked = execFileSync("git", ["ls-files", "dist/cli.js"], { cwd: root }).toString().trim();
+  assert.equal(tracked, "dist/cli.js", "dist/cli.js is not committed — a git install has no binary");
+
+  const newest = (dir: string, ext: string): number => {
+    let t = 0;
+    for (const f of readdirSync(join(root, dir), { recursive: true }) as string[]) {
+      if (!f.endsWith(ext)) continue;
+      t = Math.max(t, statSync(join(root, dir, f)).mtimeMs);
+    }
+    return t;
+  };
+  assert.ok(newest("dist", ".js") >= newest("src", ".ts") - 2000,
+    "src is newer than dist — run npm run build before committing");
 });
 
 test("database drivers are optional, and type packages are not shipped", () => {

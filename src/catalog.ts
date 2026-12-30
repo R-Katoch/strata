@@ -545,7 +545,26 @@ async function readMySql(
 async function readOne(
   ds: DatastoreConfig, url: string, env: Record<string, string>, ctx: ReadContext,
 ): Promise<TableShape[]> {
-  const engine = ds.engine.toLowerCase();
+  /**
+   * The URL's scheme outranks a config that says "unknown".
+   *
+   * `strata init` writes engine: unknown when the code never says which database a variable
+   * points at — but the moment someone fills the variable in, the DSN says it itself:
+   * sqlite:, postgres://, mongodb+srv://. Refusing to read a URL that names its own engine
+   * sent the person back to edit a config the URL had already answered.
+   */
+  const scheme = /^([a-z0-9+]+):/i.exec(url.trim())?.[1]?.toLowerCase() ?? "";
+  const SCHEMES: Record<string, string> = {
+    "sqlite": "sqlite", "file": "sqlite",
+    "postgres": "postgres", "postgresql": "postgres",
+    "mysql": "mysql", "mariadb": "mariadb",
+    "mongodb": "mongodb", "mongodb+srv": "mongodb",
+    "clickhouse": "clickhouse", "http": "", "https": "",
+    "sqlserver": "sqlserver", "mssql": "sqlserver",
+  };
+  const engine = ds.engine.toLowerCase() === "unknown"
+    ? (SCHEMES[scheme] || ds.engine.toLowerCase())
+    : ds.engine.toLowerCase();
   const cred = ds.userEnv || ds.passwordEnv
     ? { user: (ds.userEnv && env[ds.userEnv]) || "", pass: (ds.passwordEnv && env[ds.passwordEnv]) || "" }
     : undefined;
