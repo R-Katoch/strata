@@ -234,9 +234,11 @@ test("a statement preceded by a comment reports its own line", () => {
   assert.equal(hit?.line, 3, "reported the comment's line instead of the statement's");
 });
 
-test("a dollar-quoted function body is not split into statements", () => {
-  // Left unblanked, every `;` inside `AS $$ BEGIN … END; $$` splits the function into
-  // nonsense fragments and invents tables from its body.
+test("a dollar-quoted body is read as its own SQL, without shredding the file", () => {
+  // Two eras of this test. First the body's semicolons shredded statement splitting, so
+  // bodies were blanked — which then silently discarded the most real SQL a migration has.
+  // Now the body is its OWN fragment: its facts are kept, the outer file still splits
+  // cleanly, and the statement after the function is still found.
   const src = [
     "CREATE FUNCTION f() RETURNS int AS $$",
     "BEGIN",
@@ -246,9 +248,13 @@ test("a dollar-quoted function body is not split into statements", () => {
     "",
     "SELECT id FROM orders;",
   ].join("\n");
-  const tables = new Set(extractSql(src, "fn.sql").hits.map((h) => h.table));
-  assert.ok(!tables.has("rider_shifts"), "a table inside the function body was read as a statement");
+  const hits = extractSql(src, "fn.sql").hits;
+  const tables = new Set(hits.map((h) => h.table));
+  assert.ok(tables.has("rider_shifts"), "the body's own read was discarded");
   assert.ok(tables.has("orders"), "the real statement after the function was lost");
+  // The body's fact points INTO the body, not at the CREATE line.
+  const inBody = hits.find((h) => h.table === "rider_shifts");
+  assert.equal(inBody?.line, 3);
 });
 
 test("an alias declared in another fragment of the same file still resolves", () => {
@@ -561,4 +567,23 @@ test("a note is addressable, and a key that is not addressable is refused", () =
   assert.equal(parseKey("rider_shifts"), null, "a bare name says nothing about what it is");
   assert.equal(parseKey("wobble:x"), null, "an unknown kind is refused, not assumed");
   assert.equal(parseKey("table:"), null);
+});
+
+test("a dollar-quoted body is code, recursed into — not data, blanked away", () => {
+  // The UPDATE in a DO block and the SELECTs in a function body are the most real SQL a
+  // migration has, and blanking them (to protect statement splitting) silently discarded
+  // every fact inside. The same shape test every string faces keeps data values out.
+  assert.deepEqual(
+    extractSql("CREATE FUNCTION f() RETURNS void AS $$ SELECT balance FROM rider_wallets WHERE rider_id = 1; $$ LANGUAGE sql;", "m.sql")
+      .hits.map((h) => `${h.table}.${h.column}`).sort(),
+    ["rider_wallets.balance", "rider_wallets.rider_id"]);
+  assert.deepEqual(
+    extractSql("DO $body$ UPDATE rider_wallets SET balance = 0; $body$;", "m.sql")
+      .hits.map((h) => `${h.table}.${h.column}:${h.kind}`),
+    ["rider_wallets.balance:WRITES"]);
+  // A dollar-quoted VALUE is prose, and prose is not a query.
+  assert.deepEqual(
+    extractSql("INSERT INTO cfg (v) VALUES ($$just some prose, not a query$$);", "m.sql")
+      .hits.filter((h) => h.table !== "cfg"),
+    []);
 });

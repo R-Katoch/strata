@@ -1033,7 +1033,27 @@ export function extractSql(src: string, path: string): Extraction {
   // and every real `FROM label` in it was then dropped with no gap recorded. Reading the
   // cleaned text means a string literal cannot name a CTE, because it is no longer there.
   const whole = path.toLowerCase().endsWith(".sql");
+  /**
+   * A dollar-quoted body is CODE, recursed into — not data, blanked away.
+   *
+   * cleanSql blanks dollar-quoted bodies so their semicolons cannot shred statement
+   * splitting, which silently discarded every fact inside them: the UPDATE in a DO block and
+   * the SELECTs in a function body are the most real SQL a migration has. Each body becomes
+   * its own fragment, at its own line, gated by the same shape test every string faces — a
+   * dollar-quoted JSON value is data and stays out.
+   */
+  const dollarBodies = (text: string, baseLine: number): Array<{ text: string; line: number }> => {
+    const out: Array<{ text: string; line: number }> = [];
+    for (const m of text.matchAll(/\$([A-Za-z_][A-Za-z0-9_]*)?\$([\s\S]*?)\$\1?\$/g)) {
+      const body = m[2] ?? "";
+      if (!isSqlShaped(body)) continue;
+      const line = baseLine + text.slice(0, m.index).split("\n").length - 1;
+      out.push({ text: body, line });
+    }
+    return out;
+  };
   const frags = (whole ? sqlStatements(src) : sqlFragments(src))
+    .flatMap((frag) => [frag, ...dollarBodies(frag.text, frag.line)])
     .map((frag) => ({ ...frag, sql: cleanSql(frag.text) }));
 
   // Every CTE named anywhere in this file, so a `FROM <cte>` in another fragment is not
