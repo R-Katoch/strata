@@ -1,5 +1,6 @@
+# dist/ is COMMITTED: npm i -g from a git URL must work without a build step,
+# the way gitnexus installs. The check gate rebuilds it fresh before every commit.
 node_modules/
-dist/
 *.log
 .strata/
 scratch/
