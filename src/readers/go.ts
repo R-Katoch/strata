@@ -59,10 +59,13 @@ export function goRoutes(repo: string, ref: string, file: string, rawSrc: string
     });
   };
 
-  // gin/echo/chi/fiber style: r.GET("/path", handler) — the receiver name is anybody's.
+  // gin/echo/chi/fiber style: r.GET("/path", handler) — the receiver name is anybody's, so
+  // the PATH is the discriminator: every Go router takes an absolute path (gin panics on a
+  // relative one). Without the leading-slash requirement, cache.Get("user:1", fallback)
+  // fabricated the endpoint GET /user:1 — a guess wearing a route's clothes.
   for (const m of src.matchAll(
-    /\.\s*(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|Get|Post|Put|Delete|Patch)\s*\(\s*"([^"]*)"\s*,\s*([\w.]+)?/g)) {
-    push(m[1]!.toUpperCase(), m[2] ?? "", m.index, m[3]);
+    /\.\s*(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|Get|Post|Put|Delete|Patch)\s*\(\s*"(\/[^"]*)"\s*,\s*([\w.]+)?/g)) {
+    push(m[1]!.toUpperCase(), m[2]!, m.index, m[3]);
   }
   // net/http and gorilla: HandleFunc("/path", handler) — the verb is inside the handler, so
   // the honest method is ALL.

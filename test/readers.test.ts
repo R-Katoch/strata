@@ -351,3 +351,12 @@ test("Rails resources expand to the seven documented routes; Laravel names its h
   assert.deepEqual(l.endpoints.map((e) => `${e.method} ${e.path} -> ${e.handler}`),
     ["PUT /orders/{param} -> OrderController.update"]);
 });
+
+test("a Go cache read is not a route", async () => {
+  // Every Go router takes an absolute path; a two-argument .Get on anything else used to
+  // fabricate an endpoint out of a cache key.
+  const { goApi } = await import("../src/readers/go.js");
+  assert.deepEqual(goApi("r", "m", "a.go",
+    `v := cache.Get("user:1", fallback)\nq.Post("jobs", payload)`).endpoints, []);
+  assert.equal(goApi("r", "m", "a.go", `r.GET("/health", h)`).endpoints[0]?.path, "/health");
+});
